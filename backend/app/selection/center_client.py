@@ -109,6 +109,7 @@ class CenterClient:
             for shop in inventory['shops']:
                 if (not isinstance(shop, dict) or shop.get('platform') != 'douyin'
                         or shop.get('session_status') not in ('valid', 'unknown')
+                        or shop.get('compass_session_verified') is not True
                         or not isinstance(shop.get('local_shop_id'), str) or not shop['local_shop_id']
                         or not isinstance(shop.get('platform_shop_id'), str) or not shop['platform_shop_id']):
                     continue

@@ -57,6 +57,26 @@ def category_tree():
         {'category_id': '101', 'name': '类目', 'children': []}]}]}
 
 
+def test_auth_or_platform_rejection_rotates_through_all_eligible_shops(state):
+    database, _settings, shop, run_id = state
+    shops = [shop, EligibleShop(shop.device_id, 'local-2', '456', 'B'),
+             EligibleShop(shop.device_id, 'local-3', '789', 'C')]
+    attempted = []
+    for index in range(3):
+        advance(state, shops)
+        with database.sessions() as session:
+            step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                SelectionDispatch.operation == 'categories', SelectionDispatch.state == 'creating')).one()
+            attempted.append(step.platform_shop_id)
+        finish(state, 'categories', category_tree() if index == 2 else None,
+               code=None if index == 2 else 'SHOP_SESSION_EXPIRED')
+    assert len(set(attempted)) == 3
+    advance(state, shops)
+    with database.sessions() as session:
+        assert session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'creating')).one()
+
+
 def test_strategy_advances_categories_rank_and_basic_without_adding_candidates(state):
     database, _settings, _shop, run_id = state
     advance(state)

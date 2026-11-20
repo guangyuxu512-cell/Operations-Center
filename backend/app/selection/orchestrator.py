@@ -17,7 +17,11 @@ from app.selection.service import DomainError
 
 logger = logging.getLogger(__name__)
 _REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE', 'PLATFORM_BUSINESS_REJECTED'}
-_MAX_SHOP_ATTEMPTS = 2
+def _exhausted(failures, shops):
+    """Try each eligible platform shop at most once for this request."""
+    eligible = {shop.platform_shop_id for shop in shops}
+    attempted = {step.platform_shop_id for step in failures}
+    return bool(eligible) and eligible.issubset(attempted)
 
 
 def _nodes(raw, depth=0):
@@ -78,7 +82,7 @@ def _advance(session, settings, run_id, shops):
     successful = [step for step in categories if step.state == 'success']
     if not successful:
         failed = [step for step in categories if step.state == 'failed']
-        if failed and (failed[-1].error_code not in _REASSIGNABLE or len(failed) >= _MAX_SHOP_ATTEMPTS):
+        if failed and (failed[-1].error_code not in _REASSIGNABLE or _exhausted(failed, shops)):
             _fail(run, failed[-1].error_code or 'CATEGORY_REQUEST_FAILED')
             session.commit()
             return
@@ -171,7 +175,7 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in rank_steps if step.request.get('page_no') == page and step.state == 'failed']
         if failures:
-            if failures[-1].error_code not in _REASSIGNABLE or len(failures) >= _MAX_SHOP_ATTEMPTS:
+            if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, shops):
                 _fail(run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
                 session.commit()
                 return
@@ -237,7 +241,7 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in steps if step.operation == 'basic'
                     and step.request.get('product_id') == item.product_id and step.state == 'failed']
-        if failures and (failures[-1].error_code not in _REASSIGNABLE or len(failures) >= _MAX_SHOP_ATTEMPTS):
+        if failures and (failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, shops)):
             item.basic_state = 'failed'
             continue
         excluded = {step.platform_shop_id for step in failures}

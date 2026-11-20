@@ -40,3 +40,6 @@ python -m pytest backend/tests -q
 pnpm test:frontend
 pnpm build
 ```
+# 选品店铺会话
+
+选品只选择 Worker 上报已验证罗盘会话的本机店铺；该标记对应已保存快照，不代表平台会话永不过期。明确的会话失效或平台业务拒绝可换其他可用店铺，同一请求最多尝试每个店铺一次。商品库预检沿用中控原有的店铺分配规则。
