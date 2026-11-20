@@ -97,6 +97,7 @@ export class ApiError extends Error {
 }
 
 let credential = ''
+const apiPrefix = import.meta.env.BASE_URL.replace(/\/$/, '')
 
 export function setCredential(value: string) {
   credential = value
@@ -112,7 +113,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   const timer = window.setTimeout(() => controller.abort(), 15000)
   let response: Response
   try {
-    response = await fetch(path, { ...options, headers, signal: controller.signal, cache: 'no-store', redirect: 'error' })
+    response = await fetch(`${apiPrefix}${path}`, { ...options, headers, signal: controller.signal, cache: 'no-store', redirect: 'error' })
   } catch (error) {
     throw new ApiError(error instanceof Error && error.name === 'AbortError' ? '请求超时' : '连接失败')
   } finally {

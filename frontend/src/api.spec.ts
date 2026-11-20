@@ -14,7 +14,7 @@ describe('运营中心 API', () => {
     const result = await api.candidates('g', 20, 20)
     expect(result.items[0]?.productId).toBe('1000000000000000001')
     const [url, options] = fetcher.mock.calls[0]
-    expect(url).toBe('/api/v1/candidates?today=true&offset=20&limit=20&groupId=g')
+    expect(url).toBe('/operations/api/v1/candidates?today=true&offset=20&limit=20&groupId=g')
     expect((options.headers as Headers).get('Authorization')).toMatch(/^Bearer /)
   })
 
