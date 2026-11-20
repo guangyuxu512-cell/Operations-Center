@@ -27,6 +27,8 @@ PERMISSIONS = {
     "group.delete": "删除空分组",
     "strategy.read": "查看选品策略",
     "strategy.write": "管理选品策略",
+    "strategy.schedule": "管理选品定时",
+    "selection.schedule.trigger": "触发定时选品",
     "selection.read": "查看选品任务和结果",
     "selection.run": "发起选品",
     "collection.read": "查看采集结果",

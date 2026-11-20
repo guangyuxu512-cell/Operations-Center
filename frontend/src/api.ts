@@ -34,6 +34,22 @@ export interface Capabilities {
   collector: boolean
 }
 
+export interface StrategySchedule {
+  schedule_id: string
+  enabled: boolean
+  kind: 'daily' | 'hourly'
+  local_time: string | null
+  interval_hours: number | null
+  next_run_at: string | null
+}
+
+export interface ScheduleInput {
+  enabled: boolean
+  kind: 'daily' | 'hourly'
+  local_time: string | null
+  interval_hours: number | null
+}
+
 export interface CategoryNode {
   category_id: string
   name: string
@@ -148,6 +164,10 @@ export const api = {
       }),
     }),
   capabilities: () => request<Capabilities>('/api/v1/capabilities'),
+  strategySchedule: (id: string) => request<{ schedule: StrategySchedule | null }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`),
+  saveStrategySchedule: (id: string, data: ScheduleInput) => request<{ schedule: StrategySchedule }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`, {
+    method: 'PUT', body: JSON.stringify(data),
+  }),
   runStrategy: (strategy: Strategy, submissionKey: string) => request<SelectionRun>(`/api/v1/strategies/${encodeURIComponent(strategy.strategyId)}/runs`, {
     method: 'POST', body: JSON.stringify({ submissionKey, expectedVersion: strategy.version }),
   }),

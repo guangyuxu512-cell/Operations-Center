@@ -15,6 +15,7 @@ class Settings:
     center_team_id: str | None = None
     public_origin: str | None = None
     selection_enabled: bool = False
+    central_schedule_enabled: bool = False
     shop_interval_seconds: int = 10
     collector_origin: str | None = None
     collector_submit_token: str | None = field(default=None, repr=False)
@@ -36,6 +37,7 @@ def settings_from_environment() -> Settings:
         center_team_id=os.environ.get("OPS_CENTER_TEAM_ID"),
         public_origin=os.environ.get("OPS_PUBLIC_ORIGIN"),
         selection_enabled=os.environ.get("OPS_SELECTION_ENABLED") == "1",
+        central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
         shop_interval_seconds=int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "10")),
         collector_origin=os.environ.get("OPS_COLLECTOR_ORIGIN"),
         collector_submit_token=os.environ.get("OPS_COLLECTOR_SUBMIT_TOKEN"),

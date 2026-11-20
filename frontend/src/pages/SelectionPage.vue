@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NTag, NTooltip, useMessage,
+  NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
@@ -69,10 +69,12 @@ const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
   { title: '状态', key: 'enabled', width: 120,
     render: row => h(NTag, { type: row.enabled ? 'success' : 'default', size: 'small', bordered: false },
       { default: () => row.enabled ? '启用' : '停用' }) },
-  { title: '操作', key: 'actions', width: 190, render: row => h(NSpace, { size: 14 }, {
+  { title: '操作', key: 'actions', width: 240, render: row => h(NSpace, { size: 14 }, {
     default: () => [
       can('strategy.write') ? h(NButton, { text: true, type: 'primary', onClick: () => openStrategy(row) },
         { default: () => '编辑' }) : null,
+      can('strategy.schedule') && capabilities.value.centralSchedule
+        ? h(NButton, { text: true, type: 'primary', onClick: () => openSchedule(row) }, { default: () => '定时' }) : null,
       can('selection.run') ? h(NTooltip, {}, {
         trigger: () => h('span', [
           h(NButton, { text: true, type: 'primary', loading: runningStrategies.value.has(row.strategyId),
@@ -265,6 +267,43 @@ async function saveSource() {
 
 const strategyDialog = ref(false)
 const editingStrategy = ref<Strategy | null>(null)
+const scheduleDialog = ref(false)
+const scheduleStrategy = ref<Strategy | null>(null)
+const scheduleEnabled = ref(false)
+const scheduleKind = ref<'daily' | 'hourly'>('daily')
+const scheduleTime = ref('09:00')
+const scheduleInterval = ref(1)
+const scheduleSaving = ref(false)
+const scheduleKinds = [{ label: '每天', value: 'daily' }, { label: '按小时', value: 'hourly' }]
+const scheduleIntervals = [1, 2, 3, 4, 6, 8, 12, 24].map(value => ({ label: `${value} 小时`, value }))
+async function openSchedule(strategy: Strategy) {
+  try {
+    const { schedule } = await api.strategySchedule(strategy.strategyId)
+    scheduleStrategy.value = strategy
+    scheduleEnabled.value = schedule?.enabled ?? false
+    scheduleKind.value = schedule?.kind ?? 'daily'
+    scheduleTime.value = schedule?.local_time ?? '09:00'
+    scheduleInterval.value = schedule?.interval_hours ?? 1
+    scheduleDialog.value = true
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+async function saveSchedule() {
+  if (!scheduleStrategy.value || scheduleSaving.value) return
+  if (scheduleKind.value === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(scheduleTime.value)) {
+    message.error('请输入有效时间'); return
+  }
+  scheduleSaving.value = true
+  try {
+    await api.saveStrategySchedule(scheduleStrategy.value.strategyId, {
+      enabled: scheduleEnabled.value, kind: scheduleKind.value,
+      local_time: scheduleKind.value === 'daily' ? scheduleTime.value : null,
+      interval_hours: scheduleKind.value === 'hourly' ? scheduleInterval.value : null,
+    })
+    scheduleDialog.value = false
+    message.success('已保存')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
+  finally { scheduleSaving.value = false }
+}
 function openStrategy(strategy: Strategy | null) {
   editingStrategy.value = strategy
   strategyDialog.value = true
@@ -370,6 +409,16 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <p>{{ collectionLabels[collectionResult?.itemStatus ?? ''] ?? collectionLabels[collectionResult?.state ?? ''] ?? collectionResult?.state }}</p>
       <p v-if="collectionResult?.productLibraryId">商品库 ID：{{ collectionResult.productLibraryId }}</p>
       <template #action><NButton @click="collectionDialog = false">关闭</NButton></template>
+    </NModal>
+    <NModal v-model:show="scheduleDialog" preset="dialog" title="选品定时">
+      <NSpace vertical :size="16">
+        <NSpace align="center"><span>启用</span><NSwitch v-model:value="scheduleEnabled" /></NSpace>
+        <NSelect v-model:value="scheduleKind" :options="scheduleKinds" />
+        <NInput v-if="scheduleKind === 'daily'" v-model:value="scheduleTime" placeholder="09:00" maxlength="5" />
+        <NSelect v-else v-model:value="scheduleInterval" :options="scheduleIntervals" />
+      </NSpace>
+      <template #action><NSpace><NButton @click="scheduleDialog = false">取消</NButton>
+        <NButton type="primary" :loading="scheduleSaving" @click="saveSchedule">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="detailDialog" preset="card" title="获取结果" class="detail-modal">
       <div v-if="detail?.errorCode" class="detail-error">{{ errorLabels[detail.errorCode] ?? detail.errorCode }}</div>

@@ -5,8 +5,12 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
-from app.selection.schemas import CandidateCreate, CandidateMove, GroupCreate, GroupRename, RunSubmission, SourceDecision, StrategyCreate, StrategyUpdate
-from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_result
+from sqlalchemy import select
+
+from app.selection.schemas import CandidateCreate, CandidateMove, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_read, run_result
+from app.selection.center_client import CenterClient, CenterError
+from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
 from app.selection.service import DomainError, SelectionService, candidate_read
 
@@ -27,7 +31,8 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
     settings = request.app.state.settings
     return {"selectionExecution": bool(settings.selection_enabled and settings.center_origin
                                         and settings.center_token and settings.public_origin),
-            "centralSchedule": False, "collector": bool(settings.collector_enabled and settings.collector_origin
+            "centralSchedule": bool(settings.central_schedule_enabled and settings.center_origin
+                                    and settings.center_token and settings.center_team_id), "collector": bool(settings.collector_enabled and settings.collector_origin
                                                              and settings.collector_submit_token)}
 
 
@@ -117,6 +122,68 @@ def create_strategy(body: StrategyCreate, svc: Service,
 def update_strategy(strategy_id: UUID, body: StrategyUpdate, svc: Service,
                     principal: Annotated[Principal, Depends(require_permission("strategy.write"))]):
     return svc.update_strategy(principal, str(strategy_id), body)
+
+
+def _schedule_strategy(svc: SelectionService, principal: Principal, strategy_id: UUID) -> Strategy:
+    svc.allow_strategies(principal)
+    strategy = svc.session.get(Strategy, str(strategy_id))
+    if strategy is None:
+        raise DomainError(404, '选品策略不存在')
+    return strategy
+
+
+async def _center_schedule(request: Request, method: str, strategy_id: UUID, *, body=None, runs=False):
+    settings = request.app.state.settings
+    if not settings.central_schedule_enabled or not settings.center_team_id:
+        raise DomainError(503, '定时选品尚未启用')
+    center = CenterClient(settings, transport=getattr(request.app.state, 'center_transport', None))
+    path = f'/api/v1/operations-selection-schedules/{strategy_id}' + ('/runs' if runs else '')
+    try:
+        return await center._request(method, path, body=body)
+    except CenterError as error:
+        if error.code == 'CENTER_ACCESS_DENIED':
+            raise DomainError(503, '中控定时授权不可用') from None
+        raise DomainError(503 if error.retryable else 502, '中控定时暂不可用') from None
+
+
+@router.get('/strategies/{strategy_id}/schedule')
+async def strategy_schedule(strategy_id: UUID, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
+    _schedule_strategy(svc, principal, strategy_id)
+    return await _center_schedule(request, 'GET', strategy_id)
+
+
+@router.put('/strategies/{strategy_id}/schedule')
+async def update_strategy_schedule(strategy_id: UUID, body: ScheduleUpdate, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
+    strategy = _schedule_strategy(svc, principal, strategy_id)
+    if body.enabled and not strategy.enabled:
+        raise DomainError(409, '请先启用策略')
+    return await _center_schedule(request, 'PUT', strategy_id,
+        body={'name': strategy.name, **body.model_dump()})
+
+
+@router.get('/strategies/{strategy_id}/schedule/runs')
+async def strategy_schedule_runs(strategy_id: UUID, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
+    _schedule_strategy(svc, principal, strategy_id)
+    return await _center_schedule(request, 'GET', strategy_id, runs=True)
+
+
+@router.post('/internal/scheduled-selection', status_code=202)
+def scheduled_selection(body: ScheduledSubmission, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.schedule.trigger'))]):
+    svc.allow_strategies(principal)
+    existing = svc.session.scalar(select(SelectionRun).where(SelectionRun.submission_key == str(body.submission_key)))
+    if existing:
+        if existing.strategy_id != str(body.strategy_id):
+            raise DomainError(409, '提交标识已用于其他选品任务')
+        return run_read(existing)
+    strategy = _schedule_strategy(svc, principal, body.strategy_id)
+    if not strategy.enabled:
+        raise DomainError(409, '策略已停用')
+    return create_run(svc.session, request.app.state.settings, str(body.strategy_id),
+                      str(body.submission_key), strategy.version)
 
 
 @router.post("/strategies/{strategy_id}/runs", status_code=202)
