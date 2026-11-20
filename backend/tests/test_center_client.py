@@ -25,10 +25,12 @@ def test_only_online_capable_workers_with_stored_non_expired_shops_are_selected(
             return httpx.Response(200, json=[{'skill_id': 'douyin.compass_selection', 'runtime': 'python',
                                              'classification': 'business'}])
         return httpx.Response(200, json={'available': True, 'shops': [
-            {'local_shop_id': 'a', 'platform_shop_id': '11', 'shop_name': 'A', 'platform': 'douyin', 'session_status': 'valid'},
-            {'local_shop_id': 'b', 'platform_shop_id': '22', 'shop_name': 'B', 'platform': 'douyin', 'session_status': 'unknown'},
-            {'local_shop_id': 'c', 'platform_shop_id': '33', 'shop_name': 'C', 'platform': 'douyin', 'session_status': 'invalid'},
-            {'local_shop_id': 'd', 'platform_shop_id': '44', 'shop_name': 'D', 'platform': 'douyin', 'session_status': 'reauthorization_required'},
+            {'local_shop_id': 'a', 'platform_shop_id': '11', 'shop_name': 'A', 'platform': 'douyin', 'session_status': 'valid', 'compass_session_verified': True},
+            {'local_shop_id': 'b', 'platform_shop_id': '22', 'shop_name': 'B', 'platform': 'douyin', 'session_status': 'unknown', 'compass_session_verified': True},
+            {'local_shop_id': 'c', 'platform_shop_id': '33', 'shop_name': 'C', 'platform': 'douyin', 'session_status': 'invalid', 'compass_session_verified': True},
+            {'local_shop_id': 'd', 'platform_shop_id': '44', 'shop_name': 'D', 'platform': 'douyin', 'session_status': 'reauthorization_required', 'compass_session_verified': True},
+            {'local_shop_id': 'e', 'platform_shop_id': '55', 'shop_name': 'E', 'platform': 'douyin', 'session_status': 'valid', 'compass_session_verified': False},
+            {'local_shop_id': 'f', 'platform_shop_id': '66', 'shop_name': 'F', 'platform': 'douyin', 'session_status': 'valid'},
         ]})
     client = CenterClient(settings, transport=httpx.MockTransport(central))
     shops = asyncio.run(client.available_shops())
