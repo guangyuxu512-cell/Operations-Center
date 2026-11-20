@@ -34,6 +34,62 @@ export interface Capabilities {
   collector: boolean
 }
 
+export interface StrategySchedule {
+  schedule_id: string
+  enabled: boolean
+  kind: 'daily' | 'hourly'
+  local_time: string | null
+  interval_hours: number | null
+  next_run_at: string | null
+}
+
+export interface ScheduleInput {
+  enabled: boolean
+  kind: 'daily' | 'hourly'
+  local_time: string | null
+  interval_hours: number | null
+}
+
+export interface CategoryNode {
+  category_id: string
+  name: string
+  children: CategoryNode[]
+}
+
+export interface CategoryQuery {
+  queryId: string
+  state: string
+  data: { nodes: CategoryNode[]; industry_id: string | null; industry_name: string | null } | null
+  errorCode?: string | null
+}
+
+export interface SelectionRun {
+  runId: string
+  strategyId: string
+  strategyName?: string
+  state: 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
+  errorCode: string | null
+  createdAt: number
+  items?: SelectionItem[]
+  errorDetails?: { operation: string; code: string | null; platformCode: string | number | null }[]
+}
+
+export interface SelectionItem {
+  productId: string
+  rank: number | null
+  categoryPath: string[] | null
+  basicState: string
+  basicData: Record<string, unknown> | null
+}
+
+export interface CollectionStatus {
+  candidateId: string
+  taskId: string | null
+  state: string
+  itemStatus: string | null
+  productLibraryId: string | null
+}
+
 export class ApiError extends Error {
   constructor(message: string, public readonly status?: number) {
     super(message)
@@ -41,6 +97,7 @@ export class ApiError extends Error {
 }
 
 let credential = ''
+const apiPrefix = import.meta.env.BASE_URL.replace(/\/$/, '')
 
 export function setCredential(value: string) {
   credential = value
@@ -56,7 +113,7 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   const timer = window.setTimeout(() => controller.abort(), 15000)
   let response: Response
   try {
-    response = await fetch(path, { ...options, headers, signal: controller.signal, cache: 'no-store', redirect: 'error' })
+    response = await fetch(`${apiPrefix}${path}`, { ...options, headers, signal: controller.signal, cache: 'no-store', redirect: 'error' })
   } catch (error) {
     throw new ApiError(error instanceof Error && error.name === 'AbortError' ? '请求超时' : '连接失败')
   } finally {
@@ -95,16 +152,33 @@ export const api = {
       method: 'PATCH', body: JSON.stringify({ groupId }),
     }),
   strategies: () => request<{ items: Strategy[] }>('/api/v1/strategies'),
-  updateStrategy: (strategy: Strategy, name: string, aiCriteria: string | null) =>
+  createStrategy: (name: string, conditions: Record<string, unknown>, enabled: boolean) =>
+    request<Strategy>('/api/v1/strategies', {
+      method: 'POST', body: JSON.stringify({ name, conditions, enabled }),
+    }),
+  updateStrategy: (strategy: Strategy, name: string, conditions: Record<string, unknown>, enabled: boolean) =>
     request<Strategy>(`/api/v1/strategies/${encodeURIComponent(strategy.strategyId)}`, {
       method: 'PUT',
       body: JSON.stringify({
-        name, conditions: { ...strategy.conditions, aiCriteria }, enabled: strategy.enabled,
+        name, conditions, enabled,
         expectedVersion: strategy.version,
       }),
     }),
   capabilities: () => request<Capabilities>('/api/v1/capabilities'),
-  runStrategy: (id: string) => request<void>(`/api/v1/strategies/${encodeURIComponent(id)}/runs`, {
-    method: 'POST',
+  strategySchedule: (id: string) => request<{ schedule: StrategySchedule | null }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`),
+  saveStrategySchedule: (id: string, data: ScheduleInput) => request<{ schedule: StrategySchedule }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`, {
+    method: 'PUT', body: JSON.stringify(data),
   }),
+  runStrategy: (strategy: Strategy, submissionKey: string) => request<SelectionRun>(`/api/v1/strategies/${encodeURIComponent(strategy.strategyId)}/runs`, {
+    method: 'POST', body: JSON.stringify({ submissionKey, expectedVersion: strategy.version }),
+  }),
+  selectionRuns: () => request<{ items: SelectionRun[] }>('/api/v1/selection-runs'),
+  selectionRun: (id: string) => request<SelectionRun>(`/api/v1/selection-runs/${encodeURIComponent(id)}`),
+  requestCategories: () => request<CategoryQuery>('/api/v1/selection-categories', { method: 'POST' }),
+  categories: (id: string) => request<CategoryQuery>(`/api/v1/selection-categories/${encodeURIComponent(id)}`),
+  updateSource: (id: string, reference: string) => request<Candidate>(`/api/v1/candidates/${encodeURIComponent(id)}/source`, {
+    method: 'PATCH', body: JSON.stringify({ status: 'approved', reference }),
+  }),
+  submitCollection: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`, { method: 'POST' }),
+  collectionStatus: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`),
 }

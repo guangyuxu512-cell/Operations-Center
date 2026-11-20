@@ -1,0 +1,22 @@
+services:
+  operations:
+    image: ${OPERATIONS_IMAGE:?release image is required}
+    container_name: operations-center-prod
+    network_mode: host
+    restart: unless-stopped
+    env_file:
+      - ${OPERATIONS_ENV_FILE:?protected environment file is required}
+    environment:
+      OPS_STATE_DIR: /app/state
+      OPS_LOCAL_INIT_SCHEMA: "0"
+    volumes:
+      - operations-state:/app/state
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; assert urlopen('http://127.0.0.1:18521/health', timeout=3).status == 200"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  operations-state:

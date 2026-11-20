@@ -1,16 +1,17 @@
 <script setup lang="ts">
-import { computed, h, onMounted, ref, watch } from 'vue'
+import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NTag, NTooltip, useMessage,
+  NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
-import { api, type Candidate, type Capabilities, type Group, type Strategy } from '@/api'
+import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
+import StrategyDialog from './StrategyDialog.vue'
 
 const message = useMessage()
-const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', label: '选品策略' }]
+const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', label: '选品策略' }, { key: 'runs', label: '获取记录' }]
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
 const groupId = ref<string | null>(null)
@@ -26,7 +27,15 @@ const capabilities = ref<Capabilities>({ selectionExecution: false, centralSched
 const strategies = ref<Strategy[]>([])
 const strategyLoading = ref(false)
 const strategyError = ref('')
+const runs = ref<SelectionRun[]>([])
+const runsLoading = ref(false)
+const runsError = ref('')
+const detail = ref<SelectionRun | null>(null)
+const detailDialog = ref(false)
+const runningStrategies = ref(new Set<string>())
+const pendingSubmissions = new Map<string, { key: string; version: number }>()
 let candidateRequest = 0
+let runTimer: number | undefined
 
 const groupOptions = computed(() => [
   { label: '全部分组', value: '' },
@@ -41,6 +50,18 @@ const columns: DataTableColumns<Candidate> = [
   { title: '商品 ID', key: 'productId', minWidth: 220 },
   { title: '类目', key: 'categoryPath', minWidth: 280,
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
+  { title: '货源', key: 'sourceStatus', width: 120,
+    render: row => row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认' },
+  { title: '操作', key: 'actions', width: 220, render: row => h(NSpace, { size: 12 }, { default: () => [
+    can('candidate.source') && row.sourceStatus !== 'approved'
+      ? h(NButton, { text: true, type: 'primary', onClick: () => openSource(row) }, { default: () => '确认货源' }) : null,
+    can('collection.submit') && capabilities.value.collector && row.sourceStatus === 'approved'
+      && groups.value.some(group => group.groupId === row.groupId && group.purpose === 'ready')
+      ? h(NButton, { text: true, type: 'primary', loading: collectingIds.value.has(row.candidateId),
+          onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
+    can('collection.read') ? h(NButton, { text: true, type: 'primary', onClick: () => showCollection(row) },
+      { default: () => '采集状态' }) : null,
+  ] }) },
 ]
 
 const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
@@ -48,13 +69,16 @@ const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
   { title: '状态', key: 'enabled', width: 120,
     render: row => h(NTag, { type: row.enabled ? 'success' : 'default', size: 'small', bordered: false },
       { default: () => row.enabled ? '启用' : '停用' }) },
-  { title: '操作', key: 'actions', width: 190, render: row => h(NSpace, { size: 14 }, {
+  { title: '操作', key: 'actions', width: 240, render: row => h(NSpace, { size: 14 }, {
     default: () => [
       can('strategy.write') ? h(NButton, { text: true, type: 'primary', onClick: () => openStrategy(row) },
         { default: () => '编辑' }) : null,
+      can('strategy.schedule') && capabilities.value.centralSchedule
+        ? h(NButton, { text: true, type: 'primary', onClick: () => openSchedule(row) }, { default: () => '定时' }) : null,
       can('selection.run') ? h(NTooltip, {}, {
         trigger: () => h('span', [
-          h(NButton, { text: true, type: 'primary', disabled: !capabilities.value.selectionExecution,
+          h(NButton, { text: true, type: 'primary', loading: runningStrategies.value.has(row.strategyId),
+            disabled: !capabilities.value.selectionExecution,
             onClick: () => runStrategy(row) }, { default: () => '立即获取' }),
         ]),
         default: () => capabilities.value.selectionExecution ? '立即获取' : 'Worker 选品尚未接入',
@@ -62,6 +86,28 @@ const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
     ],
   }) },
 ])
+
+const runStates: Record<string, string> = { queued: '等待中', running: '进行中', succeeded: '已完成', partial: '部分完成', failed: '失败' }
+const errorLabels: Record<string, string> = { NO_AVAILABLE_WORKER: '没有可用店铺', WAITING_FOR_WORKER: '等待设备',
+  SHOP_SESSION_EXPIRED: '店铺登录已失效', RPA_SESSION_UNAVAILABLE: '店铺会话不可用',
+  PLATFORM_BUSINESS_REJECTED: '平台拒绝请求', PLATFORM_RESPONSE_INVALID: '平台返回异常',
+  PLATFORM_REQUEST_FAILED: '平台连接失败', CATEGORY_PATH_UNCONFIRMED: '店铺类目不匹配',
+  CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效' }
+const runColumns: DataTableColumns<SelectionRun> = [
+  { title: '策略名称', key: 'strategyName', minWidth: 200 },
+  { title: '发起时间', key: 'createdAt', minWidth: 180, render: row => new Date(row.createdAt * 1000).toLocaleString('zh-CN') },
+  { title: '状态', key: 'state', width: 120, render: row => runStates[row.state] ?? row.state },
+  { title: '原因', key: 'errorCode', minWidth: 160, render: row => row.errorCode ? errorLabels[row.errorCode] ?? row.errorCode : '—' },
+  { title: '操作', key: 'action', width: 100, render: row => h(NButton, { text: true, type: 'primary',
+    onClick: () => openRun(row.runId) }, { default: () => '查看' }) },
+]
+const itemColumns: DataTableColumns<SelectionItem> = [
+  { title: '排名', key: 'rank', width: 80 },
+  { title: '商品 ID', key: 'productId', minWidth: 190 },
+  { title: '类目', key: 'categoryPath', minWidth: 220, render: row => row.categoryPath?.join(' / ') || '—' },
+  { title: '补充信息', key: 'basicState', width: 110,
+    render: row => row.basicState === 'success' ? '已获取' : row.basicState === 'failed' ? '获取失败' : '等待中' },
+]
 
 async function loadGroups() {
   const result = await api.groups()
@@ -95,6 +141,19 @@ async function loadStrategies() {
   try { strategies.value = (await api.strategies()).items }
   catch (failure) { strategyError.value = failure instanceof Error ? failure.message : '加载失败' }
   finally { strategyLoading.value = false }
+}
+
+async function loadRuns() {
+  runsLoading.value = true
+  runsError.value = ''
+  try { runs.value = (await api.selectionRuns()).items }
+  catch (failure) { runsError.value = failure instanceof Error ? failure.message : '加载失败' }
+  finally { runsLoading.value = false }
+}
+
+async function openRun(id: string) {
+  try { detail.value = await api.selectionRun(id); detailDialog.value = true }
+  catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
 }
 
 function selectGroup(value: string) {
@@ -168,45 +227,125 @@ async function submitMove() {
   if (await moveSelected()) moveDialog.value = false
 }
 
+const sourceDialog = ref(false)
+const sourceCandidate = ref<Candidate | null>(null)
+const sourceReference = ref('')
+const savingSource = ref(false)
+const collectingIds = ref(new Set<string>())
+const collectionDialog = ref(false)
+const collectionResult = ref<CollectionStatus | null>(null)
+const collectionLabels: Record<string, string> = { submitting: '提交中', queued: '等待采集', running: '采集中',
+  completed: '已处理', attention: '需要处理', saved: '已入库', exists: '商品已存在', skipped: '已跳过',
+  failed: '采集失败', uncertain: '结果待确认' }
+async function collectCandidate(candidate: Candidate) {
+  if (collectingIds.value.has(candidate.candidateId)) return
+  collectingIds.value = new Set(collectingIds.value).add(candidate.candidateId)
+  try { collectionResult.value = await api.submitCollection(candidate.candidateId); collectionDialog.value = true }
+  catch (failure) { message.error(failure instanceof Error ? failure.message : '提交失败') }
+  finally { const next = new Set(collectingIds.value); next.delete(candidate.candidateId); collectingIds.value = next }
+}
+async function showCollection(candidate: Candidate) {
+  try { collectionResult.value = await api.collectionStatus(candidate.candidateId); collectionDialog.value = true }
+  catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+function openSource(candidate: Candidate) {
+  sourceCandidate.value = candidate
+  sourceReference.value = ''
+  sourceDialog.value = true
+}
+async function saveSource() {
+  if (!sourceCandidate.value || !sourceReference.value.trim() || savingSource.value) return
+  savingSource.value = true
+  try {
+    await api.updateSource(sourceCandidate.value.candidateId, sourceReference.value.trim())
+    sourceDialog.value = false
+    await loadCandidates()
+    message.success('已确认')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
+  finally { savingSource.value = false }
+}
+
 const strategyDialog = ref(false)
 const editingStrategy = ref<Strategy | null>(null)
-const strategyName = ref('')
-const aiCriteria = ref('')
-function openStrategy(strategy: Strategy) {
+const scheduleDialog = ref(false)
+const scheduleStrategy = ref<Strategy | null>(null)
+const scheduleEnabled = ref(false)
+const scheduleKind = ref<'daily' | 'hourly'>('daily')
+const scheduleTime = ref('09:00')
+const scheduleInterval = ref(1)
+const scheduleSaving = ref(false)
+const scheduleKinds = [{ label: '每天', value: 'daily' }, { label: '按小时', value: 'hourly' }]
+const scheduleIntervals = [1, 2, 3, 4, 6, 8, 12, 24].map(value => ({ label: `${value} 小时`, value }))
+async function openSchedule(strategy: Strategy) {
+  try {
+    const { schedule } = await api.strategySchedule(strategy.strategyId)
+    scheduleStrategy.value = strategy
+    scheduleEnabled.value = schedule?.enabled ?? false
+    scheduleKind.value = schedule?.kind ?? 'daily'
+    scheduleTime.value = schedule?.local_time ?? '09:00'
+    scheduleInterval.value = schedule?.interval_hours ?? 1
+    scheduleDialog.value = true
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+async function saveSchedule() {
+  if (!scheduleStrategy.value || scheduleSaving.value) return
+  if (scheduleKind.value === 'daily' && !/^([01]\d|2[0-3]):[0-5]\d$/.test(scheduleTime.value)) {
+    message.error('请输入有效时间'); return
+  }
+  scheduleSaving.value = true
+  try {
+    await api.saveStrategySchedule(scheduleStrategy.value.strategyId, {
+      enabled: scheduleEnabled.value, kind: scheduleKind.value,
+      local_time: scheduleKind.value === 'daily' ? scheduleTime.value : null,
+      interval_hours: scheduleKind.value === 'hourly' ? scheduleInterval.value : null,
+    })
+    scheduleDialog.value = false
+    message.success('已保存')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
+  finally { scheduleSaving.value = false }
+}
+function openStrategy(strategy: Strategy | null) {
   editingStrategy.value = strategy
-  strategyName.value = strategy.name
-  aiCriteria.value = typeof strategy.conditions.aiCriteria === 'string' ? strategy.conditions.aiCriteria : ''
   strategyDialog.value = true
 }
-async function saveStrategy() {
-  if (!editingStrategy.value || !strategyName.value.trim()) return false
-  try {
-    await api.updateStrategy(editingStrategy.value, strategyName.value.trim(), aiCriteria.value.trim() || null)
-    await loadStrategies()
-    message.success('已保存')
-    return true
-  } catch (failure) {
-    message.error(failure instanceof Error ? failure.message : '保存失败')
-    return false
-  }
-}
-async function submitStrategy() {
-  if (await saveStrategy()) strategyDialog.value = false
-}
 async function runStrategy(strategy: Strategy) {
-  try { await api.runStrategy(strategy.strategyId); message.success('已发起') }
+  if (runningStrategies.value.has(strategy.strategyId)) return
+  runningStrategies.value = new Set(runningStrategies.value).add(strategy.strategyId)
+  let submission = pendingSubmissions.get(strategy.strategyId)
+  if (!submission || submission.version !== strategy.version) {
+    submission = { key: crypto.randomUUID(), version: strategy.version }
+    pendingSubmissions.set(strategy.strategyId, submission)
+  }
+  try {
+    await api.runStrategy(strategy, submission.key)
+    pendingSubmissions.delete(strategy.strategyId)
+    message.success('已发起')
+  }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '发起失败') }
+  finally {
+    const next = new Set(runningStrategies.value)
+    next.delete(strategy.strategyId)
+    runningStrategies.value = next
+  }
 }
 
 watch(page, () => { selectedKeys.value = []; void loadCandidates() })
-watch(activeTab, tab => { if (tab === 'strategies' && can('strategy.read')) void loadStrategies() })
+watch(activeTab, tab => {
+  if (tab === 'strategies' && can('strategy.read')) void loadStrategies()
+  if (tab === 'runs' && can('selection.read')) void loadRuns()
+})
 onMounted(async () => {
   try {
     const info = await api.permissions() as { items: { id: string; canGrant: boolean }[] }
     permissions.value = new Set(info.items.filter(item => item.canGrant).map(item => item.id))
     await Promise.all([loadGroups(), loadCandidates(), api.capabilities().then(value => { capabilities.value = value })])
   } catch (failure) { error.value = failure instanceof Error ? failure.message : '加载失败' }
+  runTimer = window.setInterval(() => {
+    if (activeTab.value === 'runs' && can('selection.read') && !runsLoading.value
+        && runs.value.some(run => run.state === 'queued' || run.state === 'running')) void loadRuns()
+  }, 5000)
 })
+onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
 </script>
 
 <template>
@@ -237,9 +376,14 @@ onMounted(async () => {
         </div>
       </section>
     </template>
-    <section v-else class="results">
+    <section v-else-if="activeTab === 'strategies'" class="results">
+      <div class="result-actions"><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
       <DataTable :columns="strategyColumns" :data="strategies" :loading="strategyLoading" :error="strategyError"
         show-header-when-empty empty-description="暂无选品策略" @retry="loadStrategies" />
+    </section>
+    <section v-else class="results">
+      <DataTable :columns="runColumns" :data="runs" :loading="runsLoading" :error="runsError"
+        show-header-when-empty empty-description="暂无获取记录" @retry="loadRuns" />
     </section>
 
     <NModal v-model:show="groupDialog" preset="dialog" :title="editingGroup ? '重命名' : '新建分组'">
@@ -256,16 +400,34 @@ onMounted(async () => {
           <NButton type="primary" :loading="moving" @click="submitMove">确定</NButton></NSpace>
       </template>
     </NModal>
-    <NModal v-model:show="strategyDialog" preset="dialog" title="编辑策略">
-      <div class="strategy-form">
-        <NInput v-model:value="strategyName" maxlength="120" placeholder="策略名称" />
-        <NInput v-model:value="aiCriteria" type="textarea" maxlength="2000" placeholder="AI 判断条件" />
-      </div>
-      <template #action>
-        <NSpace><NButton @click="strategyDialog = false">取消</NButton>
-          <NButton type="primary" @click="submitStrategy">保存</NButton></NSpace>
-      </template>
+    <NModal v-model:show="sourceDialog" preset="dialog" title="确认货源">
+      <NInput v-model:value="sourceReference" maxlength="500" placeholder="货源标识或链接" />
+      <template #action><NSpace><NButton @click="sourceDialog = false">取消</NButton>
+        <NButton type="primary" :loading="savingSource" @click="saveSource">确认</NButton></NSpace></template>
     </NModal>
+    <NModal v-model:show="collectionDialog" preset="dialog" title="采集状态">
+      <p>{{ collectionLabels[collectionResult?.itemStatus ?? ''] ?? collectionLabels[collectionResult?.state ?? ''] ?? collectionResult?.state }}</p>
+      <p v-if="collectionResult?.productLibraryId">商品库 ID：{{ collectionResult.productLibraryId }}</p>
+      <template #action><NButton @click="collectionDialog = false">关闭</NButton></template>
+    </NModal>
+    <NModal v-model:show="scheduleDialog" preset="dialog" title="选品定时">
+      <NSpace vertical :size="16">
+        <NSpace align="center"><span>启用</span><NSwitch v-model:value="scheduleEnabled" /></NSpace>
+        <NSelect v-model:value="scheduleKind" :options="scheduleKinds" />
+        <NInput v-if="scheduleKind === 'daily'" v-model:value="scheduleTime" placeholder="09:00" maxlength="5" />
+        <NSelect v-else v-model:value="scheduleInterval" :options="scheduleIntervals" />
+      </NSpace>
+      <template #action><NSpace><NButton @click="scheduleDialog = false">取消</NButton>
+        <NButton type="primary" :loading="scheduleSaving" @click="saveSchedule">保存</NButton></NSpace></template>
+    </NModal>
+    <NModal v-model:show="detailDialog" preset="card" title="获取结果" class="detail-modal">
+      <div v-if="detail?.errorCode" class="detail-error">{{ errorLabels[detail.errorCode] ?? detail.errorCode }}</div>
+      <div v-for="item in detail?.errorDetails ?? []" :key="`${item.operation}-${item.code}-${item.platformCode}`" class="detail-error">
+        {{ item.code ? errorLabels[item.code] ?? item.code : '获取失败' }}<template v-if="item.platformCode !== null">（{{ item.platformCode }}）</template>
+      </div>
+      <DataTable :columns="itemColumns" :data="detail?.items ?? []" show-header-when-empty empty-description="暂无商品" />
+    </NModal>
+    <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy" :can-load="capabilities.selectionExecution" @saved="loadStrategies" />
   </div>
 </template>
 
@@ -294,5 +456,7 @@ onMounted(async () => {
   background: var(--bg-surface);
 }
 .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
-.strategy-form { display: grid; gap: var(--space-3); }
+.result-actions { display: flex; justify-content: flex-end; padding-bottom: var(--space-3); }
+.detail-modal { width: min(900px, 95vw); }
+.detail-error { color: var(--text-secondary); margin-bottom: var(--space-2); }
 </style>

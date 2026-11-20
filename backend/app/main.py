@@ -1,4 +1,6 @@
 from contextlib import asynccontextmanager
+from contextlib import suppress
+import asyncio
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -7,6 +9,8 @@ from app.config import Settings, settings_from_environment
 from app.database import Database
 from app.security.api import router as token_router
 from app.selection.api import router as selection_router
+from app.selection.worker_delivery import router as worker_delivery_router
+from app.selection.orchestrator import run_forever
 from app.selection.service import DomainError
 
 
@@ -20,14 +24,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.database = Database(settings)
         if settings.local_schema:
             app.state.database.initialize_local_schema()
+        dispatcher = None
+        if settings.selection_enabled:
+            if not settings.center_origin or not settings.center_token or not settings.public_origin:
+                raise RuntimeError('Worker 选品连接未配置')
+            if not 1 <= settings.shop_interval_seconds <= 3600:
+                raise RuntimeError('店铺请求间隔配置无效')
+            dispatcher = asyncio.create_task(run_forever(app), name='operations-selection-dispatcher')
         try:
             yield
         finally:
+            if dispatcher is not None:
+                dispatcher.cancel()
+                with suppress(asyncio.CancelledError):
+                    await dispatcher
             app.state.database.engine.dispose()
 
     app = FastAPI(title="运营中心", lifespan=lifespan)
     app.include_router(token_router)
     app.include_router(selection_router)
+    app.include_router(worker_delivery_router)
 
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError):

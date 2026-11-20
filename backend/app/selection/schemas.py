@@ -92,3 +92,28 @@ class StrategyCreate(Input):
 
 class StrategyUpdate(StrategyCreate):
     expected_version: int = Field(ge=1, strict=True, alias="expectedVersion")
+
+
+class RunSubmission(Input):
+    submission_key: UUID = Field(alias='submissionKey')
+    expected_version: int = Field(ge=1, strict=True, alias='expectedVersion')
+
+
+class ScheduledSubmission(Input):
+    strategy_id: UUID = Field(alias='strategyId')
+    submission_key: UUID = Field(alias='submissionKey')
+
+
+class ScheduleUpdate(Input):
+    enabled: bool = Field(default=False, strict=True)
+    kind: Literal['daily', 'hourly']
+    local_time: str | None = Field(default=None, pattern=r'^([01]\d|2[0-3]):[0-5]\d$')
+    interval_hours: int | None = Field(default=None, ge=1, le=24, strict=True)
+
+    @model_validator(mode='after')
+    def valid_rule(self):
+        if self.kind == 'daily' and (self.local_time is None or self.interval_hours is not None):
+            raise ValueError('每日计划需要时间')
+        if self.kind == 'hourly' and (self.local_time is not None or self.interval_hours is None):
+            raise ValueError('小时计划需要间隔')
+        return self

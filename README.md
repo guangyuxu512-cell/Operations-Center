@@ -5,7 +5,9 @@
 ## 当前进度
 
 - 候选池和分组可保存；货源确认后才能移入默认的「待采集」分组。
-- 策略支持接口保存和编辑；Worker 选品、手动执行、定时、采集与商品库对接尚未接入。
+- 策略支持保存、编辑和手动发起选品；类目和榜单由设备 Worker 使用本机店铺会话读取，默认关闭，需与匹配的中控及 Worker 一起启用。
+- 货源确认后可显式提交采集插件，采集插件按其现有配置接入商品库；该对接默认关闭。
+- 策略定时交由中控现有调度器执行，默认关闭；只触发新配置的计划，旧选品计划不会自动恢复。
 - 独立 Token 接口支持权限、分组范围、撤销及授权查看可恢复的 Token。统一 Token 管理前端尚未接入。
 - 不连接生产环境，不迁移旧记录，不修改中控的旧选品功能。
 
@@ -19,6 +21,8 @@ pnpm install --frozen-lockfile
 ```
 
 启动后端前，在当前进程安全设置 `OPS_ADMIN_TOKEN`（至少 32 字节）、`OPS_TOKEN_RECOVERY_KEY`（至少 32 字节）以及 `OPS_LOCAL_INIT_SCHEMA=1`。开发数据默认存放在项目的 `.runtime`；也可用 `OPS_STATE_DIR` 和 `OPS_DATABASE_URL` 指定独立位置。不要使用生产凭据作为本地测试数据。
+
+生产使用独立数据库和受保护的环境文件，先用迁移账号执行 Alembic，再以受限应用账号运行 `deploy/production/compose.yaml`。服务仅监听本机 18521；前端发布到现有域名的 `/operations/`，具体路由由中控反向代理提供。`OPS_SELECTION_ENABLED`、`OPS_CENTRAL_SCHEDULE_ENABLED` 和 `OPS_COLLECTOR_ENABLED` 默认关闭，分别在对应服务与授权验证后启用。
 
 ```powershell
 cd backend
