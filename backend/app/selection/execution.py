@@ -1,0 +1,185 @@
+"""Persist selection requests and dispatch only through existing Worker APIs."""
+from datetime import UTC, datetime
+import time
+from uuid import UUID, uuid4
+
+from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.config import Settings
+from app.selection.center_client import CenterClient, CenterError, EligibleShop
+from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun, Strategy
+from app.selection.request_mapping import SelectionMappingError, prepare_selection
+from app.selection.schemas import StrategyConditions
+from app.selection.service import DomainError
+
+
+ACTIVE_DISPATCH_STATES = ('creating', 'pending', 'running')
+CATEGORY_CACHE_SECONDS = 24 * 60 * 60
+
+
+def run_read(row: SelectionRun) -> dict:
+    return {'runId': row.id, 'strategyId': row.strategy_id, 'strategyVersion': row.strategy_version,
+            'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at}
+
+
+def create_run(session: Session, settings: Settings, strategy_id: str, submission_key: str, expected_version: int) -> dict:
+    if not settings.selection_enabled:
+        raise DomainError(503, 'Worker 选品尚未启用')
+    existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
+    if existing:
+        if existing.strategy_id != strategy_id or existing.strategy_version != expected_version:
+            raise DomainError(409, '提交标识已用于其他选品任务')
+        return run_read(existing)
+    strategy = session.get(Strategy, strategy_id)
+    if strategy is None:
+        raise DomainError(404, '选品策略不存在')
+    if strategy.version != expected_version:
+        raise DomainError(409, '策略已更新，请刷新后重试')
+    try:
+        conditions = StrategyConditions.model_validate(strategy.conditions)
+        prepare_selection(conditions, datetime.now(UTC))
+    except (ValueError, SelectionMappingError):
+        raise DomainError(422, '选品条件不受支持或不完整') from None
+    now = int(time.time())
+    row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=strategy.id,
+        strategy_version=strategy.version, conditions=strategy.conditions, state='queued', created_at=now, updated_at=now)
+    session.add(row)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
+        if existing and existing.strategy_id == strategy_id and existing.strategy_version == expected_version:
+            return run_read(existing)
+        raise DomainError(409, '提交标识已用于其他选品任务') from None
+    return run_read(row)
+
+
+def run_result(session: Session, run_id: str) -> dict:
+    row = session.get(SelectionRun, run_id)
+    if row is None:
+        raise DomainError(404, '选品任务不存在')
+    items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id)
+                            .order_by(SelectionItem.rank.asc().nullslast(), SelectionItem.product_id)).all()
+    errors = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+        SelectionDispatch.state == 'failed').order_by(SelectionDispatch.updated_at, SelectionDispatch.id)).all()
+    return {**run_read(row), 'errorDetails': [
+        {'operation': step.operation, 'code': step.error_code,
+         'platformCode': step.result.get('platform_code') if isinstance(step.result, dict) else None}
+        for step in errors], 'items': [
+        {'productId': item.product_id, 'rank': item.rank, 'categoryPath': item.category_path,
+         'rankData': item.rank_data, 'basicData': item.basic_data, 'basicState': item.basic_state}
+        for item in items]}
+
+
+def recent_runs(session: Session, limit: int = 30) -> dict:
+    rows = session.execute(select(SelectionRun, Strategy.name)
+        .join(Strategy, Strategy.id == SelectionRun.strategy_id)
+        .order_by(SelectionRun.created_at.desc(), SelectionRun.id.desc()).limit(limit)).all()
+    return {'items': [{**run_read(row), 'strategyName': name} for row, name in rows]}
+
+
+def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
+                preferred: tuple[str, str] | None = None, excluded_platform_ids=()) -> EligibleShop | None:
+    now = int(time.time())
+    active_devices = set(session.scalars(select(SelectionDispatch.device_id).where(
+        SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all())
+    active_platforms = set(session.scalars(select(SelectionDispatch.platform_shop_id).where(
+        SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all())
+    last = {(device, local): value for device, local, value in session.execute(
+        select(SelectionDispatch.device_id, SelectionDispatch.local_shop_id, func.max(SelectionDispatch.updated_at))
+        .group_by(SelectionDispatch.device_id, SelectionDispatch.local_shop_id)).all()}
+    last_platform = dict(session.execute(select(SelectionDispatch.platform_shop_id, func.max(SelectionDispatch.updated_at))
+                                          .group_by(SelectionDispatch.platform_shop_id)).all())
+    choices = [shop for shop in shops if shop.device_id not in active_devices
+               and shop.platform_shop_id not in active_platforms
+               and shop.platform_shop_id not in excluded_platform_ids
+               and now - last.get((shop.device_id, shop.local_shop_id), 0) >= max(1, interval)
+               and now - last_platform.get(shop.platform_shop_id, 0) >= max(1, interval)
+               and (preferred is None or (shop.device_id, shop.local_shop_id) == preferred)]
+    return min(choices, key=lambda s: (last.get((s.device_id, s.local_shop_id), 0), s.device_id, s.local_shop_id),
+               default=None)
+
+
+def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: dict, run_id: str | None = None) -> SelectionDispatch:
+    now, identifier = int(time.time()), str(uuid4())
+    row = SelectionDispatch(id=identifier, run_id=run_id, device_id=shop.device_id,
+        local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation=operation,
+        request={**values, 'operation': operation, 'correlation_id': identifier}, state='creating',
+        created_at=now, updated_at=now)
+    session.add(row)
+    if run_id:
+        run = session.get(SelectionRun, run_id)
+        if run is not None:
+            run.state, run.error_code, run.updated_at = 'running', None, now
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise DomainError(409, '店铺或设备正在执行选品，请稍后重试') from None
+    return row
+
+
+async def create_categories(session: Session, settings: Settings, *, transport=None) -> dict:
+    if not settings.selection_enabled:
+        raise DomainError(503, 'Worker 选品尚未启用')
+    try:
+        shops = await CenterClient(settings, transport=transport).available_shops()
+    except CenterError:
+        raise DomainError(503, '中控设备清单暂不可用') from None
+    if not shops:
+        raise DomainError(503, '没有可用的 Worker 店铺')
+    now = int(time.time())
+    for shop in shops:
+        cached = session.scalar(select(SelectionDispatch).where(
+            SelectionDispatch.device_id == shop.device_id, SelectionDispatch.local_shop_id == shop.local_shop_id,
+            SelectionDispatch.platform_shop_id == shop.platform_shop_id, SelectionDispatch.operation == 'categories',
+            SelectionDispatch.state == 'success', SelectionDispatch.updated_at >= now - CATEGORY_CACHE_SECONDS)
+            .order_by(SelectionDispatch.updated_at.desc()).limit(1))
+        if cached and isinstance(cached.result, dict) and isinstance(cached.result.get('data'), dict):
+            return {'queryId': cached.id, 'state': cached.state, 'data': cached.result['data']}
+    shop = choose_shop(session, shops, interval=settings.shop_interval_seconds)
+    if shop is None:
+        raise DomainError(503, '可用店铺正在执行任务，请稍后重试')
+    row = new_dispatch(session, shop, 'categories', {})
+    return {'queryId': row.id, 'state': row.state, 'data': None}
+
+
+def categories_result(session: Session, query_id: str) -> dict:
+    row = session.get(SelectionDispatch, query_id)
+    if row is None or row.operation != 'categories':
+        raise DomainError(404, '类目任务不存在')
+    return {'queryId': row.id, 'state': row.state, 'data': row.result.get('data') if row.result else None,
+            'errorCode': row.error_code}
+
+
+async def submit_creating_dispatches(app, center: CenterClient) -> None:
+    """An uncertain POST is replayed with the same correlation ID, never a new task."""
+    with app.state.database.sessions() as session:
+        rows = session.scalars(select(SelectionDispatch).where(SelectionDispatch.state == 'creating')
+                               .order_by(SelectionDispatch.created_at).limit(20)).all()
+        values = [(row.id, row.device_id, row.local_shop_id, row.platform_shop_id, dict(row.request)) for row in rows]
+    for identifier, device_id, local_id, platform_id, params in values:
+        try:
+            result = await center.submit(EligibleShop(device_id, local_id, platform_id, ''), params)
+            task_id = str(UUID(result['task_id']))
+            if result.get('target_device_id') != device_id or result.get('skill_id') != 'douyin.compass_selection':
+                raise CenterError('CENTER_RESPONSE_INVALID', False)
+        except (KeyError, TypeError, ValueError):
+            failure = CenterError('CENTER_RESPONSE_INVALID', False)
+        except CenterError as error:
+            failure = error
+        else:
+            failure = None
+        with app.state.database.sessions.begin() as session:
+            row = session.scalar(select(SelectionDispatch).where(SelectionDispatch.id == identifier).with_for_update())
+            if row is None or row.state != 'creating':
+                continue
+            if failure is None:
+                row.center_task_id, row.state = task_id, 'pending'
+                row.updated_at = int(time.time())
+            elif not failure.retryable:
+                row.state, row.error_code = 'failed', failure.code
+                row.updated_at = int(time.time())

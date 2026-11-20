@@ -1,6 +1,6 @@
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Integer, JSON, String, UniqueConstraint
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -54,5 +54,75 @@ class Strategy(Base):
     conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionRun(Base):
+    __tablename__ = "ops_selection_runs"
+    __table_args__ = (UniqueConstraint("submission_key", name="uq_selection_submission"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    submission_key: Mapped[str] = mapped_column(String(36), nullable=False)
+    strategy_id: Mapped[str] = mapped_column(String(36), ForeignKey("ops_strategies.id", ondelete="RESTRICT"), nullable=False)
+    strategy_version: Mapped[int] = mapped_column(Integer, nullable=False)
+    conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionDispatch(Base):
+    __tablename__ = "ops_selection_dispatches"
+    __table_args__ = (
+        UniqueConstraint("center_task_id", name="uq_selection_center_task"),
+        Index("uq_ops_selection_active_device", "device_id", unique=True,
+              sqlite_where=text("state IN ('creating','pending','running')"),
+              postgresql_where=text("state IN ('creating','pending','running')")),
+        Index("uq_ops_selection_active_platform_shop", "platform_shop_id", unique=True,
+              sqlite_where=text("state IN ('creating','pending','running')"),
+              postgresql_where=text("state IN ('creating','pending','running')")),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), index=True)
+    center_task_id: Mapped[str | None] = mapped_column(String(36))
+    device_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    local_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    platform_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    request: Mapped[dict] = mapped_column(JSON, nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    payload_sha256: Mapped[str | None] = mapped_column(String(64))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    error_message: Mapped[str | None] = mapped_column(String(500))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionItem(Base):
+    __tablename__ = "ops_selection_items"
+    __table_args__ = (UniqueConstraint("run_id", "product_id", name="uq_selection_run_product"),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    run_id: Mapped[str] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), nullable=False, index=True)
+    product_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    rank: Mapped[int | None] = mapped_column(Integer)
+    rank_data: Mapped[dict] = mapped_column(JSON, nullable=False)
+    category_path: Mapped[list[str] | None] = mapped_column(JSON)
+    basic_data: Mapped[dict | None] = mapped_column(JSON)
+    basic_state: Mapped[str] = mapped_column(String(24), nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class CollectionSubmission(Base):
+    __tablename__ = 'ops_collection_submissions'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='RESTRICT'),
+                                               nullable=False, unique=True)
+    collector_task_id: Mapped[str | None] = mapped_column(String(32), unique=True)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    item_status: Mapped[str | None] = mapped_column(String(32))
+    product_library_id: Mapped[str | None] = mapped_column(String(160))
+    error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)

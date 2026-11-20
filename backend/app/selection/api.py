@@ -5,7 +5,9 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 
 from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
-from app.selection.schemas import CandidateCreate, CandidateMove, GroupCreate, GroupRename, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import CandidateCreate, CandidateMove, GroupCreate, GroupRename, RunSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_result
+from app.selection.collector import status as collection_status, submit as submit_collection
 from app.selection.service import DomainError, SelectionService, candidate_read
 
 
@@ -21,8 +23,12 @@ Service = Annotated[SelectionService, Depends(service)]
 
 
 @router.get("/capabilities")
-def capabilities(_principal: Annotated[Principal, Depends(require_api_access)]):
-    return {"selectionExecution": False, "centralSchedule": False, "collector": False}
+def capabilities(request: Request, _principal: Annotated[Principal, Depends(require_api_access)]):
+    settings = request.app.state.settings
+    return {"selectionExecution": bool(settings.selection_enabled and settings.center_origin
+                                        and settings.center_token and settings.public_origin),
+            "centralSchedule": False, "collector": bool(settings.collector_enabled and settings.collector_origin
+                                                             and settings.collector_submit_token)}
 
 
 @router.get("/groups")
@@ -82,6 +88,20 @@ def move_candidate(candidate_id: UUID, body: CandidateMove, svc: Service,
     return svc.move_candidate(principal, str(candidate_id), str(body.group_id))
 
 
+@router.post('/candidates/{candidate_id}/collection', status_code=202)
+async def collect_candidate(candidate_id: UUID, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('collection.submit'))]):
+    return await submit_collection(svc, principal, str(candidate_id), request.app.state.settings,
+                                   transport=getattr(request.app.state, 'collector_transport', None))
+
+
+@router.get('/candidates/{candidate_id}/collection')
+async def get_candidate_collection(candidate_id: UUID, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
+    return await collection_status(svc, principal, str(candidate_id), request.app.state.settings,
+                                    transport=getattr(request.app.state, 'collector_transport', None))
+
+
 @router.get("/strategies")
 def strategies(svc: Service, principal: Annotated[Principal, Depends(require_permission("strategy.read"))]):
     return {"items": svc.strategies(principal)}
@@ -99,10 +119,38 @@ def update_strategy(strategy_id: UUID, body: StrategyUpdate, svc: Service,
     return svc.update_strategy(principal, str(strategy_id), body)
 
 
-@router.post("/strategies/{strategy_id}/runs")
-def run_strategy(strategy_id: UUID, svc: Service,
+@router.post("/strategies/{strategy_id}/runs", status_code=202)
+def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: Service,
                  principal: Annotated[Principal, Depends(require_permission("selection.run"))]):
     svc.allow_strategies(principal)
-    if svc.repo.strategy(str(strategy_id)) is None:
-        raise DomainError(404, "选品策略不存在")
-    raise DomainError(503, "Worker 选品能力尚未接入")
+    return create_run(svc.session, request.app.state.settings, str(strategy_id),
+                      str(body.submission_key), body.expected_version)
+
+
+@router.post('/selection-categories', status_code=202)
+async def request_categories(request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
+    svc.allow_strategies(principal)
+    return await create_categories(svc.session, request.app.state.settings,
+                                   transport=getattr(request.app.state, 'center_transport', None))
+
+
+@router.get('/selection-categories/{query_id}')
+def get_categories(query_id: UUID, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.read'))]):
+    svc.allow_strategies(principal)
+    return categories_result(svc.session, str(query_id))
+
+
+@router.get('/selection-runs/{run_id}')
+def get_run(run_id: UUID, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.read'))]):
+    svc.allow_strategies(principal)
+    return run_result(svc.session, str(run_id))
+
+
+@router.get('/selection-runs')
+def list_runs(svc: Service, principal: Annotated[Principal, Depends(require_permission('selection.read'))],
+              limit: Annotated[int, Query(ge=1, le=100)] = 30):
+    svc.allow_strategies(principal)
+    return recent_runs(svc.session, limit)

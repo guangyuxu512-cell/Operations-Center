@@ -1,0 +1,138 @@
+"""Exercise the persisted strategy state machine without a platform request."""
+import time
+from uuid import uuid4
+
+import pytest
+from sqlalchemy import select
+
+from app.config import Settings
+from app.database import Database
+from app.selection.center_client import EligibleShop
+from app.selection.execution import create_run, new_dispatch, run_result
+from app.selection.models import SelectionDispatch, SelectionRun, Strategy
+from app.selection.orchestrator import _advance
+from app.selection.service import DomainError
+
+
+@pytest.fixture
+def state(tmp_path):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+                        state_dir=tmp_path, admin_token=None, recovery_key=None,
+                        local_schema=True, selection_enabled=True, shop_interval_seconds=1)
+    database = Database(settings)
+    database.initialize_local_schema()
+    shop = EligibleShop(str(uuid4()), 'local-1', '123', '测试店')
+    now, strategy_id = int(time.time()), str(uuid4())
+    conditions = {'industryId': '7', 'categoryIds': ['101'], 'period': '7d',
+                  'brand': 'known', 'rankFrom': 1, 'rankTo': 10}
+    with database.sessions.begin() as session:
+        session.add(Strategy(id=strategy_id, name='测试', name_key='测试', conditions=conditions,
+                             enabled=True, version=1, created_at=now, updated_at=now))
+    with database.sessions() as session:
+        run_id = create_run(session, settings, strategy_id, str(uuid4()), 1)['runId']
+    yield database, settings, shop, run_id
+    database.engine.dispose()
+
+
+def advance(state, shops=None):
+    database, settings, shop, run_id = state
+    with database.sessions() as session:
+        _advance(session, settings, run_id, [shop] if shops is None else shops)
+
+
+def finish(state, operation, data=None, *, code=None):
+    database, _settings, _shop, run_id = state
+    with database.sessions.begin() as session:
+        step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == operation, SelectionDispatch.state == 'creating')).one()
+        step.state = 'failed' if code else 'success'
+        step.error_code = code
+        step.result = {'data': data} if data is not None else {'kind': 'douyin.compass_selection'}
+        step.updated_at = int(time.time()) - 5
+        return dict(step.request)
+
+
+def category_tree():
+    return {'industry_id': '7', 'nodes': [{'category_id': '7', 'name': '行业', 'children': [
+        {'category_id': '101', 'name': '类目', 'children': []}]}]}
+
+
+def test_strategy_advances_categories_rank_and_basic_without_adding_candidates(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    rank_request = finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 1},
+        'data_result': [{'product_info': {'id': '1000000000000000001', 'rank': 1, 'leaf_category_id': '101'}}]})
+    assert rank_request['industry_id'] == '7' and rank_request['category_id'] == '101'
+    assert rank_request['brand_type'] == '1' and rank_request['date_type'] == '21'
+    advance(state)
+    basic_request = finish(state, 'basic', {'product_id': '1000000000000000001',
+        'cid_info': ['行业', '类目'], 'bad_comment_rate': {'value': {'value': 0, 'unit': 4}}})
+    assert basic_request['product_id'] == '1000000000000000001'
+    advance(state)
+    with database.sessions() as session:
+        result = run_result(session, run_id)
+        assert result['state'] == 'succeeded'
+        assert result['items'][0]['basicData']['bad_comment_rate']['value']['value'] == 0
+        from app.selection.models import Candidate
+        assert session.scalars(select(Candidate)).all() == []
+
+
+def test_empty_seven_day_rank_uses_existing_previous_day_fallback_once(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    primary = finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 0}, 'data_result': []})
+    advance(state)
+    backup = finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 0}, 'data_result': []})
+    assert backup['begin_date'] != primary['begin_date']
+    advance(state)
+    with database.sessions() as session:
+        assert session.get(SelectionRun, run_id).state == 'succeeded'
+        assert len(session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()) == 2
+
+
+def test_active_device_and_same_platform_shop_cannot_be_dispatched_twice(state):
+    database, _settings, shop, _run_id = state
+    with database.sessions() as session:
+        new_dispatch(session, shop, 'categories', {})
+    with database.sessions() as session:
+        with pytest.raises(DomainError) as duplicate_device:
+            new_dispatch(session, EligibleShop(shop.device_id, 'other', 'different', ''), 'categories', {})
+        assert duplicate_device.value.status == 409
+    with database.sessions() as session:
+        with pytest.raises(DomainError) as duplicate_shop:
+            new_dispatch(session, EligibleShop(str(uuid4()), 'other', shop.platform_shop_id, ''), 'categories', {})
+        assert duplicate_shop.value.status == 409
+
+
+def test_category_mismatch_fails_without_rank_request(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', {'industry_id': '7', 'nodes': []})
+    advance(state)
+    with database.sessions() as session:
+        run = session.get(SelectionRun, run_id)
+        assert (run.state, run.error_code) == ('failed', 'CATEGORY_PATH_UNCONFIRMED')
+        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()
+
+
+def test_offline_category_worker_revalidates_on_another_shop(state):
+    database, _settings, shop, run_id = state
+    other = EligibleShop(str(uuid4()), 'local-2', '456', '另一家店')
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state, [other])
+    with database.sessions() as session:
+        pending = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.state == 'creating')).one()
+        assert (pending.operation, pending.platform_shop_id) == ('categories', other.platform_shop_id)
+        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()
+    finish(state, 'categories', category_tree())
+    advance(state, [other])
+    with database.sessions() as session:
+        pending = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.state == 'creating')).one()
+        assert (pending.operation, pending.platform_shop_id) == ('rank', other.platform_shop_id)

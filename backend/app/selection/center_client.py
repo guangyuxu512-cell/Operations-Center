@@ -1,0 +1,130 @@
+"""Use the existing scoped center APIs; never send shop sessions to center."""
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+import re
+from uuid import UUID
+
+import httpx
+
+from app.config import Settings
+from app.selection.worker_delivery import _safe_origin
+
+
+SKILL_ID = 'douyin.compass_selection'
+
+
+class CenterError(Exception):
+    def __init__(self, code: str, retryable: bool):
+        self.code, self.retryable = code, retryable
+        super().__init__(code)
+
+
+@dataclass(frozen=True)
+class EligibleShop:
+    device_id: str
+    local_shop_id: str
+    platform_shop_id: str
+    shop_name: str
+
+
+def _supported_worker(value: str) -> bool:
+    match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[-+].*)?', value or '')
+    return bool(match and tuple(map(int, match.groups())) >= (0, 5, 9))
+
+
+class CenterClient:
+    def __init__(self, settings: Settings, *, transport=None):
+        self.settings = settings
+        self.transport = transport
+
+    def _headers(self):
+        token = self.settings.center_token
+        if not token or len(token) > 4096 or any(char in token for char in '\r\n\0'):
+            raise CenterError('CENTER_CREDENTIAL_UNCONFIGURED', False)
+        headers = {'Authorization': 'Bearer ' + token}
+        if self.settings.center_team_id:
+            try:
+                headers['X-Team-ID'] = str(UUID(self.settings.center_team_id))
+            except ValueError:
+                raise CenterError('CENTER_TEAM_INVALID', False) from None
+        return headers
+
+    async def _request(self, method: str, path: str, *, body=None, query=None):
+        try:
+            origin = _safe_origin(self.settings.center_origin)
+            async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False,
+                                         transport=self.transport) as client:
+                response = await client.request(method, origin + path, headers=self._headers(), json=body, params=query)
+        except CenterError:
+            raise
+        except (httpx.HTTPError, OSError):
+            raise CenterError('CENTER_UNAVAILABLE', True) from None
+        except Exception:
+            raise CenterError('CENTER_CONFIGURATION_INVALID', False) from None
+        if response.status_code in (401, 403):
+            raise CenterError('CENTER_ACCESS_DENIED', False)
+        if response.status_code in (408, 429) or response.status_code >= 500:
+            raise CenterError('CENTER_UNAVAILABLE', True)
+        if not response.is_success:
+            raise CenterError('CENTER_REQUEST_REJECTED', False)
+        try:
+            return response.json()
+        except ValueError:
+            raise CenterError('CENTER_RESPONSE_INVALID', True) from None
+
+    async def available_shops(self) -> list[EligibleShop]:
+        devices = []
+        for page in range(1, 21):
+            result = await self._request('GET', '/api/v1/devices', query={'page': page, 'page_size': 100})
+            if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+                raise CenterError('CENTER_RESPONSE_INVALID', True)
+            devices.extend(result['items'])
+            if page * 100 >= result.get('total', 0):
+                break
+        else:
+            raise CenterError('CENTER_DEVICE_LIMIT_EXCEEDED', False)
+        now = datetime.now(UTC)
+        shops = []
+        for device in devices:
+            runtime = device.get('worker_runtime') if isinstance(device, dict) else None
+            try:
+                device_id = str(UUID(device['device_id']))
+                last_seen = datetime.fromisoformat(runtime['last_seen_at'].replace('Z', '+00:00'))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                continue
+            if (device.get('enabled') is not True or not isinstance(runtime, dict)
+                    or runtime.get('connection_status') != 'online'
+                    or not _supported_worker(runtime.get('worker_version', ''))
+                    or last_seen.tzinfo is None or now - last_seen > timedelta(seconds=90)):
+                continue
+            capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
+            if not isinstance(capabilities, list) or not any(
+                    isinstance(item, dict) and item.get('skill_id') == SKILL_ID
+                    and item.get('runtime') == 'python' and item.get('classification') == 'business'
+                    for item in capabilities):
+                continue
+            inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops')
+            if not isinstance(inventory, dict) or inventory.get('available') is not True or not isinstance(inventory.get('shops'), list):
+                continue
+            for shop in inventory['shops']:
+                if (not isinstance(shop, dict) or shop.get('platform') != 'douyin'
+                        or shop.get('session_status') not in ('valid', 'unknown')
+                        or not isinstance(shop.get('local_shop_id'), str) or not shop['local_shop_id']
+                        or not isinstance(shop.get('platform_shop_id'), str) or not shop['platform_shop_id']):
+                    continue
+                shops.append(EligibleShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
+                                          shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else ''))
+        return shops
+
+    async def submit(self, shop: EligibleShop, params: dict) -> dict:
+        return await self._request('POST', '/api/v1/tasks', body={
+            'target_device_id': shop.device_id, 'local_shop_ids': [shop.local_shop_id],
+            'skill_id': SKILL_ID, 'input': params,
+        })
+
+    async def task(self, task_id: str) -> dict:
+        try:
+            value = str(UUID(task_id))
+        except ValueError:
+            raise CenterError('CENTER_TASK_INVALID', False) from None
+        return await self._request('GET', f'/api/v1/tasks/{value}')

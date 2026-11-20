@@ -92,3 +92,8 @@ class StrategyCreate(Input):
 
 class StrategyUpdate(StrategyCreate):
     expected_version: int = Field(ge=1, strict=True, alias="expectedVersion")
+
+
+class RunSubmission(Input):
+    submission_key: UUID = Field(alias='submissionKey')
+    expected_version: int = Field(ge=1, strict=True, alias='expectedVersion')

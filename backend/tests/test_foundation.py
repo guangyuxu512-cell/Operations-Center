@@ -3,6 +3,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
@@ -107,7 +108,8 @@ def test_strategy_versions_and_unavailable_execution(context):
     update = {"name": "选品", "conditions": conditions, "enabled": True, "expectedVersion": 1}
     assert client.put(f"/api/v1/strategies/{strategy['strategyId']}", headers=headers, json=update).json()["version"] == 2
     assert client.put(f"/api/v1/strategies/{strategy['strategyId']}", headers=headers, json=update).status_code == 409
-    assert client.post(f"/api/v1/strategies/{strategy['strategyId']}/runs", headers=headers).status_code == 503
+    assert client.post(f"/api/v1/strategies/{strategy['strategyId']}/runs", headers=headers,
+                       json={'submissionKey': str(uuid4()), 'expectedVersion': 2}).status_code == 503
     assert client.get("/api/v1/capabilities", headers=headers).json()["selectionExecution"] is False
 
 
