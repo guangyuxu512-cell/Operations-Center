@@ -65,7 +65,15 @@ def run_result(session: Session, run_id: str) -> dict:
                             .order_by(SelectionItem.rank.asc().nullslast(), SelectionItem.product_id)).all()
     errors = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
         SelectionDispatch.state == 'failed').order_by(SelectionDispatch.updated_at, SelectionDispatch.id)).all()
-    return {**run_read(row), 'errorDetails': [
+    ranks = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+        SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'processed')).all()
+    ranges = {(step.request.get('begin_date'), step.request.get('end_date')) for step in ranks
+              if isinstance(step.request, dict) and isinstance(step.request.get('begin_date'), str)
+              and isinstance(step.request.get('end_date'), str)}
+    # The only alternate scope is the existing seven-day window shifted one day earlier.
+    actual = min(ranges) if 0 < len(ranges) <= 2 else None
+    date_range = {'beginDate': actual[0], 'endDate': actual[1]} if actual else None
+    return {**run_read(row), 'actualDateRange': date_range, 'errorDetails': [
         {'operation': step.operation, 'code': step.error_code,
          'platformCode': step.result.get('platform_code') if isinstance(step.result, dict) else None}
         for step in errors], 'items': [

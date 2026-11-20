@@ -94,6 +94,7 @@ def test_strategy_advances_categories_rank_and_basic_without_adding_candidates(s
     with database.sessions() as session:
         result = run_result(session, run_id)
         assert result['state'] == 'succeeded'
+        assert result['actualDateRange'] == {'beginDate': rank_request['begin_date'], 'endDate': rank_request['end_date']}
         assert result['items'][0]['basicData']['bad_comment_rate']['value']['value'] == 0
         from app.selection.models import Candidate
         assert session.scalars(select(Candidate)).all() == []
@@ -111,7 +112,33 @@ def test_empty_seven_day_rank_uses_existing_previous_day_fallback_once(state):
     advance(state)
     with database.sessions() as session:
         assert session.get(SelectionRun, run_id).state == 'succeeded'
+        assert run_result(session, run_id)['actualDateRange'] == {
+            'beginDate': backup['begin_date'], 'endDate': backup['end_date']}
         assert len(session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()) == 2
+
+
+def test_successful_fallback_reports_its_real_dates_and_keeps_failed_attempt_for_audit(state):
+    database, _settings, _shop, run_id = state
+    with database.sessions.begin() as session:
+        run = session.get(SelectionRun, run_id)
+        run.conditions = {**run.conditions, 'brand': 'all'}
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    primary = finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'failed')).one()
+        failure.result = {'platform_code': 621000704}
+    advance(state)
+    backup = finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 0}, 'data_result': []})
+    advance(state)
+    with database.sessions() as session:
+        result = run_result(session, run_id)
+        assert result['state'] == 'succeeded'
+        assert result['actualDateRange'] == {'beginDate': backup['begin_date'], 'endDate': backup['end_date']}
+        assert backup['begin_date'] != primary['begin_date']
+        assert result['errorDetails'][0]['platformCode'] == 621000704
 
 
 def test_active_device_and_same_platform_shop_cannot_be_dispatched_twice(state):

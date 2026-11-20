@@ -421,8 +421,11 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         <NButton type="primary" :loading="scheduleSaving" @click="saveSchedule">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="detailDialog" preset="card" title="获取结果" class="detail-modal">
+      <div v-if="detail?.actualDateRange" class="detail-period">
+        数据日期：{{ detail.actualDateRange.beginDate.slice(0, 10) }} 至 {{ detail.actualDateRange.endDate.slice(0, 10) }}
+      </div>
       <div v-if="detail?.errorCode" class="detail-error">{{ errorLabels[detail.errorCode] ?? detail.errorCode }}</div>
-      <div v-for="item in detail?.errorDetails ?? []" :key="`${item.operation}-${item.code}-${item.platformCode}`" class="detail-error">
+      <div v-for="item in detail?.state === 'succeeded' ? [] : detail?.errorDetails ?? []" :key="`${item.operation}-${item.code}-${item.platformCode}`" class="detail-error">
         {{ item.code ? errorLabels[item.code] ?? item.code : '获取失败' }}<template v-if="item.platformCode !== null">（{{ item.platformCode }}）</template>
       </div>
       <DataTable :columns="itemColumns" :data="detail?.items ?? []" show-header-when-empty empty-description="暂无商品" />
@@ -458,5 +461,6 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
 .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
 .result-actions { display: flex; justify-content: flex-end; padding-bottom: var(--space-3); }
 .detail-modal { width: min(900px, 95vw); }
+.detail-period { color: var(--text-secondary); margin-bottom: var(--space-2); }
 .detail-error { color: var(--text-secondary); margin-bottom: var(--space-2); }
 </style>
