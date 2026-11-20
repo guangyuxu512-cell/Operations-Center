@@ -1,0 +1,32 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { api, ApiError, setCredential } from './api'
+
+describe('运营中心 API', () => {
+  beforeEach(() => setCredential('test-only-fake-credential'))
+  afterEach(() => { setCredential(''); vi.unstubAllGlobals() })
+
+  it('查询今日候选时保留分组和分页，并使用授权头', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({
+      items: [{ candidateId: 'one', productId: '1000000000000000001', categoryPath: ['家居'], groupId: 'g' }],
+      total: 1, offset: 20, limit: 20,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetcher)
+    const result = await api.candidates('g', 20, 20)
+    expect(result.items[0]?.productId).toBe('1000000000000000001')
+    const [url, options] = fetcher.mock.calls[0]
+    expect(url).toBe('/api/v1/candidates?today=true&offset=20&limit=20&groupId=g')
+    expect((options.headers as Headers).get('Authorization')).toMatch(/^Bearer /)
+  })
+
+  it('未授权时通知页面退出，并保留可读错误', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response(JSON.stringify({ detail: '访问未授权' }), {
+      status: 401, headers: { 'Content-Type': 'application/json' },
+    })))
+    const listener = vi.fn()
+    window.addEventListener('operations:unauthorized', listener)
+    try {
+      await expect(api.groups()).rejects.toThrow(ApiError)
+      expect(listener).toHaveBeenCalledOnce()
+    } finally { window.removeEventListener('operations:unauthorized', listener) }
+  })
+})

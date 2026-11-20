@@ -1,0 +1,38 @@
+# 运营中心
+
+独立的选品与运营业务服务。调度由中控负责，店铺 Session 留在 Worker 所在电脑。
+
+## 当前进度
+
+- 候选池和分组可保存；货源确认后才能移入默认的「待采集」分组。
+- 策略支持接口保存和编辑；Worker 选品、手动执行、定时、采集与商品库对接尚未接入。
+- 独立 Token 接口支持权限、分组范围、撤销及授权查看可恢复的 Token。统一 Token 管理前端尚未接入。
+- 不连接生产环境，不迁移旧记录，不修改中控的旧选品功能。
+
+## 本地开发
+
+需要 Python 3.12、Node.js 24 和 pnpm（版本见 `package.json`）。依次安装：
+
+```powershell
+python -m pip install -e 'backend[test]'
+pnpm install --frozen-lockfile
+```
+
+启动后端前，在当前进程安全设置 `OPS_ADMIN_TOKEN`（至少 32 字节）、`OPS_TOKEN_RECOVERY_KEY`（至少 32 字节）以及 `OPS_LOCAL_INIT_SCHEMA=1`。开发数据默认存放在项目的 `.runtime`；也可用 `OPS_STATE_DIR` 和 `OPS_DATABASE_URL` 指定独立位置。不要使用生产凭据作为本地测试数据。
+
+```powershell
+cd backend
+python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
+```
+
+另开终端在项目根目录执行 `pnpm dev`，前端使用 `http://127.0.0.1:5195/`。API 通过同源 `/api/v1` 调用。
+
+正式环境应使用独立数据库、持久化状态目录和受保护配置，通过 Alembic 显式执行迁移。Token 恢复密钥必须妥善保存；丢失后无法查看原有可恢复 Token。
+
+## 检查
+
+```powershell
+python -m pytest backend/tests -q
+pnpm test:frontend
+pnpm build
+```

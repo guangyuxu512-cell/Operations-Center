@@ -1,0 +1,10 @@
+{
+  "name": "siyu-operations-center",
+  "private": true,
+  "packageManager": "pnpm@11.25.0",
+  "scripts": {
+    "dev": "pnpm --dir frontend dev",
+    "build": "pnpm --dir frontend build",
+    "test:frontend": "pnpm --dir frontend test"
+  }
+}

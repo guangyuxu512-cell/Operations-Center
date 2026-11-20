@@ -1,0 +1,94 @@
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
+
+
+class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, str_strip_whitespace=True)
+
+
+class GroupCreate(Input):
+    name: str = Field(min_length=1, max_length=100)
+    purpose: Literal["sourcing", "ready", "custom"] = "custom"
+
+
+class GroupRename(Input):
+    name: str = Field(min_length=1, max_length=100)
+
+
+class CandidateCreate(Input):
+    platform: Literal["douyin"] = "douyin"
+    product_id: Annotated[StrictStr, Field(pattern=r"^[0-9]{1,32}$", alias="productId")]
+    category_path: list[str] = Field(default_factory=list, max_length=12, alias="categoryPath")
+    group_id: UUID = Field(alias="groupId")
+
+    @field_validator("category_path")
+    @classmethod
+    def validate_path(cls, value):
+        if any(not part.strip() or len(part) > 100 for part in value):
+            raise ValueError("类目路径无效")
+        return [part.strip() for part in value]
+
+
+class CandidateMove(Input):
+    group_id: UUID = Field(alias="groupId")
+
+
+class SourceDecision(Input):
+    status: Literal["pending", "approved", "rejected"]
+    reference: str | None = Field(default=None, max_length=500)
+    note: str | None = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def approved_needs_reference(self):
+        if self.status == "approved" and not self.reference:
+            raise ValueError("确认货源时需要货源标识或链接")
+        return self
+
+
+class StrategyConditions(Input):
+    channel: Literal["short-video", "baiying"] = "short-video"
+    period: Literal["realtime", "1d", "7d", "30d"] = "7d"
+    industry_id: Annotated[StrictStr, Field(pattern=r"^[0-9]{1,32}$", alias="industryId")]
+    category_ids: list[Annotated[StrictStr, Field(pattern=r"^[0-9]{1,32}$")]] = Field(
+        min_length=1, max_length=3, alias="categoryIds"
+    )
+    brand: Literal["all", "known", "unknown"] = "all"
+    price_mode: Literal["all", "custom"] = Field(default="all", alias="priceMode")
+    price_above: str | None = Field(default=None, pattern=r"^\d{1,10}(\.\d{1,2})?$", alias="priceAbove")
+    price_below: str | None = Field(default=None, pattern=r"^\d{1,10}(\.\d{1,2})?$", alias="priceBelow")
+    first_listed_only: bool = Field(default=False, alias="firstListedOnly", strict=True)
+    rank_from: int = Field(default=1, ge=1, le=200, alias="rankFrom", strict=True)
+    rank_to: int = Field(default=10, ge=1, le=200, alias="rankTo", strict=True)
+    bad_comment_rate_max: Decimal | None = Field(default=None, ge=0, le=100, alias="badCommentRateMaxPercent")
+    first_on_shelf_after: date | None = Field(default=None, alias="firstOnShelfAfter")
+    ai_criteria: str | None = Field(default=None, max_length=2000, alias="aiCriteria")
+
+    @model_validator(mode="after")
+    def validate_ranges(self):
+        if self.rank_from > self.rank_to:
+            raise ValueError("排名范围无效")
+        if self.price_mode == "all" and (self.price_above is not None or self.price_below is not None):
+            raise ValueError("不限价格时不能设置价格范围")
+        if self.price_mode == "custom":
+            if self.price_above is None or self.price_below is None:
+                raise ValueError("自定义价格需要上下限")
+            try:
+                if Decimal(self.price_above) > Decimal(self.price_below):
+                    raise ValueError("价格范围无效")
+            except InvalidOperation:
+                raise ValueError("价格范围无效") from None
+        return self
+
+
+class StrategyCreate(Input):
+    name: str = Field(min_length=1, max_length=120)
+    conditions: StrategyConditions
+    enabled: bool = Field(default=True, strict=True)
+
+
+class StrategyUpdate(StrategyCreate):
+    expected_version: int = Field(ge=1, strict=True, alias="expectedVersion")
