@@ -22,6 +22,8 @@ pnpm install --frozen-lockfile
 
 启动后端前，在当前进程安全设置 `OPS_ADMIN_TOKEN`（至少 32 字节）、`OPS_TOKEN_RECOVERY_KEY`（至少 32 字节）以及 `OPS_LOCAL_INIT_SCHEMA=1`。开发数据默认存放在项目的 `.runtime`；也可用 `OPS_STATE_DIR` 和 `OPS_DATABASE_URL` 指定独立位置。不要使用生产凭据作为本地测试数据。
 
+生产使用独立数据库和受保护的环境文件，先用迁移账号执行 Alembic，再以受限应用账号运行 `deploy/production/compose.yaml`。服务仅监听本机 18521；前端发布到现有域名的 `/operations/`，具体路由由中控反向代理提供。`OPS_SELECTION_ENABLED`、`OPS_CENTRAL_SCHEDULE_ENABLED` 和 `OPS_COLLECTOR_ENABLED` 默认关闭，分别在对应服务与授权验证后启用。
+
 ```powershell
 cd backend
 python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
