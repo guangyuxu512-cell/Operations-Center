@@ -71,6 +71,7 @@ export interface SelectionRun {
   errorCode: string | null
   createdAt: number
   items?: SelectionItem[]
+  actualDateRange?: { beginDate: string; endDate: string } | null
   errorDetails?: { operation: string; code: string | null; platformCode: string | number | null }[]
 }
 
