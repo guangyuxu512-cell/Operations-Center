@@ -299,6 +299,31 @@ def test_basic_platform_rejection_is_not_guessed_to_be_a_permission_failure(stat
             SelectionDispatch.operation == 'basic')).all()) == 1
 
 
+def test_explicit_permission_denial_reassigns_only_the_affected_product(state):
+    database, settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
+    ready_basic_items(state, 2)
+    with database.sessions() as session:
+        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
+    with database.sessions.begin() as session:
+        first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        failed_shop, failed_product = first.platform_shop_id, first.request['product_id']
+        first.state, first.error_code = 'failed', 'PLATFORM_BUSINESS_REJECTED'
+        first.error_message = '平台返回无权限'
+        first.result = {'kind': 'douyin.compass_selection', 'platform_code': 600002}
+        first.updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 2
+        retry = next(step for step in active if step.request['product_id'] == failed_product)
+        other = next(step for step in active if step.request['product_id'] != failed_product)
+        assert retry.platform_shop_id != failed_shop
+        assert other.platform_shop_id == failed_shop
+
+
 def test_verified_permission_code_reassigns_without_changing_original_error(state):
     database, settings, main, run_id = state
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]

@@ -156,7 +156,13 @@ async def receive_selection_result(task_id: UUID, request: Request, response: Re
         dispatch.result = result
         dispatch.payload_sha256 = digest
         dispatch.error_code = terminal.error_code
-        dispatch.error_message = '设备选品未完成' if terminal.status == 'failed' else None
+        # Retain only this reviewed, fixed signal. Arbitrary platform or Worker
+        # messages remain discarded and never become an automatic retry rule.
+        permission_denied = (terminal.status == 'failed' and context['operation'] == 'basic'
+            and terminal.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            and isinstance(result, dict) and str(result.get('platform_code')) == '600002'
+            and terminal.error_message == '平台返回无权限')
+        dispatch.error_message = ('平台返回无权限' if permission_denied else '设备选品未完成') if terminal.status == 'failed' else None
         dispatch.updated_at = int(time.time())
         try:
             session.commit()

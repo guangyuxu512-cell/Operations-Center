@@ -4,6 +4,7 @@ import secrets
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -80,5 +81,30 @@ def test_worker_delivery_rejects_wrong_identity_or_sensitive_result(tmp_path):
         assert client.post(url, json=payload, headers=headers).status_code == 422
         with app.state.database.sessions() as session:
             assert session.scalar(select(SelectionDispatch)).state == 'creating'
+    finally:
+        client.__exit__(None, None, None)
+
+
+@pytest.mark.parametrize(('operation', 'code', 'message', 'expected'), [
+    ('basic', 600002, '平台返回无权限', '平台返回无权限'),
+    ('basic', 600002, '罗盘请求被平台拒绝', '设备选品未完成'),
+    ('basic', 123, '平台返回无权限', '设备选品未完成'),
+    ('rank', 600002, '平台返回无权限', '设备选品未完成'),
+])
+def test_only_fixed_basic_permission_signal_is_retained(tmp_path, operation, code, message, expected):
+    app, client, task_id, device_id, context = setup_app(tmp_path)
+    try:
+        context['operation'] = operation
+        with app.state.database.sessions.begin() as session:
+            session.scalar(select(SelectionDispatch)).operation = operation
+        payload = {'status':'failed', 'result':{'kind':'douyin.compass_selection', 'platform_code':code}}
+        payload.update(error_code='PLATFORM_BUSINESS_REJECTED', error_message=message)
+        headers = {'Authorization':'Bearer synthetic-worker', 'X-Device-ID':device_id}
+        response = client.post(f'/internal/worker/v1/selection-results/{task_id}', json=payload, headers=headers)
+        assert response.status_code == 200
+        with app.state.database.sessions() as session:
+            row = session.scalar(select(SelectionDispatch))
+            assert row.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            assert row.error_message == expected
     finally:
         client.__exit__(None, None, None)

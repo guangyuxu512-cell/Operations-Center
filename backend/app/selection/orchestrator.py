@@ -19,6 +19,7 @@ logger = logging.getLogger(__name__)
 _REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE', 'PLATFORM_BUSINESS_REJECTED'}
 _BASIC_REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE'}
 _BASIC_MAX_REDISPATCHES = 3
+_BASIC_PERMISSION_MESSAGE = '平台返回无权限'
 
 
 def _basic_shop_unavailable(step, settings):
@@ -28,7 +29,8 @@ def _basic_shop_unavailable(step, settings):
     platform_code = result.get('platform_code')
     return (step.error_code == 'PLATFORM_BUSINESS_REJECTED'
             and type(platform_code) in (str, int)
-            and str(platform_code) in settings.compass_basic_permission_codes)
+            and ((str(platform_code) == '600002' and step.error_message == _BASIC_PERMISSION_MESSAGE)
+                 or str(platform_code) in settings.compass_basic_permission_codes))
 
 
 def _exhausted(failures, shops):
@@ -253,10 +255,11 @@ def _advance(session, settings, run_id, shops):
 
     items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)
                             .order_by(SelectionItem.rank, SelectionItem.product_id)).all()
-    # Session failures apply to the whole run, rather than repeatedly trying
-    # the same expired store for every subsequent product.
+    # An expired session makes the whole store unusable. A permission refusal
+    # applies only to the current product until its wider scope is confirmed.
     unavailable_shops = {step.platform_shop_id for step in steps if step.operation == 'basic'
-                         and step.state == 'failed' and _basic_shop_unavailable(step, settings)}
+                         and step.state == 'failed' and step.error_code in _BASIC_REASSIGNABLE}
+    waiting = False
     for item in items:
         if item.basic_state != 'pending':
             continue
@@ -269,22 +272,22 @@ def _advance(session, settings, run_id, shops):
                          or len(failures) > _BASIC_MAX_REDISPATCHES):
             item.basic_state = 'failed'
             continue
-        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops]
+        attempted = {step.platform_shop_id for step in failures}
+        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops | attempted]
         if not eligible and failures:
             item.basic_state = 'failed'
             continue
         shop = choose_shop(session, eligible, interval=settings.compass_basic_shop_interval_seconds,
                            basic=True, device_limit=settings.compass_basic_device_limit)
         if shop is None:
-            run.error_code = 'WAITING_FOR_WORKER'
-            session.commit()
-            return
+            waiting = True
+            continue
         new_dispatch(session, shop, 'basic', {'product_id': item.product_id}, run.id)
         # Fill the currently available device/shop slots in this dispatcher
         # pass. Waiting for the next three-second tick after every dispatch
         # can serialize real requests that finish in less than one tick.
     if any(item.basic_state == 'pending' for item in items):
-        run.state, run.updated_at = 'running', int(time.time())
+        run.state, run.error_code, run.updated_at = 'running', 'WAITING_FOR_WORKER' if waiting else None, int(time.time())
         session.commit()
         return
     run.state = 'partial' if any(item.basic_state == 'failed' for item in items) else 'succeeded'
