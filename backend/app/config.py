@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import os
+import re
 from pathlib import Path
 
 
@@ -17,6 +18,10 @@ class Settings:
     selection_enabled: bool = False
     central_schedule_enabled: bool = False
     shop_interval_seconds: int = 10
+    compass_basic_shop_interval_seconds: int = 30
+    compass_basic_device_limit: int = 5
+    compass_basic_permission_codes: tuple[str, ...] = ()
+    compass_basic_cache_seconds: int = 900
     collector_origin: str | None = None
     collector_submit_token: str | None = field(default=None, repr=False)
     collector_enabled: bool = False
@@ -26,6 +31,10 @@ def settings_from_environment() -> Settings:
     root = Path(__file__).resolve().parents[2]
     state = Path(os.environ.get("OPS_STATE_DIR", str(root / ".runtime"))).resolve()
     default_database = f"sqlite+pysqlite:///{(state / 'operations.sqlite3').as_posix()}"
+    permission_codes = tuple(code.strip() for code in os.environ.get('OPS_COMPASS_BASIC_PERMISSION_CODES', '').split(',')
+                             if code.strip())
+    if any(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', code) is None for code in permission_codes):
+        raise ValueError('invalid verified Compass permission code')
     return Settings(
         database_url=os.environ.get("OPS_DATABASE_URL", default_database),
         state_dir=state,
@@ -39,6 +48,10 @@ def settings_from_environment() -> Settings:
         selection_enabled=os.environ.get("OPS_SELECTION_ENABLED") == "1",
         central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
         shop_interval_seconds=int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "10")),
+        compass_basic_shop_interval_seconds=max(1, int(os.environ.get("OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS", "30"))),
+        compass_basic_device_limit=max(1, min(5, int(os.environ.get("OPS_COMPASS_BASIC_DEVICE_LIMIT", "5")))),
+        compass_basic_permission_codes=permission_codes,
+        compass_basic_cache_seconds=max(0, min(86400, int(os.environ.get('OPS_COMPASS_BASIC_CACHE_SECONDS', '900')))),
         collector_origin=os.environ.get("OPS_COLLECTOR_ORIGIN"),
         collector_submit_token=os.environ.get("OPS_COLLECTOR_SUBMIT_TOKEN"),
         collector_enabled=os.environ.get("OPS_COLLECTOR_ENABLED") == "1",

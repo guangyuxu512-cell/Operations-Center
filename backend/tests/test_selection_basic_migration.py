@@ -1,0 +1,89 @@
+from pathlib import Path
+import os
+from uuid import uuid4
+
+from alembic import command
+from alembic.config import Config
+import pytest
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
+
+
+def test_upgrade_preserves_history_and_permits_parallel_stores(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0003_collection_submission')
+    engine = create_engine(url)
+    statement = text("INSERT INTO ops_selection_dispatches "
+        "(id,device_id,local_shop_id,platform_shop_id,operation,request,state,created_at,updated_at) "
+        "VALUES (:id,:device,:local,:shop,:operation,'{}',:state,1,1)")
+    with engine.begin() as connection:
+        connection.execute(statement, {'id': str(uuid4()), 'device': 'history', 'local': 'history',
+            'shop': 'history', 'operation': 'categories', 'state': 'success'})
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        for index in range(5):
+            connection.execute(statement, {'id': str(uuid4()), 'device': 'device', 'local': f'local-{index}',
+                'shop': f'shop-{index}', 'operation': 'basic', 'state': 'pending'})
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 6
+    with engine.begin() as connection:
+        with pytest.raises(IntegrityError):
+            connection.execute(statement, {'id': str(uuid4()), 'device': 'other', 'local': 'other',
+                'shop': 'shop-0', 'operation': 'basic', 'state': 'pending'})
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE ops_selection_dispatches SET state='success'"))
+    command.downgrade(config, '0003_collection_submission')
+    command.upgrade(config, 'head')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 6
+    engine.dispose()
+
+
+def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, monkeypatch):
+    url = os.environ.get('OPS_TEST_POSTGRES_URL')
+    if not url:
+        pytest.skip('isolated PostgreSQL not configured')
+    target = make_url(url)
+    assert target.get_backend_name() == 'postgresql' and target.host in ('127.0.0.1', 'localhost')
+    assert target.database == 'ops_ci_selection'
+    engine = create_engine(url)
+    with engine.connect() as connection:
+        assert connection.scalar(text("select to_regclass('public.alembic_version')")) is None
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0003_collection_submission')
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO ops_selection_dispatches "
+            "(id,device_id,local_shop_id,platform_shop_id,operation,request,state,created_at,updated_at) "
+            "VALUES (:id,'device','local','shop','categories','{}','success',1,1)"), {'id':str(uuid4())})
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
+        request_id, other_request = str(uuid4()), str(uuid4())
+        statement = text("INSERT INTO ops_selection_basic_requests "
+            "(id,request_key,state,created_at,updated_at) VALUES (:id,:key,'queued',1,1)")
+        connection.execute(statement, [{'id':request_id,'key':str(uuid4())},
+                                       {'id':other_request,'key':str(uuid4())}])
+        connection.execute(text("INSERT INTO ops_selection_basic_items "
+            "(id,request_id,product_id,state,from_cache,created_at,updated_at) "
+            "VALUES (:id,:request,'123','pending',false,1,1)"), {'id':str(uuid4()),'request':request_id})
+    with engine.connect() as connection:
+        transaction = connection.begin()
+        with pytest.raises(IntegrityError):
+            connection.execute(text("INSERT INTO ops_selection_basic_items "
+                "(id,request_id,product_id,state,from_cache,created_at,updated_at) "
+                "VALUES (:id,:request,'123','pending',false,1,1)"), {'id':str(uuid4()),'request':other_request})
+        transaction.rollback()
+    command.downgrade(config, '0003_collection_submission')
+    command.upgrade(config, 'head')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
+    engine.dispose()

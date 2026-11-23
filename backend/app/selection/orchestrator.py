@@ -5,11 +5,11 @@ import logging
 import time
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
-from app.selection.execution import ACTIVE_DISPATCH_STATES, CATEGORY_CACHE_SECONDS, choose_shop, new_dispatch, submit_creating_dispatches
-from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun
+from app.selection.execution import ACTIVE_DISPATCH_STATES, choose_shop, new_dispatch, submit_creating_dispatches
+from app.selection.models import SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
 from app.selection.request_mapping import CategoryNode, SelectionMappingError, ShopCategories, prepare_selection, validate_category_path
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
@@ -17,6 +17,24 @@ from app.selection.service import DomainError
 
 logger = logging.getLogger(__name__)
 _REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE', 'PLATFORM_BUSINESS_REJECTED'}
+_BASIC_REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE'}
+_BASIC_MAX_REDISPATCHES = 3
+_BASIC_PERMISSION_MESSAGE = '平台返回无权限'
+
+
+def _basic_permission_denied(step, settings):
+    result = step.result if isinstance(step.result, dict) else {}
+    platform_code = result.get('platform_code')
+    return (step.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            and type(platform_code) in (str, int)
+            and ((str(platform_code) == '600002' and step.error_message == _BASIC_PERMISSION_MESSAGE)
+                 or str(platform_code) in settings.compass_basic_permission_codes))
+
+
+def _basic_shop_unavailable(step, settings):
+    return step.error_code in _BASIC_REASSIGNABLE or _basic_permission_denied(step, settings)
+
+
 def _exhausted(failures, shops):
     """Try each eligible platform shop at most once for this request."""
     eligible = {shop.platform_shop_id for shop in shops}
@@ -52,8 +70,23 @@ def _cached_categories(session, shop):
     return session.scalar(select(SelectionDispatch).where(
         SelectionDispatch.device_id == shop.device_id, SelectionDispatch.local_shop_id == shop.local_shop_id,
         SelectionDispatch.platform_shop_id == shop.platform_shop_id, SelectionDispatch.operation == 'categories',
-        SelectionDispatch.state == 'success', SelectionDispatch.updated_at >= int(time.time()) - CATEGORY_CACHE_SECONDS)
+        SelectionDispatch.state == 'success')
         .order_by(SelectionDispatch.updated_at.desc()).limit(1))
+
+
+def _attach_cached_categories(session, run, shop):
+    cached = _cached_categories(session, shop)
+    if not cached or not isinstance(cached.result, dict) or not isinstance(cached.result.get('data'), dict):
+        _fail(run, 'CATEGORY_CACHE_MISSING')
+        session.commit()
+        return
+    now = int(time.time())
+    session.add(SelectionDispatch(id=str(uuid4()), run_id=run.id, device_id=shop.device_id,
+        local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='categories',
+        request={'operation': 'categories'}, state='success', result=cached.result,
+        created_at=now, updated_at=now))
+    run.state, run.error_code, run.updated_at = 'running', None, now
+    session.commit()
 
 
 def _shop_for_step(shops, step):
@@ -78,6 +111,7 @@ def _advance(session, settings, run_id, shops):
                      if conditions.platform_shop_id else shops)
     unavailable_code = 'SELECTED_SHOP_UNAVAILABLE' if conditions.platform_shop_id else 'NO_AVAILABLE_WORKER'
     steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run.id)
+                            .where(or_(SelectionDispatch.basic_request_id.is_(None), SelectionDispatch.operation != 'basic'))
                             .order_by(SelectionDispatch.created_at, SelectionDispatch.id)).all()
     if any(step.state in ACTIVE_DISPATCH_STATES and step.operation in ('categories', 'rank') for step in steps):
         run.state, run.updated_at = 'running', int(time.time())
@@ -98,18 +132,7 @@ def _advance(session, settings, run_id, shops):
             run.error_code = unavailable_code
             session.commit()
             return
-        cached = _cached_categories(session, shop)
-        if cached and isinstance(cached.result, dict) and isinstance(cached.result.get('data'), dict):
-            now = int(time.time())
-            session.add(SelectionDispatch(id=str(uuid4()), run_id=run.id, device_id=shop.device_id,
-                local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='categories',
-                request={'operation': 'categories'}, state='success', result=cached.result,
-                created_at=now, updated_at=now))
-            run.state, run.error_code, run.updated_at = 'running', None, now
-            session.commit()
-        else:
-            run.state, run.error_code = 'running', None
-            new_dispatch(session, shop, 'categories', {}, run.id)
+        _attach_cached_categories(session, run, shop)
         return
     category_step = successful[-1]
     try:
@@ -140,7 +163,7 @@ def _advance(session, settings, run_id, shops):
                         continue
                     session.add(SelectionItem(id=str(uuid4()), run_id=run.id, product_id=product_id, rank=rank,
                         rank_data=record, category_path=category_names.get(info.get('leaf_category_id')),
-                        basic_state='pending', created_at=int(time.time())))
+                        basic_state='not_requested', created_at=int(time.time())))
                     existing.add(product_id)
                 step.state = 'processed'
             except (KeyError, TypeError, ValueError):
@@ -194,7 +217,7 @@ def _advance(session, settings, run_id, shops):
                     run.error_code = unavailable_code
                     session.commit()
                     return
-                new_dispatch(session, shop, 'categories', {}, run.id)
+                _attach_cached_categories(session, run, shop)
                 return
             category_step = other[-1]
             try:
@@ -215,7 +238,7 @@ def _advance(session, settings, run_id, shops):
                     run.error_code = 'WAITING_FOR_WORKER'
                     session.commit()
                     return
-                new_dispatch(session, shop, 'categories', {}, run.id)
+                _attach_cached_categories(session, run, shop)
                 return
             category_step = available[-1]
             try:
@@ -237,37 +260,113 @@ def _advance(session, settings, run_id, shops):
         new_dispatch(session, shop, 'rank', {**values, 'page_no': page}, run.id)
         return
 
-    items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)
-                            .order_by(SelectionItem.rank, SelectionItem.product_id)).all()
-    for item in items:
-        if item.basic_state != 'pending':
-            continue
-        if any(step.operation == 'basic' and step.request.get('product_id') == item.product_id
-               and step.state in ACTIVE_DISPATCH_STATES for step in steps):
-            continue
-        failures = [step for step in steps if step.operation == 'basic'
-                    and step.request.get('product_id') == item.product_id and step.state == 'failed']
-        if failures and (failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, shops)):
-            item.basic_state = 'failed'
-            continue
-        excluded = {step.platform_shop_id for step in failures}
-        eligible = [shop for shop in shops if shop.platform_shop_id not in excluded]
-        if not eligible and failures:
-            item.basic_state = 'failed'
-            continue
-        shop = choose_shop(session, eligible, interval=settings.shop_interval_seconds)
-        if shop is None:
-            run.error_code = 'WAITING_FOR_WORKER'
-            session.commit()
-            return
-        new_dispatch(session, shop, 'basic', {'product_id': item.product_id}, run.id)
-        return
-    if any(item.basic_state == 'pending' for item in items):
+    # Drain already claimed legacy basic work, but do not dispatch any new
+    # basic requests as a side effect of a rank run.
+    if any(step.operation == 'basic' and step.state in ACTIVE_DISPATCH_STATES for step in steps):
         run.state, run.updated_at = 'running', int(time.time())
         session.commit()
         return
+    items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)).all()
+    requested = set(session.scalars(select(SelectionBasicItem.product_id).join(
+        SelectionBasicRequest, SelectionBasicItem.request_id == SelectionBasicRequest.id).where(
+            SelectionBasicRequest.run_id == run.id, SelectionBasicItem.state == 'pending')).all())
+    for item in items:
+        if item.basic_state == 'pending' and item.product_id not in requested:
+            item.basic_state = 'not_requested'
     run.state = 'partial' if any(item.basic_state == 'failed' for item in items) else 'succeeded'
     run.error_code, run.updated_at = None, int(time.time())
+    session.commit()
+
+
+def _set_basic_item(session, request, item, state, data=None, error=None, shop_id=None):
+    item.state, item.data, item.error_code = state, data, error
+    item.source_shop_id, item.updated_at = shop_id, int(time.time())
+    if request.run_id:
+        source = session.scalar(select(SelectionItem).where(SelectionItem.run_id == request.run_id,
+                                                            SelectionItem.product_id == item.product_id))
+        if source is not None:
+            source.basic_state, source.basic_data = state, data
+
+
+def _advance_basic(session, settings, request_id, shops):
+    request = session.scalar(select(SelectionBasicRequest).where(SelectionBasicRequest.id == request_id).with_for_update())
+    if request is None or request.state not in ('queued', 'running'):
+        return
+    items = session.scalars(select(SelectionBasicItem).where(SelectionBasicItem.request_id == request.id)
+                            .order_by(SelectionBasicItem.created_at, SelectionBasicItem.id)).all()
+    steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.basic_request_id == request.id)
+                            .order_by(SelectionDispatch.created_at, SelectionDispatch.id)).all()
+    by_product = {item.product_id: item for item in items}
+    for step in steps:
+        if step.state != 'success':
+            continue
+        product_id = step.request.get('product_id')
+        item = by_product.get(product_id)
+        data = step.result.get('data') if isinstance(step.result, dict) else None
+        if item is None:
+            continue
+        if not isinstance(data, dict) or data.get('product_id') != product_id:
+            _set_basic_item(session, request, item, 'failed', error='PLATFORM_RESPONSE_INVALID')
+        else:
+            _set_basic_item(session, request, item, 'success', data=data, shop_id=step.platform_shop_id)
+        step.state = 'processed'
+    session.flush()
+    # Multiple batches from one rank run share its negative observations;
+    # a new rank run (or an independent batch) starts with a clean slate.
+    scope_steps = steps
+    scope_items = items
+    if request.run_id:
+        scope_ids = list(session.scalars(select(SelectionBasicRequest.id).where(
+            SelectionBasicRequest.run_id == request.run_id)).all())
+        scope_steps = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.basic_request_id.in_(scope_ids), SelectionDispatch.state == 'failed')).all()
+        scope_items = session.scalars(select(SelectionBasicItem).where(SelectionBasicItem.request_id.in_(scope_ids))).all()
+    unavailable_shops = {step.platform_shop_id for step in scope_steps if step.state == 'failed'
+                         and step.error_code in _BASIC_REASSIGNABLE}
+    category_for_product = {item.product_id: item.category_id for item in scope_items}
+    unavailable_categories = {}
+    for step in scope_steps:
+        if step.state != 'failed' or not _basic_permission_denied(step, settings):
+            continue
+        category = category_for_product.get(step.request.get('product_id'))
+        if category:
+            unavailable_categories.setdefault(category, set()).add(step.platform_shop_id)
+    waiting = False
+    for item in items:
+        if item.state != 'pending':
+            continue
+        if any(step.request.get('product_id') == item.product_id
+               and step.state in ACTIVE_DISPATCH_STATES for step in steps):
+            continue
+        failures = [step for step in steps if step.request.get('product_id') == item.product_id and step.state == 'failed']
+        if failures and (any(not _basic_shop_unavailable(step, settings) for step in failures)
+                         or len(failures) > _BASIC_MAX_REDISPATCHES):
+            _set_basic_item(session, request, item, 'failed', error=failures[-1].error_code)
+            continue
+        attempted = {step.platform_shop_id for step in failures}
+        category_exclusions = unavailable_categories.get(item.category_id, set())
+        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops | attempted | category_exclusions
+                    and (not request.platform_shop_id or shop.platform_shop_id == request.platform_shop_id)]
+        if not eligible and (failures or category_exclusions):
+            _set_basic_item(session, request, item, 'failed', error=failures[-1].error_code if failures else 'PLATFORM_BUSINESS_REJECTED')
+            continue
+        shop = choose_shop(session, eligible, interval=settings.compass_basic_shop_interval_seconds,
+                           basic=True, device_limit=settings.compass_basic_device_limit)
+        if shop is None:
+            waiting = True
+            continue
+        new_dispatch(session, shop, 'basic', {'product_id': item.product_id}, request.run_id,
+                     basic_request_id=request.id, commit=False)
+        # Fill the currently available device/shop slots in this dispatcher
+        # pass. Waiting for the next three-second tick after every dispatch
+        # can serialize real requests that finish in less than one tick.
+    if any(item.state == 'pending' for item in items):
+        request.state, request.error_code, request.updated_at = 'running', 'WAITING_FOR_WORKER' if waiting else None, int(time.time())
+        session.commit()
+        return
+    failed = sum(item.state == 'failed' for item in items)
+    request.state = 'failed' if failed == len(items) else 'partial' if failed else 'succeeded'
+    request.error_code, request.updated_at = None, int(time.time())
     session.commit()
 
 
@@ -277,7 +376,9 @@ async def tick(app):
     with app.state.database.sessions() as session:
         run_ids = list(session.scalars(select(SelectionRun.id).where(
             SelectionRun.state.in_(('queued', 'running'))).order_by(SelectionRun.created_at).limit(20)).all())
-    if not run_ids:
+        basic_ids = list(session.scalars(select(SelectionBasicRequest.id).where(
+            SelectionBasicRequest.state.in_(('queued', 'running'))).order_by(SelectionBasicRequest.created_at).limit(20)).all())
+    if not run_ids and not basic_ids:
         return
     try:
         shops = await center.available_shops()
@@ -287,6 +388,13 @@ async def tick(app):
         with app.state.database.sessions() as session:
             try:
                 _advance(session, app.state.settings, run_id, shops)
+            except DomainError as error:
+                if error.status != 409:
+                    raise
+    for request_id in basic_ids:
+        with app.state.database.sessions() as session:
+            try:
+                _advance_basic(session, app.state.settings, request_id, shops)
             except DomainError as error:
                 if error.status != 409:
                     raise

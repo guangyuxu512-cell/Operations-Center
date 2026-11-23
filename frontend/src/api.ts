@@ -87,8 +87,17 @@ export interface SelectionItem {
   productId: string
   rank: number | null
   categoryPath: string[] | null
+  rankData?: { product_info?: { image_url?: string | null; newly_on_ranking?: boolean } } | null
   basicState: string
   basicData: Record<string, unknown> | null
+}
+
+export interface SelectionBasicRequest {
+  basicRequestId: string
+  runId: string | null
+  state: 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
+  errorCode: string | null
+  items: { productId: string; basicState: string; basicData: Record<string, unknown> | null; errorCode: string | null; cached: boolean }[]
 }
 
 export interface CollectionStatus {
@@ -184,6 +193,11 @@ export const api = {
   }),
   selectionRuns: () => request<{ items: SelectionRun[] }>('/api/v1/selection-runs'),
   selectionRun: (id: string) => request<SelectionRun>(`/api/v1/selection-runs/${encodeURIComponent(id)}`),
+  requestBasic: (productIds: string[], runId?: string, requestKey?: string, platformShopId?: string) =>
+    request<SelectionBasicRequest>('/api/v1/selection-basic', {
+      method: 'POST', body: JSON.stringify({ productIds, runId, requestKey, platformShopId }),
+    }),
+  selectionBasic: (id: string) => request<SelectionBasicRequest>(`/api/v1/selection-basic/${encodeURIComponent(id)}`),
   selectionShops: () => request<{ shops: SelectionShop[] }>('/api/v1/selection-shops'),
   requestCategories: (platformShopId: string) => request<CategoryQuery>('/api/v1/selection-categories', {
     method: 'POST', body: JSON.stringify({ platformShopId }),

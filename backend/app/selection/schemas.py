@@ -104,6 +104,21 @@ class RunSubmission(Input):
     expected_version: int = Field(ge=1, strict=True, alias='expectedVersion')
 
 
+class BasicSubmission(Input):
+    product_ids: list[Annotated[StrictStr, Field(pattern=r'^[0-9]{1,32}$')]] = Field(
+        min_length=1, max_length=200, alias='productIds')
+    run_id: UUID | None = Field(default=None, alias='runId')
+    platform_shop_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=160, alias='platformShopId')]
+    request_key: UUID | None = Field(default=None, alias='requestKey')
+
+    @field_validator('product_ids')
+    @classmethod
+    def unique_products(cls, value):
+        if len(value) != len(set(value)):
+            raise ValueError('商品 ID 不能重复')
+        return value
+
+
 class ScheduledSubmission(Input):
     strategy_id: UUID = Field(alias='strategyId')
     submission_key: UUID = Field(alias='submissionKey')

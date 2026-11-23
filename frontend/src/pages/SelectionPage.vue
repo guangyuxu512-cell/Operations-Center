@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
+  NButton, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
@@ -36,6 +36,10 @@ const runsLoading = ref(false)
 const runsError = ref('')
 const detail = ref<SelectionRun | null>(null)
 const detailDialog = ref(false)
+const selectedItemKeys = ref<DataTableRowKey[]>([])
+const basicSubmitting = ref(false)
+let basicSubmission: { signature: string; key: string } | null = null
+let detailRequest = 0
 const runningStrategies = ref(new Set<string>())
 const pendingSubmissions = new Map<string, { key: string; version: number }>()
 const removingCandidates = ref(false)
@@ -113,7 +117,8 @@ const errorLabels: Record<string, string> = { NO_AVAILABLE_WORKER: '没有可用
   SHOP_SESSION_EXPIRED: '店铺登录已失效', RPA_SESSION_UNAVAILABLE: '店铺会话不可用',
   PLATFORM_BUSINESS_REJECTED: '平台拒绝请求', PLATFORM_RESPONSE_INVALID: '平台返回异常',
   PLATFORM_REQUEST_FAILED: '平台连接失败', CATEGORY_PATH_UNCONFIRMED: '店铺类目不匹配',
-  CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效', SELECTED_SHOP_UNAVAILABLE: '所选店铺当前不可用' }
+  CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效', SELECTED_SHOP_UNAVAILABLE: '所选店铺当前不可用',
+  CATEGORY_CACHE_MISSING: '请先获取所选店铺类目' }
 const runColumns: DataTableColumns<SelectionRun> = [
   { title: '策略名称', key: 'strategyName', minWidth: 200 },
   { title: '发起时间', key: 'createdAt', minWidth: 180, render: row => new Date(row.createdAt * 1000).toLocaleString('zh-CN') },
@@ -123,12 +128,32 @@ const runColumns: DataTableColumns<SelectionRun> = [
     onClick: () => openRun(row.runId) }, { default: () => '查看' }) },
 ]
 const itemColumns: DataTableColumns<SelectionItem> = [
+  { type: 'selection', width: 48, disabled: row => !can('selection.run') || row.basicState === 'pending' },
+  { title: '图片', key: 'image', width: 76, render: row => {
+    const url = row.rankData?.product_info?.image_url
+    return url ? h(NImage, { src: url, width: 48, height: 48, objectFit: 'cover' }) : '—'
+  } },
   { title: '排名', key: 'rank', width: 80 },
   { title: '商品 ID', key: 'productId', minWidth: 190 },
   { title: '类目', key: 'categoryPath', minWidth: 220, render: row => row.categoryPath?.join(' / ') || '—' },
-  { title: '补充信息', key: 'basicState', width: 110,
-    render: row => row.basicState === 'success' ? '已获取' : row.basicState === 'failed' ? '获取失败' : '等待中' },
+  { title: '上架时间', key: 'firstOnShelf', width: 135,
+    render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time : '—' },
+  { title: '差评率', key: 'badCommentRate', width: 100, render: row => formatBadRate(row.basicData) },
+  { title: '基础信息', key: 'basicState', width: 110,
+    render: row => row.basicState === 'success' ? '已获取' : row.basicState === 'failed' ? '获取失败'
+      : row.basicState === 'pending' ? '获取中' : '未获取' },
 ]
+
+function formatBadRate(data: Record<string, unknown> | null): string {
+  const outer = data?.bad_comment_rate
+  if (!outer || typeof outer !== 'object' || !('value' in outer)) return '—'
+  const inner = outer.value
+  if (!inner || typeof inner !== 'object' || !('value' in inner) || !('unit' in inner) || inner.unit !== 4) return '—'
+  const value = inner.value
+  if ((typeof value !== 'number' && typeof value !== 'string') || value === '') return '—'
+  const number = Number(value)
+  return Number.isFinite(number) && number >= 0 && number <= 1 ? `${(number * 100).toFixed(2)}%` : '—'
+}
 
 async function loadGroups() {
   const result = await api.groups()
@@ -196,8 +221,46 @@ async function loadRuns() {
 }
 
 async function openRun(id: string) {
-  try { detail.value = await api.selectionRun(id); detailDialog.value = true }
+  const current = ++detailRequest
+  try {
+    const result = await api.selectionRun(id)
+    if (current !== detailRequest) return
+    selectedItemKeys.value = []
+    detail.value = result
+    detailDialog.value = true
+  }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+
+let detailPolling = false
+async function refreshRunDetail(id: string) {
+  if (detailPolling) return
+  detailPolling = true
+  const current = detailRequest
+  try {
+    const result = await api.selectionRun(id)
+    if (current === detailRequest && detailDialog.value && detail.value?.runId === id) detail.value = result
+  } catch { /* The next refresh will retry without clearing the displayed rows. */ }
+  finally { detailPolling = false }
+}
+
+async function fetchSelectedBasic() {
+  const runId = detail.value?.runId
+  const ids = selectedItemKeys.value.map(String)
+  if (!runId || !ids.length || basicSubmitting.value) return
+  const current = detailRequest
+  const signature = `${runId}:${[...ids].sort().join(',')}`
+  if (!basicSubmission || basicSubmission.signature !== signature) basicSubmission = { signature, key: crypto.randomUUID() }
+  basicSubmitting.value = true
+  try {
+    await api.requestBasic(ids, runId, basicSubmission.key)
+    if (current !== detailRequest || detail.value?.runId !== runId) return
+    basicSubmission = null
+    selectedItemKeys.value = []
+    await refreshRunDetail(runId)
+    message.success('已发起基础信息获取')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '发起失败') }
+  finally { basicSubmitting.value = false }
 }
 
 function selectGroup(value: string) {
@@ -392,6 +455,9 @@ async function runStrategy(strategy: Strategy) {
 }
 
 watch(page, () => { selectedKeys.value = []; void loadCandidates() })
+watch(detailDialog, visible => {
+  if (!visible) { detailRequest++; selectedItemKeys.value = []; basicSubmission = null }
+})
 watch(activeTab, tab => {
   if (tab === 'strategies' && can('strategy.read')) { void loadStrategies(); void loadSelectionShops() }
   if (tab === 'runs' && can('selection.read')) void loadRuns()
@@ -405,6 +471,8 @@ onMounted(async () => {
   runTimer = window.setInterval(() => {
     if (activeTab.value === 'runs' && can('selection.read') && !runsLoading.value
         && runs.value.some(run => run.state === 'queued' || run.state === 'running')) void loadRuns()
+    if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running'
+        || detail.value.items?.some(item => item.basicState === 'pending'))) void refreshRunDetail(detail.value.runId)
   }, 5000)
 })
 onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
@@ -495,7 +563,15 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <div v-for="item in detail?.state === 'succeeded' ? [] : detail?.errorDetails ?? []" :key="`${item.operation}-${item.code}-${item.platformCode}`" class="detail-error">
         {{ item.code ? errorLabels[item.code] ?? item.code : '获取失败' }}<template v-if="item.platformCode !== null">（{{ item.platformCode }}）</template>
       </div>
-      <DataTable :columns="itemColumns" :data="detail?.items ?? []" show-header-when-empty empty-description="暂无商品" />
+      <div class="result-actions">
+        <NButton v-if="can('selection.run')" type="primary" :disabled="!selectedItemKeys.length"
+          :loading="basicSubmitting" @click="fetchSelectedBasic">获取基础信息</NButton>
+      </div>
+      <div class="detail-table">
+        <DataTable :columns="itemColumns" :data="detail?.items ?? []" :row-key="row => row.productId"
+          :checked-row-keys="selectedItemKeys" :scroll-x="900" show-header-when-empty empty-description="暂无商品"
+          @update:checked-row-keys="selectedItemKeys = $event" />
+      </div>
     </NModal>
     <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy"
       :can-load="capabilities.selectionExecution && can('selection.run')" :shops="selectionShops"
@@ -531,6 +607,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
 .pagination { display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
 .result-actions { display: flex; justify-content: flex-end; padding-bottom: var(--space-3); }
 .detail-modal { width: min(900px, 95vw); }
+.detail-table { max-height: 65vh; overflow: auto; }
 .detail-period { color: var(--text-secondary); margin-bottom: var(--space-2); }
 .detail-error { color: var(--text-secondary); margin-bottom: var(--space-2); }
 </style>

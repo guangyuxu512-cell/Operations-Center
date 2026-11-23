@@ -72,19 +72,53 @@ class SelectionRun(Base):
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class SelectionBasicRequest(Base):
+    __tablename__ = 'ops_selection_basic_requests'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(36), nullable=False, unique=True)
+    run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_selection_runs.id', ondelete='RESTRICT'))
+    platform_shop_id: Mapped[str | None] = mapped_column(String(160))
+    state: Mapped[str] = mapped_column(String(24), nullable=False, index=True)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionBasicItem(Base):
+    __tablename__ = 'ops_selection_basic_items'
+    __table_args__ = (
+        UniqueConstraint('request_id', 'product_id', name='uq_ops_basic_request_product'),
+        Index('uq_ops_basic_active_product', 'product_id', unique=True,
+              sqlite_where=text("state = 'pending'"), postgresql_where=text("state = 'pending'")),
+        Index('ix_ops_basic_product_cache', 'product_id', 'state', 'updated_at'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_selection_basic_requests.id', ondelete='RESTRICT'), nullable=False, index=True)
+    product_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    category_id: Mapped[str | None] = mapped_column(String(160))
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    data: Mapped[dict | None] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    source_shop_id: Mapped[str | None] = mapped_column(String(160))
+    from_cache: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class SelectionDispatch(Base):
     __tablename__ = "ops_selection_dispatches"
     __table_args__ = (
         UniqueConstraint("center_task_id", name="uq_selection_center_task"),
         Index("uq_ops_selection_active_device", "device_id", unique=True,
-              sqlite_where=text("state IN ('creating','pending','running')"),
-              postgresql_where=text("state IN ('creating','pending','running')")),
+              sqlite_where=text("state IN ('creating','pending','running') AND operation <> 'basic'"),
+              postgresql_where=text("state IN ('creating','pending','running') AND operation <> 'basic'")),
         Index("uq_ops_selection_active_platform_shop", "platform_shop_id", unique=True,
               sqlite_where=text("state IN ('creating','pending','running')"),
               postgresql_where=text("state IN ('creating','pending','running')")),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), index=True)
+    basic_request_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_selection_basic_requests.id', ondelete='RESTRICT'), index=True)
     center_task_id: Mapped[str | None] = mapped_column(String(36))
     device_id: Mapped[str] = mapped_column(String(36), nullable=False)
     local_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
@@ -102,7 +136,8 @@ class SelectionDispatch(Base):
 
 class SelectionItem(Base):
     __tablename__ = "ops_selection_items"
-    __table_args__ = (UniqueConstraint("run_id", "product_id", name="uq_selection_run_product"),)
+    __table_args__ = (UniqueConstraint("run_id", "product_id", name="uq_selection_run_product"),
+                      Index('ix_ops_selection_items_product_created', 'product_id', 'created_at'))
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     run_id: Mapped[str] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), nullable=False, index=True)
     product_id: Mapped[str] = mapped_column(String(32), nullable=False)
