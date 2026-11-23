@@ -1,9 +1,10 @@
 """Persist selection requests and dispatch only through existing Worker APIs."""
 from datetime import UTC, datetime
+import hashlib
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import func, select
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -132,33 +133,47 @@ def recent_runs(session: Session, limit: int = 30) -> dict:
 
 def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
                 preferred: tuple[str, str] | None = None, excluded_platform_ids=(),
-                basic: bool = False, device_limit: int = 5) -> EligibleShop | None:
+                basic: bool = False, device_limit: int = 5, interval_max: int | None = None,
+                run_id: str | None = None, page_no: int | None = None) -> EligibleShop | None:
     now = int(time.time())
     active = session.execute(select(SelectionDispatch.device_id, SelectionDispatch.operation).where(
         SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all()
-    active_devices = {device for device, operation in active if not basic or operation != 'basic'}
-    basic_counts = {}
-    for device, operation in active:
-        if operation == 'basic':
-            basic_counts[device] = basic_counts.get(device, 0) + 1
+    active_counts = {}
+    for device, _operation in active:
+        active_counts[device] = active_counts.get(device, 0) + 1
     active_platforms = set(session.scalars(select(SelectionDispatch.platform_shop_id).where(
         SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all())
-    last = {(device, local): value for device, local, value in session.execute(
-        select(SelectionDispatch.device_id, SelectionDispatch.local_shop_id, func.max(SelectionDispatch.updated_at))
-        .group_by(SelectionDispatch.device_id, SelectionDispatch.local_shop_id)).all()}
-    last_platform = dict(session.execute(select(SelectionDispatch.platform_shop_id, func.max(SelectionDispatch.updated_at))
-                                          .group_by(SelectionDispatch.platform_shop_id)).all())
-    # Dispatch timestamps have one-second precision. Wait one extra second
-    # for basic so a store moved between devices still gets the full interval.
-    minimum_gap = max(1, interval) + (1 if basic else 0)
-    choices = [shop for shop in shops if shop.device_id not in active_devices
-               and (not basic or basic_counts.get(shop.device_id, 0) < device_limit)
+    last_platform = {}
+    for platform in {shop.platform_shop_id for shop in shops}:
+        # Cached category trees are local records, not platform requests.
+        last = session.execute(select(SelectionDispatch.id, SelectionDispatch.updated_at, SelectionDispatch.run_id,
+                                      SelectionDispatch.operation, SelectionDispatch.request).where(
+            SelectionDispatch.platform_shop_id == platform, SelectionDispatch.center_task_id.is_not(None),
+            ~SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))
+            .order_by(SelectionDispatch.updated_at.desc(), SelectionDispatch.id.desc()).limit(1)).first()
+        if last is not None:
+            last_platform[platform] = last
+    def ready_at(platform):
+        last = last_platform.get(platform)
+        if last is None:
+            return 0
+        previous = last.request if isinstance(last.request, dict) else {}
+        next_page = (run_id is not None and page_no is not None and last.run_id == run_id
+                     and last.operation == 'rank' and type(previous.get('page_no')) is int
+                     and previous['page_no'] != page_no)
+        lower = 3 if next_page else max(1, interval)
+        upper = 6 if next_page else max(lower, interval_max if interval_max is not None else lower)
+        # A stable sample per completion survives process/device changes.  The
+        # extra second protects the lower bound despite integer timestamps.
+        spread = max(1, upper - lower)
+        gap = lower + int.from_bytes(hashlib.sha256(last.id.encode()).digest()[:4], 'big') % spread
+        return last.updated_at + 1 + gap
+    choices = [shop for shop in shops if active_counts.get(shop.device_id, 0) < device_limit
                and shop.platform_shop_id not in active_platforms
                and shop.platform_shop_id not in excluded_platform_ids
-               and now - last.get((shop.device_id, shop.local_shop_id), 0) >= minimum_gap
-               and now - last_platform.get(shop.platform_shop_id, 0) >= minimum_gap
+               and now >= ready_at(shop.platform_shop_id)
                and (preferred is None or (shop.device_id, shop.local_shop_id) == preferred)]
-    return min(choices, key=lambda s: (last.get((s.device_id, s.local_shop_id), 0), s.device_id, s.local_shop_id),
+    return min(choices, key=lambda s: (ready_at(s.platform_shop_id), s.device_id, s.local_shop_id),
                default=None)
 
 
@@ -226,7 +241,8 @@ async def create_categories(session: Session, settings: Settings, *, platform_sh
             .order_by(SelectionDispatch.updated_at.desc()).limit(1))
         if cached and isinstance(cached.result, dict) and isinstance(cached.result.get('data'), dict):
             return {'queryId': cached.id, 'state': cached.state, 'data': cached.result['data']}
-    shop = choose_shop(session, shops, interval=settings.shop_interval_seconds)
+    shop = choose_shop(session, shops, interval=settings.shop_interval_seconds,
+                       interval_max=settings.shop_interval_max_seconds, device_limit=settings.compass_basic_device_limit)
     if shop is None:
         raise DomainError(503, '可用店铺正在执行任务，请稍后重试')
     row = new_dispatch(session, shop, 'categories', {})
@@ -242,11 +258,13 @@ def categories_result(session: Session, query_id: str) -> dict:
             'errorCode': row.error_code, 'platformCode': result.get('platform_code')}
 
 
-async def submit_creating_dispatches(app, center: CenterClient) -> None:
+async def submit_creating_dispatches(app, center: CenterClient, *, exclude_ids=()) -> set[str]:
     """An uncertain POST is replayed with the same correlation ID, never a new task."""
     with app.state.database.sessions() as session:
-        rows = session.scalars(select(SelectionDispatch).where(SelectionDispatch.state == 'creating')
-                               .order_by(SelectionDispatch.created_at).limit(20)).all()
+        query = select(SelectionDispatch).where(SelectionDispatch.state == 'creating')
+        if exclude_ids:
+            query = query.where(SelectionDispatch.id.not_in(exclude_ids))
+        rows = session.scalars(query.order_by(SelectionDispatch.created_at).limit(20)).all()
         values = [(row.id, row.device_id, row.local_shop_id, row.platform_shop_id, dict(row.request)) for row in rows]
     for identifier, device_id, local_id, platform_id, params in values:
         try:
@@ -270,3 +288,4 @@ async def submit_creating_dispatches(app, center: CenterClient) -> None:
             elif not failure.retryable:
                 row.state, row.error_code = 'failed', failure.code
                 row.updated_at = int(time.time())
+    return {item[0] for item in values}

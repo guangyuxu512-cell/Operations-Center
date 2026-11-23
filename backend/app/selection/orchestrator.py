@@ -127,7 +127,9 @@ def _advance(session, settings, run_id, shops):
             session.commit()
             return
         excluded = {step.platform_shop_id for step in failed}
-        shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds, excluded_platform_ids=excluded)
+        shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
+                           interval_max=settings.shop_interval_max_seconds,
+                           excluded_platform_ids=excluded, device_limit=settings.compass_basic_device_limit)
         if shop is None:
             run.error_code = unavailable_code
             session.commit()
@@ -212,7 +214,9 @@ def _advance(session, settings, run_id, shops):
             prior = {step.platform_shop_id for step in failures}
             other = [step for step in successful if step.platform_shop_id not in prior]
             if not other:
-                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds, excluded_platform_ids=prior)
+                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
+                                   interval_max=settings.shop_interval_max_seconds,
+                                   excluded_platform_ids=prior, device_limit=settings.compass_basic_device_limit)
                 if shop is None:
                     run.error_code = unavailable_code
                     session.commit()
@@ -233,7 +237,8 @@ def _advance(session, settings, run_id, shops):
             # obtain and validate a tree from an available shop before continuing.
             available = [step for step in successful if _shop_for_step(ranking_shops, step) is not None]
             if not available:
-                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds)
+                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
+                                   interval_max=settings.shop_interval_max_seconds, device_limit=settings.compass_basic_device_limit)
                 if shop is None:
                     run.error_code = 'WAITING_FOR_WORKER'
                     session.commit()
@@ -250,7 +255,9 @@ def _advance(session, settings, run_id, shops):
                 session.commit()
                 return
         shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
-                           preferred=(category_step.device_id, category_step.local_shop_id))
+                           interval_max=settings.shop_interval_max_seconds,
+                           preferred=(category_step.device_id, category_step.local_shop_id),
+                           device_limit=settings.compass_basic_device_limit, run_id=run.id, page_no=page)
         if shop is None:
             run.error_code = 'WAITING_FOR_WORKER'
             session.commit()
@@ -351,6 +358,7 @@ def _advance_basic(session, settings, request_id, shops):
             _set_basic_item(session, request, item, 'failed', error=failures[-1].error_code if failures else 'PLATFORM_BUSINESS_REJECTED')
             continue
         shop = choose_shop(session, eligible, interval=settings.compass_basic_shop_interval_seconds,
+                           interval_max=settings.shop_interval_max_seconds,
                            basic=True, device_limit=settings.compass_basic_device_limit)
         if shop is None:
             waiting = True
@@ -372,12 +380,10 @@ def _advance_basic(session, settings, request_id, shops):
 
 async def tick(app):
     center = CenterClient(app.state.settings, transport=getattr(app.state, 'center_transport', None))
-    await submit_creating_dispatches(app, center)
+    attempted = await submit_creating_dispatches(app, center)
     with app.state.database.sessions() as session:
-        run_ids = list(session.scalars(select(SelectionRun.id).where(
-            SelectionRun.state.in_(('queued', 'running'))).order_by(SelectionRun.created_at).limit(20)).all())
-        basic_ids = list(session.scalars(select(SelectionBasicRequest.id).where(
-            SelectionBasicRequest.state.in_(('queued', 'running'))).order_by(SelectionBasicRequest.created_at).limit(20)).all())
+        run_ids = _next_active_batch(session, SelectionRun, app.state, 'selection_run_cursor')
+        basic_ids = _next_active_batch(session, SelectionBasicRequest, app.state, 'selection_basic_cursor')
     if not run_ids and not basic_ids:
         return
     try:
@@ -398,6 +404,26 @@ async def tick(app):
             except DomainError as error:
                 if error.status != 409:
                     raise
+    # Newly-created pages need not wait for the next scheduler tick.
+    await submit_creating_dispatches(app, center, exclude_ids=attempted)
+
+
+def _next_active_batch(session, model, state, cursor_name, limit=20):
+    """Rotate over waiting runs so a busy store cannot starve later stores."""
+    cursor = getattr(state, cursor_name, None)
+    base = select(model.created_at, model.id).where(model.state.in_(('queued', 'running')))
+    order = (model.created_at.asc(), model.id.asc())
+    if cursor is None:
+        rows = list(session.execute(base.order_by(*order).limit(limit)).all())
+    else:
+        after = or_(model.created_at > cursor[0],
+                    (model.created_at == cursor[0]) & (model.id > cursor[1]))
+        rows = list(session.execute(base.where(after).order_by(*order).limit(limit)).all())
+        if len(rows) < limit:
+            rows += list(session.execute(base.where(~after).order_by(*order).limit(limit - len(rows))).all())
+    if rows:
+        setattr(state, cursor_name, (rows[-1].created_at, rows[-1].id))
+    return [row.id for row in rows]
 
 
 async def run_forever(app):
