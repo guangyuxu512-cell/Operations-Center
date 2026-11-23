@@ -4,10 +4,18 @@ from uuid import uuid4
 
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 import pytest
 from sqlalchemy import create_engine, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import IntegrityError
+
+
+def test_migration_revision_ids_fit_postgresql_alembic_column():
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    assert all(len(revision.revision) <= 32 for revision in ScriptDirectory.from_config(config).walk_revisions())
 
 
 def test_upgrade_preserves_history_and_permits_parallel_stores(tmp_path, monkeypatch):
