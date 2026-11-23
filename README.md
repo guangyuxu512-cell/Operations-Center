@@ -45,6 +45,12 @@ pnpm build
 
 选品只选择 Worker 上报已验证罗盘会话的本机店铺；该标记不代表对所有类目都有权限。策略运行使用指定店铺已经获取的类目树校验路径，只请求榜单，不自动请求基础信息。尚未获取过类目树时先调用 `POST /api/v1/selection-categories` 并等待成功。`firstListedOnly` 只过滤榜单中的首次上榜商品。
 
+AI 可以选择长期策略或临时运行：
+
+- 临时选品：`POST /api/v1/selection-runs`，例如 `{"conditions":{"platformShopId":"<店铺ID>","industryId":"7","categoryIds":["<类目ID>"],"period":"7d","rankFrom":1,"rankTo":200},"submissionKey":"<唯一UUID>"}`。`submissionKey` 可省略；提供后可用同一标识安全重试。返回 `runId`，不会新建策略，运行记录显示为“临时选品”。
+- 长期使用：`POST /api/v1/strategies` 创建并保存策略，通过 `POST /api/v1/strategies/{strategyId}/runs` 立即运行，也可以使用现有定时接口。
+- 两种方式均通过 `GET /api/v1/selection-runs/{runId}` 读取结果，榜单项的 `basicState` 初始为 `not_requested`；需要基础信息时使用下述接口。两种运行都使用所选店铺的类目和榜单权限。
+
 基础信息由人工或 AI 显式提交：
 
 1. `POST /api/v1/selection-basic`，例如 `{"productIds":["123","456"],"runId":"<选品运行ID>","requestKey":"<唯一UUID>"}`。`runId` 可省略；提供时结果会回填该运行，商品必须属于该运行。`requestKey` 可省略；提供后可用同一标识安全重试提交。

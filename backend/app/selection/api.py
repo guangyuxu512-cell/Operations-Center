@@ -7,9 +7,9 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CategoryQueryInput, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CategoryQueryInput, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
-from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_read, run_result, selection_shops
+from app.selection.execution import categories_result, create_categories, create_direct_run, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
@@ -202,6 +202,13 @@ def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: 
     svc.allow_strategies(principal)
     return create_run(svc.session, request.app.state.settings, str(strategy_id),
                       str(body.submission_key), body.expected_version)
+
+
+@router.post('/selection-runs', status_code=202)
+def run_direct(body: DirectRunSubmission, request: Request, svc: Service,
+               principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
+    svc.allow_strategies(principal)
+    return create_direct_run(svc.session, request.app.state.settings, body.conditions, str(body.submission_key))
 
 
 @router.post('/selection-basic', status_code=202)

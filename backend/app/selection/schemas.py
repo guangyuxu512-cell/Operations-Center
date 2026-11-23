@@ -1,7 +1,7 @@
 from datetime import date
 from decimal import Decimal, InvalidOperation
 from typing import Annotated, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, field_validator, model_validator
 
@@ -102,6 +102,11 @@ class CategoryQueryInput(Input):
 class RunSubmission(Input):
     submission_key: UUID = Field(alias='submissionKey')
     expected_version: int = Field(ge=1, strict=True, alias='expectedVersion')
+
+
+class DirectRunSubmission(Input):
+    conditions: StrategyConditions
+    submission_key: UUID = Field(default_factory=uuid4, alias='submissionKey')
 
 
 class BasicSubmission(Input):

@@ -67,6 +67,10 @@ def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, mon
     command.upgrade(config, 'head')
     with engine.begin() as connection:
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
+        direct_id = str(uuid4())
+        connection.execute(text("INSERT INTO ops_selection_runs "
+            "(id,submission_key,strategy_id,strategy_version,conditions,state,created_at,updated_at) "
+            "VALUES (:id,:key,NULL,NULL,'{}','queued',1,1)"), {'id':direct_id,'key':str(uuid4())})
         request_id, other_request = str(uuid4()), str(uuid4())
         statement = text("INSERT INTO ops_selection_basic_requests "
             "(id,request_key,state,created_at,updated_at) VALUES (:id,:key,'queued',1,1)")
@@ -82,8 +86,54 @@ def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, mon
                 "(id,request_id,product_id,state,from_cache,created_at,updated_at) "
                 "VALUES (:id,:request,'123','pending',false,1,1)"), {'id':str(uuid4()),'request':other_request})
         transaction.rollback()
+    with pytest.raises(RuntimeError, match='preserved'):
+        command.downgrade(config, '0005_selection_basic_on_demand')
+    with engine.begin() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_runs WHERE id=:id'), {'id':direct_id}) == 1
+        connection.execute(text('DELETE FROM ops_selection_runs WHERE id=:id'), {'id':direct_id})
     command.downgrade(config, '0003_collection_submission')
     command.upgrade(config, 'head')
     with engine.connect() as connection:
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
+    engine.dispose()
+
+
+def test_sqlite_direct_run_migration_preserves_existing_references(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0005_selection_basic_on_demand')
+    engine = create_engine(url)
+    saved, original, direct = str(uuid4()), str(uuid4()), str(uuid4())
+    with engine.begin() as connection:
+        connection.execute(text("INSERT INTO ops_strategies "
+            "(id,name,name_key,conditions,enabled,version,created_at,updated_at) "
+            "VALUES (:id,'saved','saved','{}',true,1,1,1)"), {'id':saved})
+        connection.execute(text("INSERT INTO ops_selection_runs "
+            "(id,submission_key,strategy_id,strategy_version,conditions,state,created_at,updated_at) "
+            "VALUES (:id,:key,:strategy,1,'{}','succeeded',1,1)"),
+            {'id':original,'key':str(uuid4()),'strategy':saved})
+        connection.execute(text("INSERT INTO ops_selection_items "
+            "(id,run_id,product_id,rank_data,basic_state,created_at) "
+            "VALUES (:id,:run,'123','{}','not_requested',1)"), {'id':str(uuid4()),'run':original})
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        assert connection.execute(text('PRAGMA foreign_key_check')).all() == []
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_items WHERE run_id=:id'), {'id':original}) == 1
+        connection.execute(text("INSERT INTO ops_selection_runs "
+            "(id,submission_key,strategy_id,strategy_version,conditions,state,created_at,updated_at) "
+            "VALUES (:id,:key,NULL,NULL,'{}','queued',1,1)"), {'id':direct,'key':str(uuid4())})
+    with pytest.raises(RuntimeError, match='preserved'):
+        command.downgrade(config, '0005_selection_basic_on_demand')
+    with engine.begin() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_runs WHERE id=:id'), {'id':direct}) == 1
+        connection.execute(text('DELETE FROM ops_selection_runs WHERE id=:id'), {'id':direct})
+    command.downgrade(config, '0005_selection_basic_on_demand')
+    command.upgrade(config, 'head')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_items WHERE run_id=:id'), {'id':original}) == 1
+        assert connection.execute(text('PRAGMA foreign_key_check')).all() == []
     engine.dispose()

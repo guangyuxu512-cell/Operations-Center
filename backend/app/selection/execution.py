@@ -26,7 +26,7 @@ def category_from_rank_data(data):
 
 
 def run_read(row: SelectionRun) -> dict:
-    return {'runId': row.id, 'strategyId': row.strategy_id, 'strategyVersion': row.strategy_version,
+    return {'runId': row.id, 'submissionKey': row.submission_key, 'strategyId': row.strategy_id, 'strategyVersion': row.strategy_version,
             'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at}
 
 
@@ -67,6 +67,37 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
     return run_read(row)
 
 
+def create_direct_run(session: Session, settings: Settings, conditions: StrategyConditions, submission_key: str) -> dict:
+    """Run the existing selection flow without creating a reusable strategy."""
+    if not settings.selection_enabled:
+        raise DomainError(503, 'Worker 选品尚未启用')
+    data = conditions.model_dump(mode='json', by_alias=True)
+    existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
+    if existing:
+        if existing.strategy_id is not None or existing.conditions != data:
+            raise DomainError(409, '提交标识已用于其他选品任务')
+        return run_read(existing)
+    try:
+        prepare_selection(conditions, datetime.now(UTC))
+    except (ValueError, SelectionMappingError):
+        raise DomainError(422, '选品条件不受支持或不完整') from None
+    if not conditions.platform_shop_id:
+        raise DomainError(409, '请先选择店铺')
+    now = int(time.time())
+    row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=None, strategy_version=None,
+        conditions=data, state='queued', created_at=now, updated_at=now)
+    session.add(row)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
+        if existing and existing.strategy_id is None and existing.conditions == data:
+            return run_read(existing)
+        raise DomainError(409, '提交标识已用于其他选品任务') from None
+    return run_read(row)
+
+
 def run_result(session: Session, run_id: str) -> dict:
     row = session.get(SelectionRun, run_id)
     if row is None:
@@ -94,9 +125,9 @@ def run_result(session: Session, run_id: str) -> dict:
 
 def recent_runs(session: Session, limit: int = 30) -> dict:
     rows = session.execute(select(SelectionRun, Strategy.name)
-        .join(Strategy, Strategy.id == SelectionRun.strategy_id)
+        .outerjoin(Strategy, Strategy.id == SelectionRun.strategy_id)
         .order_by(SelectionRun.created_at.desc(), SelectionRun.id.desc()).limit(limit)).all()
-    return {'items': [{**run_read(row), 'strategyName': name} for row, name in rows]}
+    return {'items': [{**run_read(row), 'strategyName': name or '临时选品'} for row, name in rows]}
 
 
 def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
