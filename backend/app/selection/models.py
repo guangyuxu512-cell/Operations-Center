@@ -77,8 +77,8 @@ class SelectionDispatch(Base):
     __table_args__ = (
         UniqueConstraint("center_task_id", name="uq_selection_center_task"),
         Index("uq_ops_selection_active_device", "device_id", unique=True,
-              sqlite_where=text("state IN ('creating','pending','running')"),
-              postgresql_where=text("state IN ('creating','pending','running')")),
+              sqlite_where=text("state IN ('creating','pending','running') AND operation <> 'basic'"),
+              postgresql_where=text("state IN ('creating','pending','running') AND operation <> 'basic'")),
         Index("uq_ops_selection_active_platform_shop", "platform_shop_id", unique=True,
               sqlite_where=text("state IN ('creating','pending','running')"),
               postgresql_where=text("state IN ('creating','pending','running')")),

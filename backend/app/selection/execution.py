@@ -94,10 +94,16 @@ def recent_runs(session: Session, limit: int = 30) -> dict:
 
 
 def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
-                preferred: tuple[str, str] | None = None, excluded_platform_ids=()) -> EligibleShop | None:
+                preferred: tuple[str, str] | None = None, excluded_platform_ids=(),
+                basic: bool = False, device_limit: int = 5) -> EligibleShop | None:
     now = int(time.time())
-    active_devices = set(session.scalars(select(SelectionDispatch.device_id).where(
-        SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all())
+    active = session.execute(select(SelectionDispatch.device_id, SelectionDispatch.operation).where(
+        SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all()
+    active_devices = {device for device, operation in active if not basic or operation != 'basic'}
+    basic_counts = {}
+    for device, operation in active:
+        if operation == 'basic':
+            basic_counts[device] = basic_counts.get(device, 0) + 1
     active_platforms = set(session.scalars(select(SelectionDispatch.platform_shop_id).where(
         SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all())
     last = {(device, local): value for device, local, value in session.execute(
@@ -105,11 +111,15 @@ def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
         .group_by(SelectionDispatch.device_id, SelectionDispatch.local_shop_id)).all()}
     last_platform = dict(session.execute(select(SelectionDispatch.platform_shop_id, func.max(SelectionDispatch.updated_at))
                                           .group_by(SelectionDispatch.platform_shop_id)).all())
+    # Dispatch timestamps have one-second precision. Wait one extra second
+    # for basic so a store moved between devices still gets the full interval.
+    minimum_gap = max(1, interval) + (1 if basic else 0)
     choices = [shop for shop in shops if shop.device_id not in active_devices
+               and (not basic or basic_counts.get(shop.device_id, 0) < device_limit)
                and shop.platform_shop_id not in active_platforms
                and shop.platform_shop_id not in excluded_platform_ids
-               and now - last.get((shop.device_id, shop.local_shop_id), 0) >= max(1, interval)
-               and now - last_platform.get(shop.platform_shop_id, 0) >= max(1, interval)
+               and now - last.get((shop.device_id, shop.local_shop_id), 0) >= minimum_gap
+               and now - last_platform.get(shop.platform_shop_id, 0) >= minimum_gap
                and (preferred is None or (shop.device_id, shop.local_shop_id) == preferred)]
     return min(choices, key=lambda s: (last.get((s.device_id, s.local_shop_id), 0), s.device_id, s.local_shop_id),
                default=None)

@@ -17,6 +17,20 @@ from app.selection.service import DomainError
 
 logger = logging.getLogger(__name__)
 _REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE', 'PLATFORM_BUSINESS_REJECTED'}
+_BASIC_REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE'}
+_BASIC_MAX_REDISPATCHES = 3
+
+
+def _basic_shop_unavailable(step, settings):
+    if step.error_code in _BASIC_REASSIGNABLE:
+        return True
+    result = step.result if isinstance(step.result, dict) else {}
+    platform_code = result.get('platform_code')
+    return (step.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            and type(platform_code) in (str, int)
+            and str(platform_code) in settings.compass_basic_permission_codes)
+
+
 def _exhausted(failures, shops):
     """Try each eligible platform shop at most once for this request."""
     eligible = {shop.platform_shop_id for shop in shops}
@@ -239,6 +253,10 @@ def _advance(session, settings, run_id, shops):
 
     items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)
                             .order_by(SelectionItem.rank, SelectionItem.product_id)).all()
+    # Session failures apply to the whole run, rather than repeatedly trying
+    # the same expired store for every subsequent product.
+    unavailable_shops = {step.platform_shop_id for step in steps if step.operation == 'basic'
+                         and step.state == 'failed' and _basic_shop_unavailable(step, settings)}
     for item in items:
         if item.basic_state != 'pending':
             continue
@@ -247,15 +265,16 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in steps if step.operation == 'basic'
                     and step.request.get('product_id') == item.product_id and step.state == 'failed']
-        if failures and (failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, shops)):
+        if failures and (any(not _basic_shop_unavailable(step, settings) for step in failures)
+                         or len(failures) > _BASIC_MAX_REDISPATCHES):
             item.basic_state = 'failed'
             continue
-        excluded = {step.platform_shop_id for step in failures}
-        eligible = [shop for shop in shops if shop.platform_shop_id not in excluded]
+        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops]
         if not eligible and failures:
             item.basic_state = 'failed'
             continue
-        shop = choose_shop(session, eligible, interval=settings.shop_interval_seconds)
+        shop = choose_shop(session, eligible, interval=settings.compass_basic_shop_interval_seconds,
+                           basic=True, device_limit=settings.compass_basic_device_limit)
         if shop is None:
             run.error_code = 'WAITING_FOR_WORKER'
             session.commit()

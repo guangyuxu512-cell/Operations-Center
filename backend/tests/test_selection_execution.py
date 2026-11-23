@@ -1,5 +1,6 @@
 """Exercise the persisted strategy state machine without a platform request."""
 import time
+from dataclasses import replace
 from uuid import uuid4
 
 import pytest
@@ -8,8 +9,8 @@ from sqlalchemy import select
 from app.config import Settings
 from app.database import Database
 from app.selection.center_client import EligibleShop
-from app.selection.execution import create_run, new_dispatch, run_result
-from app.selection.models import SelectionDispatch, SelectionRun, Strategy
+from app.selection.execution import choose_shop, create_run, new_dispatch, run_result
+from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun, Strategy
 from app.selection.orchestrator import _advance
 from app.selection.service import DomainError
 
@@ -18,7 +19,8 @@ from app.selection.service import DomainError
 def state(tmp_path):
     settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
                         state_dir=tmp_path, admin_token=None, recovery_key=None,
-                        local_schema=True, selection_enabled=True, shop_interval_seconds=1)
+                        local_schema=True, selection_enabled=True, shop_interval_seconds=1,
+                        compass_basic_shop_interval_seconds=1)
     database = Database(settings)
     database.initialize_local_schema()
     shop = EligibleShop(str(uuid4()), 'local-1', '123', '测试店')
@@ -223,6 +225,131 @@ def test_selected_shop_scopes_categories_and_rank_but_basic_can_use_another_shop
         basic = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
         assert basic.platform_shop_id == other.platform_shop_id
+
+
+def ready_basic_items(state, count):
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': count},
+        'data_result': [{'product_info': {'id': str(1000000000000000000 + i), 'rank': i + 1,
+                                         'leaf_category_id': '101'}} for i in range(count)]})
+
+
+def test_basic_uses_five_shops_on_one_device_without_duplicate_products(state):
+    database, _settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(5)]
+    ready_basic_items(state, 10)
+    for _ in range(7):
+        advance(state, shops)
+    with database.sessions() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 5
+        assert len({step.platform_shop_id for step in active}) == 5
+        assert len({step.request['product_id'] for step in active}) == 5
+        assert {step.device_id for step in active} == {main.device_id}
+        for step in active:
+            step.state = 'success'
+            step.result = {'data': {'product_id': step.request['product_id']}}
+            step.updated_at = int(time.time()) - 5
+        session.commit()
+    for _ in range(6):
+        advance(state, shops)
+    with database.sessions() as session:
+        steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()
+        assert len(steps) == 10
+        assert len({step.request['product_id'] for step in steps}) == 10
+        assert sum(step.state == 'processed' for step in steps) == 5
+
+
+def test_basic_session_failure_reassigns_and_excludes_store_for_the_run(state):
+    database, _settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(3)]
+    ready_basic_items(state, 2)
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        failed_shop, product = first.platform_shop_id, first.request['product_id']
+        first.state, first.error_code, first.updated_at = 'failed', 'SHOP_SESSION_EXPIRED', int(time.time()) - 5
+    advance(state, shops)
+    advance(state, shops)
+    with database.sessions() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 2
+        assert all(step.platform_shop_id != failed_shop for step in active)
+        assert product in {step.request['product_id'] for step in active}
+
+
+def test_basic_platform_rejection_is_not_guessed_to_be_a_permission_failure(state):
+    database, _settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
+    ready_basic_items(state, 1)
+    advance(state, shops)
+    finish(state, 'basic', code='PLATFORM_BUSINESS_REJECTED')
+    advance(state, shops)
+    with database.sessions() as session:
+        assert session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id)).one().basic_state == 'failed'
+        assert len(session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()) == 1
+
+
+def test_verified_permission_code_reassigns_without_changing_original_error(state):
+    database, settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
+    ready_basic_items(state, 1)
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        first_shop = first.platform_shop_id
+        first.state, first.error_code = 'failed', 'PLATFORM_BUSINESS_REJECTED'
+        first.result = {'kind': 'douyin.compass_selection', 'platform_code': 'fixture-permission'}
+        first.updated_at = int(time.time()) - 5
+    configured = replace(settings, compass_basic_permission_codes=('fixture-permission',))
+    with database.sessions() as session:
+        _advance(session, configured, run_id, shops)
+        steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()
+        failed = next(step for step in steps if step.state == 'failed')
+        retry = next(step for step in steps if step.state == 'creating')
+        assert retry.platform_shop_id != first_shop
+        assert failed.error_code == 'PLATFORM_BUSINESS_REJECTED'
+        assert failed.result['platform_code'] == 'fixture-permission'
+
+
+def test_basic_redispatch_is_bounded_to_three_after_initial_attempt(state):
+    database, _settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(6)]
+    ready_basic_items(state, 1)
+    for _ in range(4):
+        advance(state, shops)
+        finish(state, 'basic', code='RPA_SESSION_UNAVAILABLE')
+    advance(state, shops)
+    with database.sessions() as session:
+        attempts = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()
+        assert len(attempts) == 4
+        assert len({step.platform_shop_id for step in attempts}) == 4
+        assert session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id)).one().basic_state == 'failed'
+
+
+def test_basic_shop_cooldown_starts_from_last_completion(state):
+    database, _settings, shop, _run_id = state
+    now = int(time.time())
+    with database.sessions.begin() as session:
+        session.add(SelectionDispatch(id=str(uuid4()), device_id=shop.device_id, local_shop_id=shop.local_shop_id,
+            platform_shop_id=shop.platform_shop_id, operation='basic', request={'operation': 'basic'},
+            state='success', created_at=now - 60, updated_at=now))
+    with database.sessions() as session:
+        assert choose_shop(session, [shop], interval=30, basic=True) is None
+        step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'basic')).one()
+        step.updated_at = now - 31
+        session.commit()
+        assert choose_shop(session, [shop], interval=30, basic=True) == shop
 
 
 def test_disabled_strategy_rejects_new_manual_runs_but_preserves_idempotency(state):
