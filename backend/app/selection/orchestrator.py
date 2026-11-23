@@ -280,7 +280,9 @@ def _advance(session, settings, run_id, shops):
             session.commit()
             return
         new_dispatch(session, shop, 'basic', {'product_id': item.product_id}, run.id)
-        return
+        # Fill the currently available device/shop slots in this dispatcher
+        # pass. Waiting for the next three-second tick after every dispatch
+        # can serialize real requests that finish in less than one tick.
     if any(item.basic_state == 'pending' for item in items):
         run.state, run.updated_at = 'running', int(time.time())
         session.commit()

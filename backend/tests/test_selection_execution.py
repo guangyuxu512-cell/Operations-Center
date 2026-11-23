@@ -240,8 +240,9 @@ def test_basic_uses_five_shops_on_one_device_without_duplicate_products(state):
     database, _settings, main, run_id = state
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(5)]
     ready_basic_items(state, 10)
-    for _ in range(7):
-        advance(state, shops)
+    # One dispatcher pass must fill the device slots; waiting for several
+    # ticks can prevent short real platform requests from overlapping.
+    advance(state, shops)
     with database.sessions() as session:
         active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
@@ -254,8 +255,7 @@ def test_basic_uses_five_shops_on_one_device_without_duplicate_products(state):
             step.result = {'data': {'product_id': step.request['product_id']}}
             step.updated_at = int(time.time()) - 5
         session.commit()
-    for _ in range(6):
-        advance(state, shops)
+    advance(state, shops)
     with database.sessions() as session:
         steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).all()
@@ -265,16 +265,18 @@ def test_basic_uses_five_shops_on_one_device_without_duplicate_products(state):
 
 
 def test_basic_session_failure_reassigns_and_excludes_store_for_the_run(state):
-    database, _settings, main, run_id = state
+    database, settings, main, run_id = state
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(3)]
     ready_basic_items(state, 2)
-    advance(state, shops)
+    # Keep one slot for the first pass so another item is still waiting when
+    # the expired session is observed.
+    with database.sessions() as session:
+        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
     with database.sessions.begin() as session:
         first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
         failed_shop, product = first.platform_shop_id, first.request['product_id']
         first.state, first.error_code, first.updated_at = 'failed', 'SHOP_SESSION_EXPIRED', int(time.time()) - 5
-    advance(state, shops)
     advance(state, shops)
     with database.sessions() as session:
         active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
