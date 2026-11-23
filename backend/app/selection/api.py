@@ -7,7 +7,8 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import CandidateCreate, CandidateMove, CategoryQueryInput, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CategoryQueryInput, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.basic import create_basic_request, read_basic_request
 from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
@@ -201,6 +202,20 @@ def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: 
     svc.allow_strategies(principal)
     return create_run(svc.session, request.app.state.settings, str(strategy_id),
                       str(body.submission_key), body.expected_version)
+
+
+@router.post('/selection-basic', status_code=202)
+def request_basic(body: BasicSubmission, request: Request, svc: Service,
+                  principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
+    svc.allow_strategies(principal)
+    return create_basic_request(svc.session, request.app.state.settings, body)
+
+
+@router.get('/selection-basic/{request_id}')
+def basic_request(request_id: UUID, svc: Service,
+                  principal: Annotated[Principal, Depends(require_permission('selection.read'))]):
+    svc.allow_strategies(principal)
+    return read_basic_request(svc.session, str(request_id))
 
 
 @router.get('/selection-shops')

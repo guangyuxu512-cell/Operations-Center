@@ -19,6 +19,12 @@ ACTIVE_DISPATCH_STATES = ('creating', 'pending', 'running')
 CATEGORY_CACHE_SECONDS = 24 * 60 * 60
 
 
+def category_from_rank_data(data):
+    product = data.get('product_info') if isinstance(data, dict) else None
+    category = product.get('leaf_category_id') if isinstance(product, dict) else None
+    return category.strip() if isinstance(category, str) and category.strip() and category.strip() != '0' else None
+
+
 def run_read(row: SelectionRun) -> dict:
     return {'runId': row.id, 'strategyId': row.strategy_id, 'strategyVersion': row.strategy_version,
             'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at}
@@ -125,19 +131,23 @@ def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
                default=None)
 
 
-def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: dict, run_id: str | None = None) -> SelectionDispatch:
+def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: dict, run_id: str | None = None,
+                 *, basic_request_id: str | None = None, commit: bool = True) -> SelectionDispatch:
     now, identifier = int(time.time()), str(uuid4())
-    row = SelectionDispatch(id=identifier, run_id=run_id, device_id=shop.device_id,
+    row = SelectionDispatch(id=identifier, run_id=run_id, basic_request_id=basic_request_id, device_id=shop.device_id,
         local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation=operation,
         request={**values, 'operation': operation, 'correlation_id': identifier}, state='creating',
         created_at=now, updated_at=now)
     session.add(row)
-    if run_id:
+    if run_id and not basic_request_id:
         run = session.get(SelectionRun, run_id)
         if run is not None:
             run.state, run.error_code, run.updated_at = 'running', None, now
     try:
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     except IntegrityError:
         session.rollback()
         raise DomainError(409, '店铺或设备正在执行选品，请稍后重试') from None

@@ -8,11 +8,16 @@ from sqlalchemy import select
 
 from app.config import Settings
 from app.database import Database
+from app.selection.basic import create_basic_request
 from app.selection.center_client import EligibleShop
 from app.selection.execution import choose_shop, create_run, new_dispatch, run_result
-from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun, Strategy
-from app.selection.orchestrator import _advance
+from app.selection.models import SelectionBasicItem, SelectionDispatch, SelectionItem, SelectionRun, Strategy
+from app.selection.orchestrator import _advance, _advance_basic
+from app.selection.schemas import BasicSubmission
 from app.selection.service import DomainError
+
+
+_basic_requests = {}
 
 
 @pytest.fixture
@@ -30,9 +35,13 @@ def state(tmp_path):
     with database.sessions.begin() as session:
         session.add(Strategy(id=strategy_id, name='测试', name_key='测试', conditions=conditions,
                              enabled=True, version=1, created_at=now, updated_at=now))
+        session.add(SelectionDispatch(id=str(uuid4()), device_id=shop.device_id, local_shop_id=shop.local_shop_id,
+            platform_shop_id=shop.platform_shop_id, operation='categories', request={'operation':'categories'},
+            state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
     with database.sessions() as session:
         run_id = create_run(session, settings, strategy_id, str(uuid4()), 1)['runId']
     yield database, settings, shop, run_id
+    _basic_requests.pop(run_id, None)
     database.engine.dispose()
 
 
@@ -46,14 +55,17 @@ def legacy_inflight_run(state):
 def advance(state, shops=None):
     database, settings, shop, run_id = state
     with database.sessions() as session:
-        _advance(session, settings, run_id, [shop] if shops is None else shops)
+        callback, ident = (_advance_basic, _basic_requests[run_id]) if run_id in _basic_requests else (_advance, run_id)
+        callback(session, settings, ident, [shop] if shops is None else shops)
 
 
 def finish(state, operation, data=None, *, code=None):
     database, _settings, _shop, run_id = state
     with database.sessions.begin() as session:
-        step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
-            SelectionDispatch.operation == operation, SelectionDispatch.state == 'creating')).one()
+        query = select(SelectionDispatch).where(SelectionDispatch.run_id == run_id, SelectionDispatch.operation == operation,
+            SelectionDispatch.state == ('success' if operation == 'categories' else 'creating'))
+        step = session.scalars(query.order_by(SelectionDispatch.created_at.desc(), SelectionDispatch.id.desc())).first()
+        assert step is not None
         step.state = 'failed' if code else 'success'
         step.error_code = code
         step.result = {'data': data} if data is not None else {'kind': 'douyin.compass_selection'}
@@ -66,28 +78,19 @@ def category_tree():
         {'category_id': '101', 'name': '类目', 'children': []}]}]}
 
 
-def test_auth_or_platform_rejection_rotates_through_all_eligible_shops(state):
-    legacy_inflight_run(state)
+def test_rank_run_requires_existing_shop_category_tree_without_creating_category_task(state):
     database, _settings, shop, run_id = state
-    shops = [shop, EligibleShop(shop.device_id, 'local-2', '456', 'B'),
-             EligibleShop(shop.device_id, 'local-3', '789', 'C')]
-    attempted = []
-    for index in range(3):
-        advance(state, shops)
-        with database.sessions() as session:
-            step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
-                SelectionDispatch.operation == 'categories', SelectionDispatch.state == 'creating')).one()
-            attempted.append(step.platform_shop_id)
-        finish(state, 'categories', category_tree() if index == 2 else None,
-               code=None if index == 2 else 'SHOP_SESSION_EXPIRED')
-    assert len(set(attempted)) == 3
-    advance(state, shops)
+    with database.sessions.begin() as session:
+        for row in session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'categories')).all():
+            session.delete(row)
+    advance(state, [shop])
     with database.sessions() as session:
-        assert session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
-            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'creating')).one()
+        run = session.get(SelectionRun, run_id)
+        assert (run.state, run.error_code) == ('failed', 'CATEGORY_CACHE_MISSING')
+        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id)).all()
 
 
-def test_strategy_advances_categories_rank_and_basic_without_adding_candidates(state):
+def test_strategy_fetches_rank_only_without_adding_candidates(state):
     database, _settings, _shop, run_id = state
     advance(state)
     finish(state, 'categories', category_tree())
@@ -97,15 +100,13 @@ def test_strategy_advances_categories_rank_and_basic_without_adding_candidates(s
     assert rank_request['industry_id'] == '7' and rank_request['category_id'] == '101'
     assert rank_request['brand_type'] == '1' and rank_request['date_type'] == '21'
     advance(state)
-    basic_request = finish(state, 'basic', {'product_id': '1000000000000000001',
-        'cid_info': ['行业', '类目'], 'bad_comment_rate': {'value': {'value': 0, 'unit': 4}}})
-    assert basic_request['product_id'] == '1000000000000000001'
-    advance(state)
     with database.sessions() as session:
         result = run_result(session, run_id)
         assert result['state'] == 'succeeded'
         assert result['actualDateRange'] == {'beginDate': rank_request['begin_date'], 'endDate': rank_request['end_date']}
-        assert result['items'][0]['basicData']['bad_comment_rate']['value']['value'] == 0
+        assert result['items'][0]['basicState'] == 'not_requested' and result['items'][0]['basicData'] is None
+        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()
         from app.selection.models import Candidate
         assert session.scalars(select(Candidate)).all() == []
 
@@ -176,19 +177,26 @@ def test_category_mismatch_fails_without_rank_request(state):
         assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()
 
 
-def test_offline_category_worker_revalidates_on_another_shop(state):
+def test_offline_category_worker_uses_other_shops_cached_tree_without_category_task(state):
     legacy_inflight_run(state)
     database, _settings, shop, run_id = state
     other = EligibleShop(str(uuid4()), 'local-2', '456', '另一家店')
+    with database.sessions.begin() as session:
+        now = int(time.time())
+        session.add(SelectionDispatch(id=str(uuid4()), device_id=other.device_id, local_shop_id=other.local_shop_id,
+            platform_shop_id=other.platform_shop_id, operation='categories', request={'operation':'categories'},
+            state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
     advance(state)
     finish(state, 'categories', category_tree())
     advance(state, [other])
     with database.sessions() as session:
-        pending = session.scalars(select(SelectionDispatch).where(
-            SelectionDispatch.run_id == run_id, SelectionDispatch.state == 'creating')).one()
-        assert (pending.operation, pending.platform_shop_id) == ('categories', other.platform_shop_id)
+        cached = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'categories', SelectionDispatch.platform_shop_id == other.platform_shop_id)).one()
+        assert cached.state == 'success'
         assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'rank')).all()
-    finish(state, 'categories', category_tree())
+        cached.created_at = int(time.time()) + 1
+        cached.updated_at = int(time.time()) - 5
+        session.commit()
     advance(state, [other])
     with database.sessions() as session:
         pending = session.scalars(select(SelectionDispatch).where(
@@ -221,10 +229,20 @@ def test_selected_shop_scopes_categories_and_rank_but_basic_can_use_another_shop
     finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 1},
         'data_result': [{'product_info': {'id': '1000000000000000001', 'rank': 1, 'leaf_category_id': '101'}}]})
     advance(state, [other, shop])
+    request_basics(state)
+    advance(state, [other, shop])
     with database.sessions() as session:
         basic = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
         assert basic.platform_shop_id == other.platform_shop_id
+
+
+def request_basics(state):
+    database, settings, _shop, run_id = state
+    with database.sessions() as session:
+        ids = list(session.scalars(select(SelectionItem.product_id).where(SelectionItem.run_id == run_id)))
+        result = create_basic_request(session, settings, BasicSubmission(productIds=ids, runId=run_id))
+        _basic_requests[run_id] = result['basicRequestId']
 
 
 def ready_basic_items(state, count):
@@ -234,6 +252,8 @@ def ready_basic_items(state, count):
     finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': count},
         'data_result': [{'product_info': {'id': str(1000000000000000000 + i), 'rank': i + 1,
                                          'leaf_category_id': '101'}} for i in range(count)]})
+    advance(state)
+    request_basics(state)
 
 
 def test_basic_uses_five_shops_on_one_device_without_duplicate_products(state):
@@ -271,7 +291,7 @@ def test_basic_session_failure_reassigns_and_excludes_store_for_the_run(state):
     # Keep one slot for the first pass so another item is still waiting when
     # the expired session is observed.
     with database.sessions() as session:
-        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
+        _advance_basic(session, replace(settings, compass_basic_device_limit=1), _basic_requests[run_id], shops)
     with database.sessions.begin() as session:
         first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
@@ -304,7 +324,7 @@ def test_explicit_permission_denial_does_not_block_other_categories(state):
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
     ready_basic_items(state, 2)
     with database.sessions() as session:
-        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
+        _advance_basic(session, replace(settings, compass_basic_device_limit=1), _basic_requests[run_id], shops)
     with database.sessions.begin() as session:
         first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
@@ -316,6 +336,8 @@ def test_explicit_permission_denial_does_not_block_other_categories(state):
         other = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id,
             SelectionItem.product_id != failed_product)).one()
         other.rank_data = {**other.rank_data, 'product_info': {**other.rank_data['product_info'], 'leaf_category_id': '102'}}
+        session.scalars(select(SelectionBasicItem).where(SelectionBasicItem.request_id == _basic_requests[run_id],
+            SelectionBasicItem.product_id == other.product_id)).one().category_id = '102'
     advance(state, shops)
     with database.sessions() as session:
         active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
@@ -332,7 +354,7 @@ def test_permission_denial_skips_same_category_only_for_current_run(state):
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
     ready_basic_items(state, 2)
     with database.sessions() as session:
-        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
+        _advance_basic(session, replace(settings, compass_basic_device_limit=1), _basic_requests[run_id], shops)
     with database.sessions.begin() as session:
         first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).one()
@@ -363,7 +385,7 @@ def test_permission_denial_skips_same_category_only_for_current_run(state):
                 SelectionDispatch.operation == 'categories', SelectionDispatch.state == 'success')).all():
             step.updated_at = int(time.time()) - 90000
         next_id = create_run(session, settings, prior.strategy_id, str(uuid4()), prior.strategy_version)['runId']
-    next_state = (database, settings, main, next_id)
+    next_state = (database, replace(settings, compass_basic_cache_seconds=0), main, next_id)
     ready_basic_items(next_state, 1)
     advance(next_state, [next(shop for shop in shops if shop.platform_shop_id == failed_shop)])
     with database.sessions() as session:
@@ -386,7 +408,7 @@ def test_verified_permission_code_reassigns_without_changing_original_error(stat
         first.updated_at = int(time.time()) - 5
     configured = replace(settings, compass_basic_permission_codes=('fixture-permission',))
     with database.sessions() as session:
-        _advance(session, configured, run_id, shops)
+        _advance_basic(session, configured, _basic_requests[run_id], shops)
         steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
             SelectionDispatch.operation == 'basic')).all()
         failed = next(step for step in steps if step.state == 'failed')
@@ -416,6 +438,8 @@ def test_basic_shop_cooldown_starts_from_last_completion(state):
     database, _settings, shop, _run_id = state
     now = int(time.time())
     with database.sessions.begin() as session:
+        for step in session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'categories')).all():
+            step.updated_at = now - 60
         session.add(SelectionDispatch(id=str(uuid4()), device_id=shop.device_id, local_shop_id=shop.local_shop_id,
             platform_shop_id=shop.platform_shop_id, operation='basic', request={'operation': 'basic'},
             state='success', created_at=now - 60, updated_at=now))

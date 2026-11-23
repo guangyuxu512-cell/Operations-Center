@@ -43,8 +43,16 @@ pnpm build
 ```
 # 选品店铺会话
 
-选品只选择 Worker 上报已验证罗盘会话的本机店铺；该标记不代表对所有类目都有权限。类目与榜单仍使用策略指定店铺。基础信息按店铺分散，设备最多 5 个在途，单店串行；默认在上一请求结束至少 30 秒后再次分配该店。基础信息明确会话失效或本机会话不可用时，本次运行跳过该店并对商品最多改派 3 次。平台业务拒绝保留原始安全业务码，不将未知原因猜作权限不足。商品库预检沿用中控原有规则。
+选品只选择 Worker 上报已验证罗盘会话的本机店铺；该标记不代表对所有类目都有权限。策略运行使用指定店铺已经获取的类目树校验路径，只请求榜单，不自动请求基础信息。尚未获取过类目树时先调用 `POST /api/v1/selection-categories` 并等待成功。`firstListedOnly` 只过滤榜单中的首次上榜商品。
+
+基础信息由人工或 AI 显式提交：
+
+1. `POST /api/v1/selection-basic`，例如 `{"productIds":["123","456"],"runId":"<选品运行ID>","requestKey":"<唯一UUID>"}`。`runId` 可省略；提供时结果会回填该运行，商品必须属于该运行。`requestKey` 可省略；提供后可用同一标识安全重试提交。
+2. 使用返回的 `basicRequestId` 查询 `GET /api/v1/selection-basic/{basicRequestId}`。每项包含 `productId`、`basicState`、`basicData`、`errorCode` 和 `cached`；成功的 `basicData` 保留平台的 `first_on_shelf_time` 与 `bad_comment_rate.value.value/unit` 原始值。未请求的榜单项 `basicState` 为 `not_requested`，`basicData` 为 `null`。
+3. 可选 `platformShopId` 限定一家店；不传则在可用店铺间分散。每台设备最多 5 个在途，单店串行，默认在上一请求结束至少 30 秒后再次分配该店。明确会话失效或本机会话不可用时，本次运行跳过该店并对商品最多改派 3 次。
 
 `OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS` 默认 30 秒、`OPS_COMPASS_BASIC_DEVICE_LIMIT` 默认 5（最大 5）；调整间隔时应同步各 Worker 的 `WORKER_COMPASS_BASIC_SHOP_INTERVAL_SECONDS`。真实平台耗时与具备权限的可用店铺数量决定总耗时。
+
+成功结果默认缓存 900 秒，可使用 `OPS_COMPASS_BASIC_CACHE_SECONDS` 调整，设为 0 可关闭。缓存不延长原始获取时间；限定店铺时只复用来自该店的结果。相同商品正在获取时不会重复派发。
 
 当基础信息返回 600002 且平台明确提示“无权限”时，当前商品改派其他店铺；本次运行内同一店铺不再请求该商品所属类目，其他类目不受影响，下次运行会重新尝试。榜单未返回类目 ID 时只对该商品跳过。其他 600002 保持原失败处理。若以后取得可复核的其他权限业务码，可通过 `OPS_COMPASS_BASIC_PERMISSION_CODES` 指定这些确证值（逗号分隔）。默认不配置额外业务码，错误码及结果结构保持不变。

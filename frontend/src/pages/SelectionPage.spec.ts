@@ -10,6 +10,7 @@ const calls = vi.hoisted(() => ({
   groups: vi.fn(),
   selectionRuns: vi.fn(),
   selectionRun: vi.fn(),
+  requestBasic: vi.fn(),
   candidates: vi.fn(),
   deleteCandidate: vi.fn(),
   strategies: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock('@/api', () => ({
     createGroup: calls.createGroup,
     selectionRuns: calls.selectionRuns,
     selectionRun: calls.selectionRun,
+    requestBasic: calls.requestBasic,
   },
 }))
 
@@ -68,6 +70,42 @@ it.each([
   await flushPromises()
   expect(document.body.textContent).toContain('数据日期：2026/11/13 至 2026/11/19')
   expect(document.body.textContent?.includes('平台拒绝请求')).toBe(errorVisible)
+  wrapper.unmount()
+})
+
+it('结果可预览图片并仅对选中的商品获取上架时间和差评率', async () => {
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'selection.read', canGrant: true }, { id: 'selection.run', canGrant: true },
+  ] })
+  const items = ['101','102','103'].map(productId => ({ productId, rank: 1, categoryPath: ['厨房'],
+    rankData: { product_info: { image_url: `https://example.test/${productId}.png` } },
+    basicState: 'not_requested', basicData: null }))
+  const run = { runId:'run-1', strategyId:'strategy-1', state:'succeeded', errorCode:null, createdAt:1, items }
+  calls.selectionRun.mockResolvedValueOnce(run).mockResolvedValue({ ...run, items:items.map(item => ({ ...item,
+    basicState:'success', basicData:{ first_on_shelf_time:'2026-01-01', bad_comment_rate:{value:{value:0.001,unit:4}},
+      cid_info:['不应显示的字段'] } })) })
+  calls.requestBasic.mockResolvedValue({ basicRequestId:'batch-1', state:'queued' })
+  vi.stubGlobal('crypto', { randomUUID: () => '6d65eb61-4321-46a9-8b61-b94ddcf83771' })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '获取记录')!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '查看')!.trigger('click')
+  await flushPromises()
+  expect(document.querySelector('img[src="https://example.test/101.png"]')).not.toBeNull()
+  const table = wrapper.findAllComponents(DataTable).find(component => (component.props('data') as unknown[]).length === 3)!
+  table.vm.$emit('update:checkedRowKeys', ['101','102','103'])
+  await flushPromises()
+  const button = Array.from(document.querySelectorAll('button')).find(element => element.textContent?.trim() === '获取基础信息')!
+  button.click()
+  await flushPromises()
+  expect(calls.requestBasic).toHaveBeenCalledWith(['101','102','103'], 'run-1', '6d65eb61-4321-46a9-8b61-b94ddcf83771')
+  expect(document.body.textContent).toContain('2026-01-01')
+  expect(document.body.textContent).toContain('0.10%')
+  expect(document.body.textContent).not.toContain('不应显示的字段')
   wrapper.unmount()
 })
 
