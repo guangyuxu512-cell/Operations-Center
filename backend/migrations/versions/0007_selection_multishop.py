@@ -2,7 +2,7 @@
 from alembic import op
 import sqlalchemy as sa
 
-revision = '0007_selection_multi_shop_parallel'
+revision = '0007_selection_multishop'
 down_revision = '0006_selection_direct_runs'
 branch_labels = None
 depends_on = None
