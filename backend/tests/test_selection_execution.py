@@ -1,6 +1,8 @@
 """Exercise the persisted strategy state machine without a platform request."""
+import asyncio
 import time
 from dataclasses import replace
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,7 +14,7 @@ from app.selection.basic import create_basic_request
 from app.selection.center_client import EligibleShop
 from app.selection.execution import choose_shop, create_run, new_dispatch, run_result
 from app.selection.models import SelectionBasicItem, SelectionDispatch, SelectionItem, SelectionRun, Strategy
-from app.selection.orchestrator import _advance, _advance_basic
+from app.selection.orchestrator import _advance, _advance_basic, _next_active_batch, tick
 from app.selection.schemas import BasicSubmission
 from app.selection.service import DomainError
 
@@ -24,7 +26,7 @@ _basic_requests = {}
 def state(tmp_path):
     settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
                         state_dir=tmp_path, admin_token=None, recovery_key=None,
-                        local_schema=True, selection_enabled=True, shop_interval_seconds=1,
+                        local_schema=True, selection_enabled=True, shop_interval_seconds=1, shop_interval_max_seconds=1,
                         compass_basic_shop_interval_seconds=1)
     database = Database(settings)
     database.initialize_local_schema()
@@ -67,6 +69,8 @@ def finish(state, operation, data=None, *, code=None):
         step = session.scalars(query.order_by(SelectionDispatch.created_at.desc(), SelectionDispatch.id.desc())).first()
         assert step is not None
         step.state = 'failed' if code else 'success'
+        if step.operation != 'categories':
+            step.center_task_id = step.center_task_id or str(uuid4())
         step.error_code = code
         step.result = {'data': data} if data is not None else {'kind': 'douyin.compass_selection'}
         step.updated_at = int(time.time()) - 5
@@ -152,18 +156,86 @@ def test_successful_fallback_reports_its_real_dates_and_keeps_failed_attempt_for
         assert result['errorDetails'][0]['platformCode'] == 621000704
 
 
-def test_active_device_and_same_platform_shop_cannot_be_dispatched_twice(state):
+def test_different_shops_on_a_device_can_dispatch_but_same_shop_cannot(state):
     database, _settings, shop, _run_id = state
     with database.sessions() as session:
         new_dispatch(session, shop, 'categories', {})
     with database.sessions() as session:
-        with pytest.raises(DomainError) as duplicate_device:
-            new_dispatch(session, EligibleShop(shop.device_id, 'other', 'different', ''), 'categories', {})
-        assert duplicate_device.value.status == 409
+        new_dispatch(session, EligibleShop(shop.device_id, 'other', 'different', ''), 'rank', {})
     with database.sessions() as session:
         with pytest.raises(DomainError) as duplicate_shop:
             new_dispatch(session, EligibleShop(str(uuid4()), 'other', shop.platform_shop_id, ''), 'categories', {})
         assert duplicate_shop.value.status == 409
+
+
+def test_five_different_shops_per_device_and_other_devices_remain_eligible(state):
+    database, _settings, shop, _run_id = state
+    shops = [EligibleShop(shop.device_id, f'local-{i}', f'platform-{i}', '') for i in range(6)]
+    other_device = EligibleShop(str(uuid4()), 'other', 'other-platform', '')
+    with database.sessions() as session:
+        for current in shops[:5]:
+            assert choose_shop(session, [current], interval=30, interval_max=60) == current
+            new_dispatch(session, current, 'rank', {})
+        assert choose_shop(session, [shops[5]], interval=30, interval_max=60) is None
+        assert choose_shop(session, [other_device], interval=30, interval_max=60) == other_device
+
+
+def test_one_hundred_waiting_runs_are_rotated_without_starvation(state):
+    database, _settings, _shop, _run_id = state
+    ids = set()
+    with database.sessions.begin() as session:
+        for index in range(100):
+            identifier = str(uuid4())
+            ids.add(identifier)
+            session.add(SelectionRun(id=identifier, submission_key=str(uuid4()), strategy_id=None,
+                strategy_version=None, conditions={}, state='queued', created_at=1000 + index, updated_at=1000 + index))
+    scheduler = SimpleNamespace()
+    visited = []
+    with database.sessions() as session:
+        for _ in range(5):
+            visited.extend(_next_active_batch(session, SelectionRun, scheduler, 'run_cursor'))
+    assert set(visited) == ids and len(visited) == 100
+
+
+def test_new_rank_dispatch_is_submitted_in_the_same_scheduler_tick(state, monkeypatch):
+    database, settings, shop, run_id = state
+    calls = []
+    class Center:
+        def __init__(self, *args, **kwargs): pass
+        async def available_shops(self): return [shop]
+        async def submit(self, target, params):
+            calls.append((target.platform_shop_id, params['operation']))
+            return {'task_id':str(uuid4()), 'target_device_id':target.device_id,
+                    'skill_id':'douyin.compass_selection'}
+    monkeypatch.setattr('app.selection.orchestrator.CenterClient', Center)
+    app = SimpleNamespace(state=SimpleNamespace(settings=settings, database=database))
+    asyncio.run(tick(app))  # attach the existing category tree
+    asyncio.run(tick(app))  # create and submit the first rank page
+    with database.sessions() as session:
+        row = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        assert row.state == 'pending' and row.center_task_id is not None
+    assert calls == [(shop.platform_shop_id, 'rank')]
+
+
+def test_same_run_pagination_uses_short_interval_other_tasks_long_interval(state, monkeypatch):
+    database, _settings, shop, run_id = state
+    now = 1000
+    monkeypatch.setattr('app.selection.execution.time.time', lambda: now)
+    with database.sessions.begin() as session:
+        session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, center_task_id=str(uuid4()),
+            device_id=shop.device_id, local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id,
+            operation='rank', request={'operation':'rank','page_no':1}, state='processed',
+            created_at=now, updated_at=now))
+    def available_at(current, *, page, run):
+        monkeypatch.setattr('app.selection.execution.time.time', lambda: current)
+        with database.sessions() as session:
+            return choose_shop(session, [shop], interval=30, interval_max=60,
+                               run_id=run, page_no=page) is not None
+    assert not available_at(now + 3, page=2, run=run_id)
+    assert available_at(now + 6, page=2, run=run_id)
+    assert not available_at(now + 30, page=2, run=str(uuid4()))
+    assert available_at(now + 60, page=2, run=str(uuid4()))
 
 
 def test_category_mismatch_fails_without_rank_request(state):
@@ -442,7 +514,7 @@ def test_basic_shop_cooldown_starts_from_last_completion(state):
             step.updated_at = now - 60
         session.add(SelectionDispatch(id=str(uuid4()), device_id=shop.device_id, local_shop_id=shop.local_shop_id,
             platform_shop_id=shop.platform_shop_id, operation='basic', request={'operation': 'basic'},
-            state='success', created_at=now - 60, updated_at=now))
+            center_task_id=str(uuid4()), state='success', created_at=now - 60, updated_at=now))
     with database.sessions() as session:
         assert choose_shop(session, [shop], interval=30, basic=True) is None
         step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'basic')).one()

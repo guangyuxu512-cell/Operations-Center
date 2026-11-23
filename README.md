@@ -57,7 +57,7 @@ AI 可以选择长期策略或临时运行：
 2. 使用返回的 `basicRequestId` 查询 `GET /api/v1/selection-basic/{basicRequestId}`。每项包含 `productId`、`basicState`、`basicData`、`errorCode` 和 `cached`；成功的 `basicData` 保留平台的 `first_on_shelf_time` 与 `bad_comment_rate.value.value/unit` 原始值。未请求的榜单项 `basicState` 为 `not_requested`，`basicData` 为 `null`。
 3. 可选 `platformShopId` 限定一家店；不传则在可用店铺间分散。每台设备最多 5 个在途，单店串行，默认在上一请求结束至少 30 秒后再次分配该店。明确会话失效或本机会话不可用时，本次运行跳过该店并对商品最多改派 3 次。
 
-`OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS` 默认 30 秒、`OPS_COMPASS_BASIC_DEVICE_LIMIT` 默认 5（最大 5）；调整间隔时应同步各 Worker 的 `WORKER_COMPASS_BASIC_SHOP_INTERVAL_SECONDS`。真实平台耗时与具备权限的可用店铺数量决定总耗时。
+每台设备最多同时处理 5 家店的选品请求，同一家店串行；同店不同选品任务间隔随机 30～60 秒，同一次榜单翻页随机 3～6 秒。选中的店铺决定类目和榜单权限，基础信息仍可按已有规则分散到其他可用店铺。真实耗时取决于平台响应和可用店铺数量。
 
 成功结果默认缓存 900 秒，可使用 `OPS_COMPASS_BASIC_CACHE_SECONDS` 调整，设为 0 可关闭。缓存不延长原始获取时间；限定店铺时只复用来自该店的结果。相同商品正在获取时不会重复派发。
 

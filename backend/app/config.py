@@ -17,7 +17,8 @@ class Settings:
     public_origin: str | None = None
     selection_enabled: bool = False
     central_schedule_enabled: bool = False
-    shop_interval_seconds: int = 10
+    shop_interval_seconds: int = 30
+    shop_interval_max_seconds: int = 60
     compass_basic_shop_interval_seconds: int = 30
     compass_basic_device_limit: int = 5
     compass_basic_permission_codes: tuple[str, ...] = ()
@@ -47,8 +48,9 @@ def settings_from_environment() -> Settings:
         public_origin=os.environ.get("OPS_PUBLIC_ORIGIN"),
         selection_enabled=os.environ.get("OPS_SELECTION_ENABLED") == "1",
         central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
-        shop_interval_seconds=int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "10")),
-        compass_basic_shop_interval_seconds=max(1, int(os.environ.get("OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS", "30"))),
+        shop_interval_seconds=max(30, min(60, int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "30")))),
+        shop_interval_max_seconds=60,
+        compass_basic_shop_interval_seconds=max(30, min(60, int(os.environ.get("OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS", "30")))),
         compass_basic_device_limit=max(1, min(5, int(os.environ.get("OPS_COMPASS_BASIC_DEVICE_LIMIT", "5")))),
         compass_basic_permission_codes=permission_codes,
         compass_basic_cache_seconds=max(0, min(86400, int(os.environ.get('OPS_COMPASS_BASIC_CACHE_SECONDS', '900')))),

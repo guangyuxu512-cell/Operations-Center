@@ -44,6 +44,38 @@ def test_upgrade_preserves_history_and_permits_parallel_stores(tmp_path, monkeyp
     engine.dispose()
 
 
+def test_rank_tasks_on_one_device_parallel_after_upgrade_but_shop_still_exclusive(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0006_selection_direct_runs')
+    engine = create_engine(url)
+    statement = text("INSERT INTO ops_selection_dispatches "
+        "(id,device_id,local_shop_id,platform_shop_id,operation,request,state,created_at,updated_at) "
+        "VALUES (:id,:device,:local,:shop,'rank','{}','pending',1,1)")
+    with engine.begin() as connection:
+        connection.execute(statement, {'id':str(uuid4()), 'device':'device', 'local':'first', 'shop':'first'})
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        connection.execute(statement, {'id':str(uuid4()), 'device':'device', 'local':'second', 'shop':'second'})
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 2
+    with engine.begin() as connection:
+        with pytest.raises(IntegrityError):
+            connection.execute(statement, {'id':str(uuid4()), 'device':'other', 'local':'first', 'shop':'first'})
+    with pytest.raises(IntegrityError):
+        command.downgrade(config, '0006_selection_direct_runs')
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE ops_selection_dispatches SET state='success' WHERE platform_shop_id='second'"))
+    command.downgrade(config, '0006_selection_direct_runs')
+    command.upgrade(config, 'head')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 2
+    engine.dispose()
+
+
 def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, monkeypatch):
     url = os.environ.get('OPS_TEST_POSTGRES_URL')
     if not url:
