@@ -50,6 +50,7 @@ class SourceDecision(Input):
 
 
 class StrategyConditions(Input):
+    platform_shop_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=160, alias="platformShopId")]
     channel: Literal["short-video", "baiying"] = "short-video"
     period: Literal["realtime", "1d", "7d", "30d"] = "7d"
     industry_id: Annotated[StrictStr, Field(pattern=r"^[0-9]{1,32}$", alias="industryId")]
@@ -92,6 +93,10 @@ class StrategyCreate(Input):
 
 class StrategyUpdate(StrategyCreate):
     expected_version: int = Field(ge=1, strict=True, alias="expectedVersion")
+
+
+class CategoryQueryInput(Input):
+    platform_shop_id: Annotated[StrictStr, Field(min_length=1, max_length=160, alias="platformShopId")]
 
 
 class RunSubmission(Input):

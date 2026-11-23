@@ -50,6 +50,13 @@ export interface ScheduleInput {
   interval_hours: number | null
 }
 
+export interface SelectionShop {
+  platformShopId: string
+  shopName: string
+  available: boolean
+  reason: string | null
+}
+
 export interface CategoryNode {
   category_id: string
   name: string
@@ -61,6 +68,7 @@ export interface CategoryQuery {
   state: string
   data: { nodes: CategoryNode[]; industry_id: string | null; industry_name: string | null } | null
   errorCode?: string | null
+  platformCode?: string | number | null
 }
 
 export interface SelectionRun {
@@ -175,7 +183,10 @@ export const api = {
   }),
   selectionRuns: () => request<{ items: SelectionRun[] }>('/api/v1/selection-runs'),
   selectionRun: (id: string) => request<SelectionRun>(`/api/v1/selection-runs/${encodeURIComponent(id)}`),
-  requestCategories: () => request<CategoryQuery>('/api/v1/selection-categories', { method: 'POST' }),
+  selectionShops: () => request<{ shops: SelectionShop[] }>('/api/v1/selection-shops'),
+  requestCategories: (platformShopId: string) => request<CategoryQuery>('/api/v1/selection-categories', {
+    method: 'POST', body: JSON.stringify({ platformShopId }),
+  }),
   categories: (id: string) => request<CategoryQuery>(`/api/v1/selection-categories/${encodeURIComponent(id)}`),
   updateSource: (id: string, reference: string) => request<Candidate>(`/api/v1/candidates/${encodeURIComponent(id)}/source`, {
     method: 'PATCH', body: JSON.stringify({ status: 'approved', reference }),

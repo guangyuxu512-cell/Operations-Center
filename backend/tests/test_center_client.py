@@ -36,3 +36,28 @@ def test_only_online_capable_workers_with_stored_non_expired_shops_are_selected(
     shops = asyncio.run(client.available_shops())
     assert [shop.local_shop_id for shop in shops] == ['a', 'b']
     assert len(seen) == 3
+    mapped = asyncio.run(client.mapped_shops())
+    assert len(mapped) == 6
+    assert next(shop for shop in mapped if shop.local_shop_id == 'e').reason == 'COMPASS_UNVERIFIED'
+    assert next(shop for shop in mapped if shop.local_shop_id == 'c').reason == 'SESSION_UNAVAILABLE'
+    assert len(seen) == 6
+
+
+def test_mapped_shops_show_unverified_and_deduplicate_available_devices(tmp_path, monkeypatch):
+    from app.selection import execution
+    from app.selection.center_client import MappedShop
+    from app.config import Settings
+    class FakeCenter:
+        def __init__(self, *_args, **_kwargs): pass
+        async def mapped_shops(self):
+            return [MappedShop('device-1', 'one', 'same', '同一家店', False, 'WORKER_OFFLINE'),
+                    MappedShop('device-2', 'two', 'same', '同一家店', True, None),
+                    MappedShop('device-2', 'three', 'other', '另一家店', False, 'COMPASS_UNVERIFIED')]
+    monkeypatch.setattr(execution, 'CenterClient', FakeCenter)
+    settings = Settings(database_url='sqlite://', state_dir=tmp_path, admin_token=None, recovery_key=None,
+                        selection_enabled=True)
+    result = asyncio.run(execution.selection_shops(settings))['shops']
+    assert len(result) == 2
+    assert next(row for row in result if row['platformShopId'] == 'same')['available'] is True
+    assert next(row for row in result if row['platformShopId'] == 'other')['reason'] == 'COMPASS_UNVERIFIED'
+    assert all('device_id' not in row and 'local_shop_id' not in row for row in result)

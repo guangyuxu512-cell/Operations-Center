@@ -5,7 +5,7 @@ import {
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
-import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type Strategy } from '@/api'
+import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import StrategyDialog from './StrategyDialog.vue'
@@ -25,6 +25,10 @@ const error = ref('')
 const permissions = ref(new Set<string>())
 const capabilities = ref<Capabilities>({ selectionExecution: false, centralSchedule: false, collector: false })
 const strategies = ref<Strategy[]>([])
+const selectionShops = ref<SelectionShop[]>([])
+const selectionShopsLoading = ref(false)
+const selectionShopsError = ref('')
+const updatingStrategies = ref(new Set<string>())
 const strategyLoading = ref(false)
 const strategyError = ref('')
 const runs = ref<SelectionRun[]>([])
@@ -50,6 +54,8 @@ const columns: DataTableColumns<Candidate> = [
   { title: '商品 ID', key: 'productId', minWidth: 220 },
   { title: '类目', key: 'categoryPath', minWidth: 280,
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
+  { title: '所属分组', key: 'groupId', minWidth: 140,
+    render: row => groups.value.find(group => group.groupId === row.groupId)?.name ?? '—' },
   { title: '货源', key: 'sourceStatus', width: 120,
     render: row => row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认' },
   { title: '操作', key: 'actions', width: 220, render: row => h(NSpace, { size: 12 }, { default: () => [
@@ -66,22 +72,31 @@ const columns: DataTableColumns<Candidate> = [
 
 const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
   { title: '策略名称', key: 'name', minWidth: 220 },
+  { title: '店铺', key: 'platformShopId', minWidth: 160,
+    render: row => {
+      const id = row.conditions.platformShopId
+      if (typeof id !== 'string' || !id) return '未指定'
+      return selectionShops.value.find(shop => shop.platformShopId === id)?.shopName || id
+    } },
   { title: '状态', key: 'enabled', width: 120,
     render: row => h(NTag, { type: row.enabled ? 'success' : 'default', size: 'small', bordered: false },
       { default: () => row.enabled ? '启用' : '停用' }) },
-  { title: '操作', key: 'actions', width: 240, render: row => h(NSpace, { size: 14 }, {
+  { title: '操作', key: 'actions', width: 300, render: row => h(NSpace, { size: 14 }, {
     default: () => [
       can('strategy.write') ? h(NButton, { text: true, type: 'primary', onClick: () => openStrategy(row) },
         { default: () => '编辑' }) : null,
+      can('strategy.write') ? h(NButton, { text: true, type: 'primary',
+        loading: updatingStrategies.value.has(row.strategyId), onClick: () => toggleStrategy(row) },
+        { default: () => row.enabled ? '停用' : '启用' }) : null,
       can('strategy.schedule') && capabilities.value.centralSchedule
         ? h(NButton, { text: true, type: 'primary', onClick: () => openSchedule(row) }, { default: () => '定时' }) : null,
       can('selection.run') ? h(NTooltip, {}, {
         trigger: () => h('span', [
           h(NButton, { text: true, type: 'primary', loading: runningStrategies.value.has(row.strategyId),
-            disabled: !capabilities.value.selectionExecution,
+            disabled: !capabilities.value.selectionExecution || !row.enabled || !row.conditions.platformShopId,
             onClick: () => runStrategy(row) }, { default: () => '立即获取' }),
         ]),
-        default: () => capabilities.value.selectionExecution ? '立即获取' : 'Worker 选品尚未接入',
+        default: () => !row.enabled ? '策略已停用' : !row.conditions.platformShopId ? '请先编辑策略选择店铺' : capabilities.value.selectionExecution ? '立即获取' : 'Worker 选品尚未接入',
       }) : null,
     ],
   }) },
@@ -92,7 +107,7 @@ const errorLabels: Record<string, string> = { NO_AVAILABLE_WORKER: '没有可用
   SHOP_SESSION_EXPIRED: '店铺登录已失效', RPA_SESSION_UNAVAILABLE: '店铺会话不可用',
   PLATFORM_BUSINESS_REJECTED: '平台拒绝请求', PLATFORM_RESPONSE_INVALID: '平台返回异常',
   PLATFORM_REQUEST_FAILED: '平台连接失败', CATEGORY_PATH_UNCONFIRMED: '店铺类目不匹配',
-  CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效' }
+  CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效', SELECTED_SHOP_UNAVAILABLE: '所选店铺当前不可用' }
 const runColumns: DataTableColumns<SelectionRun> = [
   { title: '策略名称', key: 'strategyName', minWidth: 200 },
   { title: '发起时间', key: 'createdAt', minWidth: 180, render: row => new Date(row.createdAt * 1000).toLocaleString('zh-CN') },
@@ -141,6 +156,29 @@ async function loadStrategies() {
   try { strategies.value = (await api.strategies()).items }
   catch (failure) { strategyError.value = failure instanceof Error ? failure.message : '加载失败' }
   finally { strategyLoading.value = false }
+}
+
+async function loadSelectionShops() {
+  if (!capabilities.value.selectionExecution || !can('selection.run') || selectionShopsLoading.value) return
+  selectionShopsLoading.value = true
+  selectionShopsError.value = ''
+  try { selectionShops.value = (await api.selectionShops()).shops }
+  catch (failure) { selectionShopsError.value = failure instanceof Error ? failure.message : '店铺清单不可用' }
+  finally { selectionShopsLoading.value = false }
+}
+
+async function toggleStrategy(strategy: Strategy) {
+  if (updatingStrategies.value.has(strategy.strategyId)) return
+  updatingStrategies.value = new Set(updatingStrategies.value).add(strategy.strategyId)
+  try {
+    const updated = await api.updateStrategy(strategy, strategy.name, strategy.conditions, !strategy.enabled)
+    strategies.value = strategies.value.map(item => item.strategyId === strategy.strategyId ? updated : item)
+    message.success(updated.enabled ? '已启用' : '已停用')
+  } catch (failure) {
+    message.error(failure instanceof Error ? failure.message : '操作失败')
+  } finally {
+    const next = new Set(updatingStrategies.value); next.delete(strategy.strategyId); updatingStrategies.value = next
+  }
 }
 
 async function loadRuns() {
@@ -306,6 +344,7 @@ async function saveSchedule() {
 }
 function openStrategy(strategy: Strategy | null) {
   editingStrategy.value = strategy
+  void loadSelectionShops()
   strategyDialog.value = true
 }
 async function runStrategy(strategy: Strategy) {
@@ -331,7 +370,7 @@ async function runStrategy(strategy: Strategy) {
 
 watch(page, () => { selectedKeys.value = []; void loadCandidates() })
 watch(activeTab, tab => {
-  if (tab === 'strategies' && can('strategy.read')) void loadStrategies()
+  if (tab === 'strategies' && can('strategy.read')) { void loadStrategies(); void loadSelectionShops() }
   if (tab === 'runs' && can('selection.read')) void loadRuns()
 })
 onMounted(async () => {
@@ -430,7 +469,10 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </div>
       <DataTable :columns="itemColumns" :data="detail?.items ?? []" show-header-when-empty empty-description="暂无商品" />
     </NModal>
-    <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy" :can-load="capabilities.selectionExecution" @saved="loadStrategies" />
+    <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy"
+      :can-load="capabilities.selectionExecution && can('selection.run')" :shops="selectionShops"
+      :shops-loading="selectionShopsLoading" :shops-error="selectionShopsError"
+      @reload-shops="loadSelectionShops" @saved="loadStrategies" />
   </div>
 </template>
 

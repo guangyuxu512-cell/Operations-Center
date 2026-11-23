@@ -37,11 +37,15 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
         raise DomainError(404, '选品策略不存在')
     if strategy.version != expected_version:
         raise DomainError(409, '策略已更新，请刷新后重试')
+    if not strategy.enabled:
+        raise DomainError(409, '策略已停用')
     try:
         conditions = StrategyConditions.model_validate(strategy.conditions)
         prepare_selection(conditions, datetime.now(UTC))
     except (ValueError, SelectionMappingError):
         raise DomainError(422, '选品条件不受支持或不完整') from None
+    if not conditions.platform_shop_id:
+        raise DomainError(409, '请先为策略选择店铺')
     now = int(time.time())
     row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=strategy.id,
         strategy_version=strategy.version, conditions=strategy.conditions, state='queued', created_at=now, updated_at=now)
@@ -130,13 +134,36 @@ def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: d
     return row
 
 
-async def create_categories(session: Session, settings: Settings, *, transport=None) -> dict:
+async def selection_shops(settings: Settings, *, transport=None) -> dict:
+    if not settings.selection_enabled:
+        raise DomainError(503, 'Worker 选品尚未启用')
+    try:
+        mapped = await CenterClient(settings, transport=transport).mapped_shops()
+    except CenterError:
+        raise DomainError(503, '中控设备清单暂不可用') from None
+    # One platform store may be mapped on multiple PCs. It is selectable if any
+    # authorised Worker can use it; no device-to-store binding is persisted here.
+    unique = {}
+    for shop in mapped:
+        current = unique.get(shop.platform_shop_id)
+        if current is None or (shop.available and not current.available):
+            unique[shop.platform_shop_id] = shop
+    return {'shops': [{'platformShopId': shop.platform_shop_id, 'shopName': shop.shop_name,
+                       'available': shop.available, 'reason': shop.reason}
+                      for shop in sorted(unique.values(), key=lambda item: (item.shop_name, item.platform_shop_id))]}
+
+
+async def create_categories(session: Session, settings: Settings, *, platform_shop_id: str | None = None, transport=None) -> dict:
     if not settings.selection_enabled:
         raise DomainError(503, 'Worker 选品尚未启用')
     try:
         shops = await CenterClient(settings, transport=transport).available_shops()
     except CenterError:
         raise DomainError(503, '中控设备清单暂不可用') from None
+    if platform_shop_id is not None:
+        shops = [shop for shop in shops if shop.platform_shop_id == platform_shop_id]
+        if not shops:
+            raise DomainError(409, '所选店铺当前没有可用的罗盘会话')
     if not shops:
         raise DomainError(503, '没有可用的 Worker 店铺')
     now = int(time.time())
@@ -159,8 +186,9 @@ def categories_result(session: Session, query_id: str) -> dict:
     row = session.get(SelectionDispatch, query_id)
     if row is None or row.operation != 'categories':
         raise DomainError(404, '类目任务不存在')
-    return {'queryId': row.id, 'state': row.state, 'data': row.result.get('data') if row.result else None,
-            'errorCode': row.error_code}
+    result = row.result if isinstance(row.result, dict) else {}
+    return {'queryId': row.id, 'state': row.state, 'data': result.get('data'),
+            'errorCode': row.error_code, 'platformCode': result.get('platform_code')}
 
 
 async def submit_creating_dispatches(app, center: CenterClient) -> None:

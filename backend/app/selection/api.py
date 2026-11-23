@@ -7,8 +7,8 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import CandidateCreate, CandidateMove, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
-from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_read, run_result
+from app.selection.schemas import CandidateCreate, CandidateMove, CategoryQueryInput, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.execution import categories_result, create_categories, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
@@ -159,6 +159,8 @@ async def update_strategy_schedule(strategy_id: UUID, body: ScheduleUpdate, requ
     strategy = _schedule_strategy(svc, principal, strategy_id)
     if body.enabled and not strategy.enabled:
         raise DomainError(409, '请先启用策略')
+    if body.enabled and not (strategy.conditions or {}).get('platformShopId'):
+        raise DomainError(409, '请先为策略选择店铺')
     return await _center_schedule(request, 'PUT', strategy_id,
         body={'name': strategy.name, **body.model_dump()})
 
@@ -194,11 +196,21 @@ def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: 
                       str(body.submission_key), body.expected_version)
 
 
-@router.post('/selection-categories', status_code=202)
-async def request_categories(request: Request, svc: Service,
+@router.get('/selection-shops')
+async def mapped_selection_shops(request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
     svc.allow_strategies(principal)
+    return await selection_shops(request.app.state.settings,
+                                 transport=getattr(request.app.state, 'center_transport', None))
+
+
+@router.post('/selection-categories', status_code=202)
+async def request_categories(request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.run'))],
+        body: CategoryQueryInput | None = None):
+    svc.allow_strategies(principal)
     return await create_categories(svc.session, request.app.state.settings,
+                                   platform_shop_id=body.platform_shop_id if body else None,
                                    transport=getattr(request.app.state, 'center_transport', None))
 
 

@@ -9,7 +9,7 @@ from test_foundation import context
 def _strategy(client, headers, *, enabled=True, name='测试策略'):
     response = client.post('/api/v1/strategies', headers=headers, json={
         'name': name, 'enabled': enabled,
-        'conditions': {'industryId': '7', 'categoryIds': ['101'], 'period': '7d', 'rankFrom': 1, 'rankTo': 2},
+        'conditions': {'platformShopId': '123', 'industryId': '7', 'categoryIds': ['101'], 'period': '7d', 'rankFrom': 1, 'rankTo': 2},
     })
     assert response.status_code == 201
     return response.json()
@@ -41,6 +41,10 @@ def test_schedule_uses_scoped_center_service_and_checks_strategy(context):
     assert client.get(f'/api/v1/strategies/{sid}/schedule',
         headers={'Authorization': f'Bearer {limited}'}).status_code == 403
     assert len(requests) == 1
+    legacy = client.post('/api/v1/strategies', headers=admin, json={'name': '旧策略', 'enabled': True,
+        'conditions': {'industryId': '7', 'categoryIds': ['101'], 'period': '7d'}}).json()
+    assert client.put(f"/api/v1/strategies/{legacy['strategyId']}/schedule", headers=admin, json=body).status_code == 409
+    assert len(requests) == 1
 
 
 def test_trigger_is_scoped_idempotent_and_never_starts_disabled_strategy(context):
@@ -68,3 +72,37 @@ def test_trigger_is_scoped_idempotent_and_never_starts_disabled_strategy(context
     another = _strategy(client, admin, name='其他策略')
     assert client.post('/api/v1/internal/scheduled-selection', headers=caller,
         json={**body, 'strategyId': another['strategyId']}).status_code == 409
+
+
+def test_shop_catalog_and_selected_categories_use_existing_permissions(context):
+    from datetime import UTC, datetime
+    from sqlalchemy import select
+    from app.selection.models import SelectionDispatch
+    client, app, admin, settings = context
+    device = str(uuid4())
+    def center(request):
+        if request.url.path == '/api/v1/devices':
+            return httpx.Response(200, json={'items': [{'device_id': device, 'enabled': True,
+                'worker_runtime': {'worker_version': '0.5.10', 'connection_status': 'online',
+                                   'last_seen_at': datetime.now(UTC).isoformat()}}], 'total': 1})
+        if request.url.path.endswith('/skill-capabilities'):
+            return httpx.Response(200, json=[{'skill_id': 'douyin.compass_selection', 'runtime': 'python',
+                                             'classification': 'business'}])
+        return httpx.Response(200, json={'available': True, 'shops': [
+            {'local_shop_id': 'a', 'platform_shop_id': '11', 'shop_name': 'A', 'platform': 'douyin',
+             'session_status': 'valid', 'compass_session_verified': True},
+            {'local_shop_id': 'b', 'platform_shop_id': '22', 'shop_name': 'B', 'platform': 'douyin',
+             'session_status': 'valid', 'compass_session_verified': False},
+        ]})
+    app.state.settings = replace(settings, selection_enabled=True, center_origin='https://center.example.test',
+                                 center_token='synthetic-center-credential')
+    app.state.center_transport = httpx.MockTransport(center)
+    assert client.get('/api/v1/selection-shops').status_code == 401
+    shops = client.get('/api/v1/selection-shops', headers=admin).json()['shops']
+    assert [(item['platformShopId'], item['available']) for item in shops] == [('11', True), ('22', False)]
+    assert client.post('/api/v1/selection-categories', headers=admin, json={'platformShopId': '22'}).status_code == 409
+    response = client.post('/api/v1/selection-categories', headers=admin, json={'platformShopId': '11'})
+    assert response.status_code == 202
+    with app.state.database.sessions() as session:
+        row = session.get(SelectionDispatch, response.json()['queryId'])
+        assert row.platform_shop_id == '11'
