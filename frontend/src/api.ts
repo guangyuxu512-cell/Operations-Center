@@ -73,7 +73,7 @@ export interface CategoryQuery {
 
 export interface SelectionRun {
   runId: string
-  strategyId: string
+  strategyId: string | null
   strategyName?: string
   state: 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
   errorCode: string | null
