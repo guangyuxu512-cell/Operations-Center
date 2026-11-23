@@ -72,24 +72,30 @@ def _advance(session, settings, run_id, shops):
         _fail(run, 'SELECTION_CONDITIONS_INVALID')
         session.commit()
         return
+    # The selected platform shop scopes category and ranking requests. Basic
+    # product details may still be distributed across other eligible shops.
+    ranking_shops = ([shop for shop in shops if shop.platform_shop_id == conditions.platform_shop_id]
+                     if conditions.platform_shop_id else shops)
+    unavailable_code = 'SELECTED_SHOP_UNAVAILABLE' if conditions.platform_shop_id else 'NO_AVAILABLE_WORKER'
     steps = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run.id)
                             .order_by(SelectionDispatch.created_at, SelectionDispatch.id)).all()
     if any(step.state in ACTIVE_DISPATCH_STATES and step.operation in ('categories', 'rank') for step in steps):
         run.state, run.updated_at = 'running', int(time.time())
         session.commit()
         return
-    categories = [step for step in steps if step.operation == 'categories']
+    categories = [step for step in steps if step.operation == 'categories'
+                  and (not conditions.platform_shop_id or step.platform_shop_id == conditions.platform_shop_id)]
     successful = [step for step in categories if step.state == 'success']
     if not successful:
         failed = [step for step in categories if step.state == 'failed']
-        if failed and (failed[-1].error_code not in _REASSIGNABLE or _exhausted(failed, shops)):
+        if failed and (failed[-1].error_code not in _REASSIGNABLE or _exhausted(failed, ranking_shops)):
             _fail(run, failed[-1].error_code or 'CATEGORY_REQUEST_FAILED')
             session.commit()
             return
         excluded = {step.platform_shop_id for step in failed}
-        shop = choose_shop(session, shops, interval=settings.shop_interval_seconds, excluded_platform_ids=excluded)
+        shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds, excluded_platform_ids=excluded)
         if shop is None:
-            run.error_code = 'NO_AVAILABLE_WORKER'
+            run.error_code = unavailable_code
             session.commit()
             return
         cached = _cached_categories(session, shop)
@@ -175,7 +181,7 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in rank_steps if step.request.get('page_no') == page and step.state == 'failed']
         if failures:
-            if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, shops):
+            if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, ranking_shops):
                 _fail(run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
                 session.commit()
                 return
@@ -183,9 +189,9 @@ def _advance(session, settings, run_id, shops):
             prior = {step.platform_shop_id for step in failures}
             other = [step for step in successful if step.platform_shop_id not in prior]
             if not other:
-                shop = choose_shop(session, shops, interval=settings.shop_interval_seconds, excluded_platform_ids=prior)
+                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds, excluded_platform_ids=prior)
                 if shop is None:
-                    run.error_code = 'NO_AVAILABLE_WORKER'
+                    run.error_code = unavailable_code
                     session.commit()
                     return
                 new_dispatch(session, shop, 'categories', {}, run.id)
@@ -199,12 +205,12 @@ def _advance(session, settings, run_id, shops):
                 _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
                 session.commit()
                 return
-        if _shop_for_step(shops, category_step) is None:
+        if _shop_for_step(ranking_shops, category_step) is None:
             # A category tree is scoped to its shop. If that Worker goes offline,
             # obtain and validate a tree from an available shop before continuing.
-            available = [step for step in successful if _shop_for_step(shops, step) is not None]
+            available = [step for step in successful if _shop_for_step(ranking_shops, step) is not None]
             if not available:
-                shop = choose_shop(session, shops, interval=settings.shop_interval_seconds)
+                shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds)
                 if shop is None:
                     run.error_code = 'WAITING_FOR_WORKER'
                     session.commit()
@@ -220,7 +226,7 @@ def _advance(session, settings, run_id, shops):
                 _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
                 session.commit()
                 return
-        shop = choose_shop(session, shops, interval=settings.shop_interval_seconds,
+        shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
                            preferred=(category_step.device_id, category_step.local_shop_id))
         if shop is None:
             run.error_code = 'WAITING_FOR_WORKER'

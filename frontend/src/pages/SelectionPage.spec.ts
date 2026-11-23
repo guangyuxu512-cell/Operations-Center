@@ -9,15 +9,23 @@ const calls = vi.hoisted(() => ({
   groups: vi.fn(),
   selectionRuns: vi.fn(),
   selectionRun: vi.fn(),
+  candidates: vi.fn(),
+  strategies: vi.fn(),
+  selectionShops: vi.fn(),
+  updateStrategy: vi.fn(),
+  permissions: vi.fn(),
+  capabilities: vi.fn(),
 }))
 
 vi.mock('@/api', () => ({
   api: {
-    permissions: vi.fn().mockResolvedValue({ items: [{ id: 'group.create', canGrant: true },
-      { id: 'selection.read', canGrant: true }] }),
+    permissions: calls.permissions,
     groups: calls.groups,
-    candidates: vi.fn().mockResolvedValue({ items: [], total: 0 }),
-    capabilities: vi.fn().mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: false }),
+    candidates: calls.candidates,
+    capabilities: calls.capabilities,
+    strategies: calls.strategies,
+    selectionShops: calls.selectionShops,
+    updateStrategy: calls.updateStrategy,
     createGroup: calls.createGroup,
     selectionRuns: calls.selectionRuns,
     selectionRun: calls.selectionRun,
@@ -25,6 +33,11 @@ vi.mock('@/api', () => ({
 }))
 
 beforeEach(() => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'group.create', canGrant: true }, { id: 'selection.read', canGrant: true }] })
+  calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: false })
+  calls.candidates.mockResolvedValue({ items: [], total: 0 })
+  calls.strategies.mockResolvedValue({ items: [] })
+  calls.selectionShops.mockResolvedValue({ shops: [] })
   calls.groups.mockResolvedValue({ groups: [] })
   calls.createGroup.mockResolvedValue({})
   calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-1', strategyId: 'strategy-1',
@@ -80,5 +93,49 @@ it('新建分组弹窗保存时调用接口并关闭', async () => {
   expect(calls.createGroup).toHaveBeenCalledOnce()
   expect(calls.createGroup).toHaveBeenCalledWith('厨房好物')
   expect(wrapper.findAllComponents(NModal)[0]?.props('show')).toBe(false)
+  wrapper.unmount()
+})
+
+
+it('候选池直接显示商品所属分组', async () => {
+  let releaseGroups!: (value: unknown) => void
+  calls.groups.mockImplementation(() => new Promise(resolve => { releaseGroups = resolve }))
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: ['厨房'],
+    groupId: 'g1', sourceStatus: 'pending' }], total: 1 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.text()).toContain('所属分组')
+  expect(wrapper.text()).toContain('123')
+  releaseGroups({ groups: [{ groupId: 'g1', name: '找货源', purpose: 'sourcing', productCount: 1 }] })
+  await flushPromises()
+  expect(wrapper.text()).toContain('找货源')
+  wrapper.unmount()
+})
+
+it('策略列表可以原位停用，不修改其他条件', async () => {
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'strategy.read', canGrant: true }, { id: 'strategy.write', canGrant: true },
+    { id: 'selection.run', canGrant: true },
+  ] })
+  calls.capabilities.mockResolvedValue({ selectionExecution: true, centralSchedule: false, collector: false })
+  const strategy = { strategyId: 's1', name: '测试策略', conditions: { platformShopId: 'shop-1', categoryIds: ['101'] }, enabled: true, version: 1 }
+  calls.strategies.mockResolvedValue({ items: [strategy] })
+  calls.selectionShops.mockResolvedValue({ shops: [{ platformShopId: 'shop-1', shopName: '测试店', available: true, reason: null }] })
+  calls.updateStrategy.mockResolvedValue({ ...strategy, enabled: false, version: 2 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '选品策略')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('测试店')
+  await wrapper.findAll('button').find(button => button.text() === '停用')!.trigger('click')
+  await flushPromises()
+  expect(calls.updateStrategy).toHaveBeenCalledWith(strategy, strategy.name, strategy.conditions, false)
+  expect(wrapper.findAll('button').some(button => button.text() === '启用')).toBe(true)
   wrapper.unmount()
 })

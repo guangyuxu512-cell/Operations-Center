@@ -23,7 +23,7 @@ def state(tmp_path):
     database.initialize_local_schema()
     shop = EligibleShop(str(uuid4()), 'local-1', '123', '测试店')
     now, strategy_id = int(time.time()), str(uuid4())
-    conditions = {'industryId': '7', 'categoryIds': ['101'], 'period': '7d',
+    conditions = {'platformShopId': shop.platform_shop_id, 'industryId': '7', 'categoryIds': ['101'], 'period': '7d',
                   'brand': 'known', 'rankFrom': 1, 'rankTo': 10}
     with database.sessions.begin() as session:
         session.add(Strategy(id=strategy_id, name='测试', name_key='测试', conditions=conditions,
@@ -32,6 +32,13 @@ def state(tmp_path):
         run_id = create_run(session, settings, strategy_id, str(uuid4()), 1)['runId']
     yield database, settings, shop, run_id
     database.engine.dispose()
+
+
+def legacy_inflight_run(state):
+    database, _settings, _shop, run_id = state
+    with database.sessions.begin() as session:
+        run = session.get(SelectionRun, run_id)
+        run.conditions = {key: value for key, value in run.conditions.items() if key != 'platformShopId'}
 
 
 def advance(state, shops=None):
@@ -58,6 +65,7 @@ def category_tree():
 
 
 def test_auth_or_platform_rejection_rotates_through_all_eligible_shops(state):
+    legacy_inflight_run(state)
     database, _settings, shop, run_id = state
     shops = [shop, EligibleShop(shop.device_id, 'local-2', '456', 'B'),
              EligibleShop(shop.device_id, 'local-3', '789', 'C')]
@@ -167,6 +175,7 @@ def test_category_mismatch_fails_without_rank_request(state):
 
 
 def test_offline_category_worker_revalidates_on_another_shop(state):
+    legacy_inflight_run(state)
     database, _settings, shop, run_id = state
     other = EligibleShop(str(uuid4()), 'local-2', '456', '另一家店')
     advance(state)
@@ -183,3 +192,84 @@ def test_offline_category_worker_revalidates_on_another_shop(state):
         pending = session.scalars(select(SelectionDispatch).where(
             SelectionDispatch.run_id == run_id, SelectionDispatch.state == 'creating')).one()
         assert (pending.operation, pending.platform_shop_id) == ('rank', other.platform_shop_id)
+
+
+def test_selected_shop_scopes_categories_and_rank_but_basic_can_use_another_shop(state):
+    database, _settings, shop, run_id = state
+    other = EligibleShop(str(uuid4()), 'local-other', '456', '另一家店')
+    with database.sessions.begin() as session:
+        run = session.get(SelectionRun, run_id)
+        run.conditions = {**run.conditions, 'platformShopId': shop.platform_shop_id}
+    advance(state, [other])
+    with database.sessions() as session:
+        run = session.get(SelectionRun, run_id)
+        assert run.error_code == 'SELECTED_SHOP_UNAVAILABLE'
+        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id)).all()
+    advance(state, [other, shop])
+    with database.sessions() as session:
+        step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'categories')).one()
+        assert step.platform_shop_id == shop.platform_shop_id
+    finish(state, 'categories', category_tree())
+    advance(state, [other, shop])
+    with database.sessions() as session:
+        step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'rank')).one()
+        assert step.platform_shop_id == shop.platform_shop_id
+    finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 1},
+        'data_result': [{'product_info': {'id': '1000000000000000001', 'rank': 1, 'leaf_category_id': '101'}}]})
+    advance(state, [other, shop])
+    with database.sessions() as session:
+        basic = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        assert basic.platform_shop_id == other.platform_shop_id
+
+
+def test_disabled_strategy_rejects_new_manual_runs_but_preserves_idempotency(state):
+    database, settings, _shop, run_id = state
+    with database.sessions.begin() as session:
+        run = session.get(SelectionRun, run_id)
+        strategy = session.get(Strategy, run.strategy_id)
+        strategy.enabled = False
+        strategy_id, original_key = strategy.id, run.submission_key
+    with database.sessions() as session:
+        assert create_run(session, settings, strategy_id, original_key, 1)['runId'] == run_id
+        with pytest.raises(DomainError) as error:
+            create_run(session, settings, strategy_id, str(uuid4()), 1)
+        assert error.value.status == 409
+
+
+def test_category_query_targets_only_selected_shop_and_exposes_safe_failure(state, monkeypatch):
+    import asyncio
+    from app.selection import execution
+    database, settings, shop, _run_id = state
+    other = EligibleShop(str(uuid4()), 'local-2', '456', '另一家店')
+    class FakeCenter:
+        def __init__(self, *_args, **_kwargs): pass
+        async def available_shops(self): return [other, shop]
+    monkeypatch.setattr(execution, 'CenterClient', FakeCenter)
+    with database.sessions() as session:
+        with pytest.raises(DomainError) as error:
+            asyncio.run(execution.create_categories(session, settings, platform_shop_id='not-mapped'))
+        assert error.value.status == 409
+        result = asyncio.run(execution.create_categories(session, settings, platform_shop_id=shop.platform_shop_id))
+        dispatch = session.get(SelectionDispatch, result['queryId'])
+        assert dispatch.platform_shop_id == shop.platform_shop_id
+        dispatch.state, dispatch.error_code = 'failed', 'PLATFORM_BUSINESS_REJECTED'
+        dispatch.result = {'kind': 'douyin.compass_selection', 'platform_code': 100704}
+        session.commit()
+        assert execution.categories_result(session, dispatch.id)['platformCode'] == 100704
+
+
+def test_legacy_strategy_must_choose_shop_before_a_new_run(state):
+    database, settings, _shop, run_id = state
+    with database.sessions.begin() as session:
+        run = session.get(SelectionRun, run_id)
+        strategy = session.get(Strategy, run.strategy_id)
+        strategy.conditions = {key: value for key, value in strategy.conditions.items() if key != 'platformShopId'}
+        strategy_id = strategy.id
+    with database.sessions() as session:
+        with pytest.raises(DomainError) as error:
+            create_run(session, settings, strategy_id, str(uuid4()), 1)
+        assert error.value.status == 409
+        assert error.value.message == '请先为策略选择店铺'

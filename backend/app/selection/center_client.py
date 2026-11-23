@@ -27,6 +27,12 @@ class EligibleShop:
     shop_name: str
 
 
+@dataclass(frozen=True)
+class MappedShop(EligibleShop):
+    available: bool
+    reason: str | None
+
+
 def _supported_worker(value: str) -> bool:
     match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[-+].*)?', value or '')
     return bool(match and tuple(map(int, match.groups())) >= (0, 5, 9))
@@ -72,7 +78,7 @@ class CenterClient:
         except ValueError:
             raise CenterError('CENTER_RESPONSE_INVALID', True) from None
 
-    async def available_shops(self) -> list[EligibleShop]:
+    async def mapped_shops(self, *, include_unavailable: bool = True) -> list[MappedShop]:
         devices = []
         for page in range(1, 21):
             result = await self._request('GET', '/api/v1/devices', query={'page': page, 'page_size': 100})
@@ -86,36 +92,59 @@ class CenterClient:
         now = datetime.now(UTC)
         shops = []
         for device in devices:
-            runtime = device.get('worker_runtime') if isinstance(device, dict) else None
+            if not isinstance(device, dict):
+                continue
+            runtime = device.get('worker_runtime')
             try:
                 device_id = str(UUID(device['device_id']))
-                last_seen = datetime.fromisoformat(runtime['last_seen_at'].replace('Z', '+00:00'))
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            if (device.get('enabled') is not True or not isinstance(runtime, dict)
-                    or runtime.get('connection_status') != 'online'
-                    or not _supported_worker(runtime.get('worker_version', ''))
-                    or last_seen.tzinfo is None or now - last_seen > timedelta(seconds=90)):
-                continue
-            capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
-            if not isinstance(capabilities, list) or not any(
+            try:
+                last_seen = datetime.fromisoformat(runtime['last_seen_at'].replace('Z', '+00:00'))
+                online = (device.get('enabled') is True and isinstance(runtime, dict)
+                          and runtime.get('connection_status') == 'online'
+                          and last_seen.tzinfo is not None and now - last_seen <= timedelta(seconds=90))
+            except (ValueError, TypeError, KeyError, AttributeError):
+                online = False
+            supported = bool(online and _supported_worker(runtime.get('worker_version', '')))
+            capable = False
+            if supported:
+                capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
+                capable = isinstance(capabilities, list) and any(
                     isinstance(item, dict) and item.get('skill_id') == SKILL_ID
                     and item.get('runtime') == 'python' and item.get('classification') == 'business'
-                    for item in capabilities):
+                    for item in capabilities)
+            if not include_unavailable and not capable:
                 continue
             inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops')
-            if not isinstance(inventory, dict) or inventory.get('available') is not True or not isinstance(inventory.get('shops'), list):
+            if not isinstance(inventory, dict) or not isinstance(inventory.get('shops'), list):
                 continue
             for shop in inventory['shops']:
                 if (not isinstance(shop, dict) or shop.get('platform') != 'douyin'
-                        or shop.get('session_status') not in ('valid', 'unknown')
-                        or shop.get('compass_session_verified') is not True
                         or not isinstance(shop.get('local_shop_id'), str) or not shop['local_shop_id']
                         or not isinstance(shop.get('platform_shop_id'), str) or not shop['platform_shop_id']):
                     continue
-                shops.append(EligibleShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
-                                          shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else ''))
+                if not online:
+                    reason = 'WORKER_OFFLINE'
+                elif not supported or not capable:
+                    reason = 'SKILL_UNAVAILABLE'
+                elif inventory.get('available') is not True:
+                    reason = 'INVENTORY_UNAVAILABLE'
+                elif shop.get('session_status') not in ('valid', 'unknown'):
+                    reason = 'SESSION_UNAVAILABLE'
+                elif shop.get('compass_session_verified') is not True:
+                    reason = 'COMPASS_UNVERIFIED'
+                else:
+                    reason = None
+                if reason is not None and not include_unavailable:
+                    continue
+                shops.append(MappedShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
+                    shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason))
         return shops
+
+    async def available_shops(self) -> list[EligibleShop]:
+        return [EligibleShop(shop.device_id, shop.local_shop_id, shop.platform_shop_id, shop.shop_name)
+                for shop in await self.mapped_shops(include_unavailable=False)]
 
     async def submit(self, shop: EligibleShop, params: dict) -> dict:
         return await self._request('POST', '/api/v1/tasks', body={
