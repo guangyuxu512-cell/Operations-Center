@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Candidate, Group, Strategy
+from app.selection.models import Candidate, CollectionSubmission, Group, Strategy
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
 
@@ -122,6 +122,20 @@ class SelectionService:
         self.session.add(row)
         self.commit()
         return candidate_read(row)
+
+    def delete_candidate(self, principal: Principal, candidate_id: str):
+        row = self.candidate(principal, candidate_id, lock=True)
+        submission = self.session.scalar(select(CollectionSubmission).where(
+            CollectionSubmission.candidate_id == row.id).with_for_update())
+        if submission is not None:
+            if submission.state != 'completed' or submission.item_status not in {'saved', 'exists', 'skipped', 'failed'}:
+                raise DomainError(409, '采集尚未结束或结果待确认，暂不能删除')
+            # The collector and product library keep their own records. Remove
+            # only this candidate's completed local handoff association.
+            self.session.delete(submission)
+            self.session.flush()
+        self.session.delete(row)
+        self.commit()
 
     def decide_source(self, principal: Principal, candidate_id: str, body: SourceDecision):
         row = self.candidate(principal, candidate_id, lock=True)

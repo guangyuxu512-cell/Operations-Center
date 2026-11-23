@@ -38,6 +38,7 @@ const detail = ref<SelectionRun | null>(null)
 const detailDialog = ref(false)
 const runningStrategies = ref(new Set<string>())
 const pendingSubmissions = new Map<string, { key: string; version: number }>()
+const removingCandidates = ref(false)
 let candidateRequest = 0
 let runTimer: number | undefined
 
@@ -50,7 +51,7 @@ const targetOptions = computed(() => groups.value.map(group => ({ label: group.n
 const can = (permission: string) => permissions.value.has(permission)
 
 const columns: DataTableColumns<Candidate> = [
-  { type: 'selection', disabled: () => !can('candidate.move'), width: 50 },
+  { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete'), width: 50 },
   { title: '商品 ID', key: 'productId', minWidth: 220 },
   { title: '类目', key: 'categoryPath', minWidth: 280,
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
@@ -58,7 +59,7 @@ const columns: DataTableColumns<Candidate> = [
     render: row => groups.value.find(group => group.groupId === row.groupId)?.name ?? '—' },
   { title: '货源', key: 'sourceStatus', width: 120,
     render: row => row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认' },
-  { title: '操作', key: 'actions', width: 220, render: row => h(NSpace, { size: 12 }, { default: () => [
+  { title: '操作', key: 'actions', width: 270, render: row => h(NSpace, { size: 12 }, { default: () => [
     can('candidate.source') && row.sourceStatus !== 'approved'
       ? h(NButton, { text: true, type: 'primary', onClick: () => openSource(row) }, { default: () => '确认货源' }) : null,
     can('collection.submit') && capabilities.value.collector && row.sourceStatus === 'approved'
@@ -67,6 +68,11 @@ const columns: DataTableColumns<Candidate> = [
           onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
     can('collection.read') ? h(NButton, { text: true, type: 'primary', onClick: () => showCollection(row) },
       { default: () => '采集状态' }) : null,
+    can('candidate.delete') ? h(NPopconfirm, { positiveText: '确认', negativeText: '取消',
+      onPositiveClick: () => removeCandidates([row.candidateId]) }, {
+      trigger: () => h(NButton, { text: true, type: 'error', disabled: removingCandidates.value }, { default: () => '删除' }),
+      default: () => '确认删除候选商品？不影响商品库。',
+    }) : null,
   ] }) },
 ]
 
@@ -137,8 +143,8 @@ async function loadCandidates() {
   try {
     const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize)
     if (current !== candidateRequest) return
-    if (page.value > 1 && result.total > 0 && result.items.length === 0) {
-      page.value = Math.ceil(result.total / pageSize)
+    if (page.value > 1 && result.items.length === 0) {
+      page.value = Math.max(1, Math.ceil(result.total / pageSize))
       return
     }
     candidates.value = result.items
@@ -237,6 +243,23 @@ async function deleteGroup() {
     await Promise.all([loadGroups(), loadCandidates()])
     message.success('已删除')
   } catch (failure) { message.error(failure instanceof Error ? failure.message : '删除失败') }
+}
+
+async function removeCandidates(ids: string[]) {
+  if (!ids.length || removingCandidates.value) return
+  removingCandidates.value = true
+  try {
+    const results = await Promise.allSettled(ids.map(id => api.deleteCandidate(id)))
+    const removed = new Set(ids.filter((_id, index) => results[index]?.status === 'fulfilled'))
+    selectedKeys.value = selectedKeys.value.filter(key => !removed.has(String(key)))
+    try { await Promise.all([loadGroups(), loadCandidates()]) }
+    catch { message.error('数据刷新失败') }
+    const failure = results.find(result => result.status === 'rejected')
+    if (failure?.status === 'rejected') {
+      const reason = failure.reason instanceof Error ? failure.reason.message : '请重试'
+      message.error(`已删除 ${removed.size} 条，${ids.length - removed.size} 条未删除：${reason}`)
+    } else message.success('已删除')
+  } finally { removingCandidates.value = false }
 }
 
 const moveDialog = ref(false)
@@ -402,6 +425,11 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
           </NPopconfirm>
           <NButton v-if="can('candidate.move')" :disabled="!selectedKeys.length"
             @click="targetGroup = null; moveDialog = true">移动分组</NButton>
+          <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"
+            @positive-click="removeCandidates(selectedKeys.map(String))">
+            <template #trigger><NButton :disabled="!selectedKeys.length || removingCandidates" type="error">删除</NButton></template>
+            确认删除选中的候选商品？不影响商品库。
+          </NPopconfirm>
         </NSpace>
       </section>
       <section class="results">

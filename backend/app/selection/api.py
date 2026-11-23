@@ -81,6 +81,13 @@ def candidate(candidate_id: UUID, svc: Service,
     return candidate_read(svc.candidate(principal, str(candidate_id)))
 
 
+@router.delete("/candidates/{candidate_id}", status_code=204)
+def delete_candidate(candidate_id: UUID, svc: Service,
+                     principal: Annotated[Principal, Depends(require_permission("candidate.delete"))]):
+    svc.delete_candidate(principal, str(candidate_id))
+    return Response(status_code=204)
+
+
 @router.patch("/candidates/{candidate_id}/source")
 def decide_source(candidate_id: UUID, body: SourceDecision, svc: Service,
                   principal: Annotated[Principal, Depends(require_permission("candidate.source"))]):

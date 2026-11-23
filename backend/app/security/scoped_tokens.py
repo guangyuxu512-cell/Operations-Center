@@ -19,6 +19,7 @@ from uuid import UUID, uuid4
 PERMISSIONS = {
     "candidate.read": "查看候选商品",
     "candidate.write": "新增候选商品",
+    "candidate.delete": "删除候选商品",
     "candidate.move": "调整候选商品分组",
     "candidate.source": "记录货源判断",
     "group.read": "查看分组",
