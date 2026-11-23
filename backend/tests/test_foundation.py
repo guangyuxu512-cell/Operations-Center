@@ -7,10 +7,11 @@ from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, inspect, text
+from sqlalchemy import create_engine, inspect, select, text
 
 from app.config import Settings
 from app.main import create_app
+from app.selection.models import CollectionSubmission
 
 
 @pytest.fixture
@@ -94,6 +95,51 @@ def test_group_scope_is_enforced_on_reads_and_moves(context):
     assert client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=scoped).status_code == 404
     assert client.patch(f"/api/v1/candidates/{candidate['candidateId']}/group", headers=scoped,
                         json={"groupId": ids["ready"]}).status_code == 404
+
+
+def test_candidate_deletion_is_scoped_and_updates_group_counts(context):
+    client, _app, admin, _settings = context
+    ids = groups(client, admin)
+    body = {"productId": "111222333", "categoryPath": ["家居"], "groupId": ids["sourcing"]}
+    candidate = client.post('/api/v1/candidates', headers=admin, json=body).json()
+    candidate_id = candidate['candidateId']
+    create_token = lambda permissions, group: client.post('/api/v1/tokens', headers=admin, json={
+        'name': '限定', 'permissions': permissions, 'groupIds': [group]}).json()['token']
+    no_delete = {'Authorization': 'Bearer ' + create_token(['candidate.read'], ids['sourcing'])}
+    wrong_group = {'Authorization': 'Bearer ' + create_token(['candidate.delete'], ids['ready'])}
+    allowed = {'Authorization': 'Bearer ' + create_token(['candidate.delete'], ids['sourcing'])}
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=no_delete).status_code == 403
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=wrong_group).status_code == 404
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=allowed).status_code == 204
+    assert client.get(f'/api/v1/candidates/{candidate_id}', headers=admin).status_code == 404
+    assert client.get('/api/v1/candidates', headers=admin).json()['total'] == 0
+    assert next(g for g in client.get('/api/v1/groups', headers=admin).json()['groups']
+                if g['groupId'] == ids['sourcing'])['productCount'] == 0
+    assert client.post('/api/v1/candidates', headers=admin, json=body).status_code == 201
+
+
+def test_deletion_preserves_external_collection_and_blocks_unfinished_handoffs(context):
+    client, app, admin, _settings = context
+    source = groups(client, admin)['sourcing']
+    candidate = client.post('/api/v1/candidates', headers=admin, json={
+        'productId': '111222444', 'categoryPath': [], 'groupId': source}).json()
+    candidate_id = candidate['candidateId']
+    submission_id = str(uuid4())
+    with app.state.database.sessions.begin() as session:
+        session.add(CollectionSubmission(id=submission_id, candidate_id=candidate_id,
+            collector_task_id=uuid4().hex, state='running', item_status='collecting',
+            created_at=1, updated_at=1))
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=admin).status_code == 409
+    with app.state.database.sessions.begin() as session:
+        submission = session.get(CollectionSubmission, submission_id)
+        submission.state, submission.item_status = 'completed', 'uncertain'
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=admin).status_code == 409
+    with app.state.database.sessions.begin() as session:
+        submission = session.get(CollectionSubmission, submission_id)
+        submission.item_status, submission.product_library_id = 'saved', 'library-product'
+    assert client.delete(f'/api/v1/candidates/{candidate_id}', headers=admin).status_code == 204
+    with app.state.database.sessions() as session:
+        assert session.scalar(select(CollectionSubmission).where(CollectionSubmission.id == submission_id)) is None
 
 
 def test_strategy_versions_and_unavailable_execution(context):

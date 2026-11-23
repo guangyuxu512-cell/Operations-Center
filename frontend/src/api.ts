@@ -156,6 +156,7 @@ export const api = {
     if (groupId) query.set('groupId', groupId)
     return request<CandidatePage>(`/api/v1/candidates?${query}`)
   },
+  deleteCandidate: (id: string) => request<void>(`/api/v1/candidates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   moveCandidate: (candidateId: string, groupId: string) =>
     request<Candidate>(`/api/v1/candidates/${encodeURIComponent(candidateId)}/group`, {
       method: 'PATCH', body: JSON.stringify({ groupId }),

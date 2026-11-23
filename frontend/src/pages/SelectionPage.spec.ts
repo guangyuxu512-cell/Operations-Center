@@ -2,6 +2,7 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { NConfigProvider, NMessageProvider, NModal } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import DataTable from '@/shared/components/DataTable.vue'
 import SelectionPage from './SelectionPage.vue'
 
 const calls = vi.hoisted(() => ({
@@ -10,6 +11,7 @@ const calls = vi.hoisted(() => ({
   selectionRuns: vi.fn(),
   selectionRun: vi.fn(),
   candidates: vi.fn(),
+  deleteCandidate: vi.fn(),
   strategies: vi.fn(),
   selectionShops: vi.fn(),
   updateStrategy: vi.fn(),
@@ -22,6 +24,7 @@ vi.mock('@/api', () => ({
     permissions: calls.permissions,
     groups: calls.groups,
     candidates: calls.candidates,
+    deleteCandidate: calls.deleteCandidate,
     capabilities: calls.capabilities,
     strategies: calls.strategies,
     selectionShops: calls.selectionShops,
@@ -36,6 +39,7 @@ beforeEach(() => {
   calls.permissions.mockResolvedValue({ items: [{ id: 'group.create', canGrant: true }, { id: 'selection.read', canGrant: true }] })
   calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: false })
   calls.candidates.mockResolvedValue({ items: [], total: 0 })
+  calls.deleteCandidate.mockResolvedValue(undefined)
   calls.strategies.mockResolvedValue({ items: [] })
   calls.selectionShops.mockResolvedValue({ shops: [] })
   calls.groups.mockResolvedValue({ groups: [] })
@@ -112,6 +116,57 @@ it('候选池直接显示商品所属分组', async () => {
   releaseGroups({ groups: [{ groupId: 'g1', name: '找货源', purpose: 'sourcing', productCount: 1 }] })
   await flushPromises()
   expect(wrapper.text()).toContain('找货源')
+  wrapper.unmount()
+})
+
+it('删除候选商品需要确认并调用删除接口', async () => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.delete', canGrant: true }] })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
+    groupId: 'g1', sourceStatus: 'pending' }], total: 1 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const remove = wrapper.findAll('button').find(button => button.text() === '删除' && !(button.element as HTMLButtonElement).disabled)
+  expect(remove).toBeDefined()
+  await remove!.trigger('click')
+  await flushPromises()
+  expect(calls.deleteCandidate).not.toHaveBeenCalled()
+  const confirm = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '确认')
+  expect(confirm).toBeDefined()
+  confirm!.click()
+  await flushPromises()
+  expect(calls.deleteCandidate).toHaveBeenCalledExactlyOnceWith('c1')
+  wrapper.unmount()
+})
+
+it('只有删除权限时仍可勾选并批量删除候选商品', async () => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.delete', canGrant: true }] })
+  calls.candidates.mockResolvedValue({ items: [
+    { candidateId: 'c1', productId: '123', categoryPath: [], groupId: 'g1', sourceStatus: 'pending' },
+    { candidateId: 'c2', productId: '456', categoryPath: [], groupId: 'g1', sourceStatus: 'pending' },
+  ], total: 2 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const table = wrapper.findComponent(DataTable)
+  const columns = table.props('columns') as Array<{ disabled?: () => boolean }>
+  expect(columns[0]?.disabled?.()).toBe(false)
+  table.vm.$emit('update:checkedRowKeys', ['c1', 'c2'])
+  await flushPromises()
+  const batch = wrapper.findAll('button').find(button => button.text() === '删除')!
+  expect((batch.element as HTMLButtonElement).disabled).toBe(false)
+  await batch.trigger('click')
+  await flushPromises()
+  const confirm = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '确认')!
+  confirm.click()
+  await flushPromises()
+  expect(calls.deleteCandidate).toHaveBeenCalledTimes(2)
+  expect(calls.deleteCandidate).toHaveBeenCalledWith('c1')
+  expect(calls.deleteCandidate).toHaveBeenCalledWith('c2')
   wrapper.unmount()
 })
 
