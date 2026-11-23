@@ -52,6 +52,24 @@ beforeEach(() => {
 })
 
 it.each([
+  { tab: '获取记录', permission: 'selection.read', load: 'selectionRuns' as const },
+  { tab: '选品策略', permission: 'strategy.read', load: 'strategies' as const },
+])('提前切换到 $tab 后权限就绪时仍加载列表', async ({ tab, permission, load }) => {
+  let resolvePermissions!: (value: { items: { id: string; canGrant: boolean }[] }) => void
+  calls.permissions.mockImplementationOnce(() => new Promise(resolve => { resolvePermissions = resolve }))
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await wrapper.findAll('button').find(button => button.text() === tab)!.trigger('click')
+  expect(calls[load]).not.toHaveBeenCalled()
+  resolvePermissions({ items: [{ id: permission, canGrant: true }] })
+  await flushPromises()
+  expect(calls[load]).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
+
+it.each([
   { state: 'succeeded', errorVisible: false },
   { state: 'failed', errorVisible: true },
 ])('结果为 $state 时按最终状态显示请求错误和实际日期', async ({ state, errorVisible }) => {

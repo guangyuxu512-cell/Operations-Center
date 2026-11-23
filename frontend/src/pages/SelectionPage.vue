@@ -458,7 +458,7 @@ watch(page, () => { selectedKeys.value = []; void loadCandidates() })
 watch(detailDialog, visible => {
   if (!visible) { detailRequest++; selectedItemKeys.value = []; basicSubmission = null }
 })
-watch(activeTab, tab => {
+watch([activeTab, permissions], ([tab]) => {
   if (tab === 'strategies' && can('strategy.read')) { void loadStrategies(); void loadSelectionShops() }
   if (tab === 'runs' && can('selection.read')) void loadRuns()
 })
