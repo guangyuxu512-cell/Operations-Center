@@ -22,15 +22,24 @@ _BASIC_MAX_REDISPATCHES = 3
 _BASIC_PERMISSION_MESSAGE = '平台返回无权限'
 
 
-def _basic_shop_unavailable(step, settings):
-    if step.error_code in _BASIC_REASSIGNABLE:
-        return True
+def _basic_permission_denied(step, settings):
     result = step.result if isinstance(step.result, dict) else {}
     platform_code = result.get('platform_code')
     return (step.error_code == 'PLATFORM_BUSINESS_REJECTED'
             and type(platform_code) in (str, int)
             and ((str(platform_code) == '600002' and step.error_message == _BASIC_PERMISSION_MESSAGE)
                  or str(platform_code) in settings.compass_basic_permission_codes))
+
+
+def _basic_shop_unavailable(step, settings):
+    return step.error_code in _BASIC_REASSIGNABLE or _basic_permission_denied(step, settings)
+
+
+def _item_category(item):
+    data = item.rank_data if isinstance(item.rank_data, dict) else {}
+    product = data.get('product_info') if isinstance(data.get('product_info'), dict) else {}
+    category = product.get('leaf_category_id')
+    return category if isinstance(category, str) and category.strip() and category != '0' else None
 
 
 def _exhausted(failures, shops):
@@ -255,10 +264,18 @@ def _advance(session, settings, run_id, shops):
 
     items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)
                             .order_by(SelectionItem.rank, SelectionItem.product_id)).all()
-    # An expired session makes the whole store unusable. A permission refusal
-    # applies only to the current product until its wider scope is confirmed.
+    # An expired session makes the whole store unusable. Explicit permission
+    # refusals suppress the same store/category only for this selection run.
     unavailable_shops = {step.platform_shop_id for step in steps if step.operation == 'basic'
                          and step.state == 'failed' and step.error_code in _BASIC_REASSIGNABLE}
+    category_for_product = {item.product_id: _item_category(item) for item in items}
+    unavailable_categories = {}
+    for step in steps:
+        if step.operation != 'basic' or step.state != 'failed' or not _basic_permission_denied(step, settings):
+            continue
+        category = category_for_product.get(step.request.get('product_id'))
+        if category:
+            unavailable_categories.setdefault(category, set()).add(step.platform_shop_id)
     waiting = False
     for item in items:
         if item.basic_state != 'pending':
@@ -273,8 +290,9 @@ def _advance(session, settings, run_id, shops):
             item.basic_state = 'failed'
             continue
         attempted = {step.platform_shop_id for step in failures}
-        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops | attempted]
-        if not eligible and failures:
+        category_exclusions = unavailable_categories.get(_item_category(item), set())
+        eligible = [shop for shop in shops if shop.platform_shop_id not in unavailable_shops | attempted | category_exclusions]
+        if not eligible and (failures or category_exclusions):
             item.basic_state = 'failed'
             continue
         shop = choose_shop(session, eligible, interval=settings.compass_basic_shop_interval_seconds,

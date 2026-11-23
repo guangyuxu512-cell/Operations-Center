@@ -299,7 +299,7 @@ def test_basic_platform_rejection_is_not_guessed_to_be_a_permission_failure(stat
             SelectionDispatch.operation == 'basic')).all()) == 1
 
 
-def test_explicit_permission_denial_reassigns_only_the_affected_product(state):
+def test_explicit_permission_denial_does_not_block_other_categories(state):
     database, settings, main, run_id = state
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
     ready_basic_items(state, 2)
@@ -313,6 +313,9 @@ def test_explicit_permission_denial_reassigns_only_the_affected_product(state):
         first.error_message = '平台返回无权限'
         first.result = {'kind': 'douyin.compass_selection', 'platform_code': 600002}
         first.updated_at = int(time.time()) - 5
+        other = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id,
+            SelectionItem.product_id != failed_product)).one()
+        other.rank_data = {**other.rank_data, 'product_info': {**other.rank_data['product_info'], 'leaf_category_id': '102'}}
     advance(state, shops)
     with database.sessions() as session:
         active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
@@ -322,6 +325,51 @@ def test_explicit_permission_denial_reassigns_only_the_affected_product(state):
         other = next(step for step in active if step.request['product_id'] != failed_product)
         assert retry.platform_shop_id != failed_shop
         assert other.platform_shop_id == failed_shop
+
+
+def test_permission_denial_skips_same_category_only_for_current_run(state):
+    database, settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
+    ready_basic_items(state, 2)
+    with database.sessions() as session:
+        _advance(session, replace(settings, compass_basic_device_limit=1), run_id, shops)
+    with database.sessions.begin() as session:
+        first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        failed_shop = first.platform_shop_id
+        first.state, first.error_code = 'failed', 'PLATFORM_BUSINESS_REJECTED'
+        first.error_message, first.result = '平台返回无权限', {'kind': 'douyin.compass_selection', 'platform_code': 600002}
+        first.updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 1 and active[0].platform_shop_id != failed_shop
+        active[0].state = 'success'
+        active[0].result = {'data': {'product_id': active[0].request['product_id']}}
+        active[0].updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 1 and active[0].platform_shop_id != failed_shop
+        active[0].state = 'success'
+        active[0].result = {'data': {'product_id': active[0].request['product_id']}}
+        active[0].updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        prior = session.get(SelectionRun, run_id)
+        for step in session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                SelectionDispatch.operation == 'categories', SelectionDispatch.state == 'success')).all():
+            step.updated_at = int(time.time()) - 90000
+        next_id = create_run(session, settings, prior.strategy_id, str(uuid4()), prior.strategy_version)['runId']
+    next_state = (database, settings, main, next_id)
+    ready_basic_items(next_state, 1)
+    advance(next_state, [next(shop for shop in shops if shop.platform_shop_id == failed_shop)])
+    with database.sessions() as session:
+        next_step = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == next_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).one()
+        assert next_step.platform_shop_id == failed_shop
 
 
 def test_verified_permission_code_reassigns_without_changing_original_error(state):

@@ -47,4 +47,4 @@ pnpm build
 
 `OPS_COMPASS_BASIC_SHOP_INTERVAL_SECONDS` 默认 30 秒、`OPS_COMPASS_BASIC_DEVICE_LIMIT` 默认 5（最大 5）；调整间隔时应同步各 Worker 的 `WORKER_COMPASS_BASIC_SHOP_INTERVAL_SECONDS`。真实平台耗时与具备权限的可用店铺数量决定总耗时。
 
-当基础信息返回 600002 且平台明确提示“无权限”时，当前商品改派其他店铺；不会把该店对其他商品也判为无权限。其他 600002 保持原失败处理。若以后取得可复核的其他权限业务码，可通过 `OPS_COMPASS_BASIC_PERMISSION_CODES` 指定这些确证值（逗号分隔）。默认不配置额外业务码，错误码及结果结构保持不变。
+当基础信息返回 600002 且平台明确提示“无权限”时，当前商品改派其他店铺；本次运行内同一店铺不再请求该商品所属类目，其他类目不受影响，下次运行会重新尝试。榜单未返回类目 ID 时只对该商品跳过。其他 600002 保持原失败处理。若以后取得可复核的其他权限业务码，可通过 `OPS_COMPASS_BASIC_PERMISSION_CODES` 指定这些确证值（逗号分隔）。默认不配置额外业务码，错误码及结果结构保持不变。
