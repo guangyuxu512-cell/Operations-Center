@@ -30,8 +30,8 @@ def _read(row):
 def _authorized_candidate(service: SelectionService, principal: Principal, candidate_id: str):
     candidate = service.candidate(principal, candidate_id)
     group = service.group(principal, candidate.group_id)
-    if group.purpose != 'ready' or candidate.source_status != 'approved':
-        raise DomainError(409, '请先确认货源并移入待采集')
+    if group.purpose != 'ready':
+        raise DomainError(409, '请先将商品移入待采集分组')
     return candidate
 
 

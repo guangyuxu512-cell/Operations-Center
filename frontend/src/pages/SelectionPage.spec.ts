@@ -11,6 +11,7 @@ const calls = vi.hoisted(() => ({
   selectionRuns: vi.fn(),
   selectionRun: vi.fn(),
   requestBasic: vi.fn(),
+  submitCollection: vi.fn(),
   candidates: vi.fn(),
   deleteCandidate: vi.fn(),
   strategies: vi.fn(),
@@ -34,6 +35,7 @@ vi.mock('@/api', () => ({
     selectionRuns: calls.selectionRuns,
     selectionRun: calls.selectionRun,
     requestBasic: calls.requestBasic,
+    submitCollection: calls.submitCollection,
   },
 }))
 
@@ -44,6 +46,7 @@ beforeEach(() => {
   calls.deleteCandidate.mockResolvedValue(undefined)
   calls.strategies.mockResolvedValue({ items: [] })
   calls.selectionShops.mockResolvedValue({ shops: [] })
+  calls.submitCollection.mockResolvedValue({ candidateId: 'c1', state: 'queued' })
   calls.groups.mockResolvedValue({ groups: [] })
   calls.createGroup.mockResolvedValue({})
   calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-1', strategyId: 'strategy-1',
@@ -172,6 +175,34 @@ it('候选池直接显示商品所属分组', async () => {
   releaseGroups({ groups: [{ groupId: 'g1', name: '找货源', purpose: 'sourcing', productCount: 1 }] })
   await flushPromises()
   expect(wrapper.text()).toContain('找货源')
+  wrapper.unmount()
+})
+
+it('待采集分组无需先确认货源，只有显式点击才提交采集', async () => {
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'candidate.read', canGrant: true }, { id: 'collection.submit', canGrant: true },
+  ] })
+  calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: true })
+  calls.groups.mockResolvedValue({ groups: [
+    { groupId: 'ready', name: '待采集', purpose: 'ready', productCount: 2 },
+    { groupId: 'sourcing', name: '找货源', purpose: 'sourcing', productCount: 1 },
+  ] })
+  calls.candidates.mockResolvedValue({ items: [
+    { candidateId: 'c1', productId: '123', categoryPath: [], groupId: 'ready', sourceStatus: 'pending' },
+    { candidateId: 'c2', productId: '456', categoryPath: [], groupId: 'ready', sourceStatus: 'rejected' },
+    { candidateId: 'c3', productId: '789', categoryPath: [], groupId: 'sourcing', sourceStatus: 'pending' },
+  ], total: 3 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const actions = wrapper.findAll('button').filter(button => button.text() === '提交采集')
+  expect(actions).toHaveLength(2)
+  expect(calls.submitCollection).not.toHaveBeenCalled()
+  await actions[0]!.trigger('click')
+  await flushPromises()
+  expect(calls.submitCollection).toHaveBeenCalledExactlyOnceWith('c1')
   wrapper.unmount()
 })
 

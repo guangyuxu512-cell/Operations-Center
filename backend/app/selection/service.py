@@ -192,8 +192,6 @@ class SelectionService:
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):
         group = self.group(principal, str(body.group_id))
-        if group.purpose == "ready":
-            raise DomainError(409, "请先确认货源，再移入待采集分组")
         now = int(clock.time())
         row = Candidate(id=str(uuid4()), platform=body.platform, product_id=body.product_id,
                         category_path=body.category_path, group_id=group.id, source_status="pending",
@@ -218,9 +216,6 @@ class SelectionService:
 
     def decide_source(self, principal: Principal, candidate_id: str, body: SourceDecision):
         row = self.candidate(principal, candidate_id, lock=True)
-        group = self.group(principal, row.group_id)
-        if body.status != "approved" and group.purpose == "ready":
-            raise DomainError(409, "请先将商品移出待采集分组")
         row.source_status = body.status
         row.source_reference = body.reference
         row.source_note = body.note
@@ -231,8 +226,6 @@ class SelectionService:
     def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
         target = self.group(principal, group_id)
-        if target.purpose == "ready" and row.source_status != "approved":
-            raise DomainError(409, "请先确认货源，再移入待采集分组")
         row.group_id = target.id
         row.updated_at = int(clock.time())
         self.commit()

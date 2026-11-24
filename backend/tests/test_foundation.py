@@ -55,7 +55,7 @@ def test_token_is_recoverable_scoped_and_revocable(context):
     assert client.get("/api/v1/groups", headers=scoped).status_code == 401
 
 
-def test_candidate_requires_source_confirmation_before_ready(context):
+def test_candidate_group_and_source_decisions_are_independent(context):
     client, _app, headers, _settings = context
     ids = groups(client, headers)
     body = {"productId": "1000000000000000001", "categoryPath": ["家居日用", "厨房工具"],
@@ -67,18 +67,40 @@ def test_candidate_requires_source_confirmation_before_ready(context):
     candidate_id = candidate["candidateId"]
     assert candidate["productId"] == body["productId"]
     assert client.post("/api/v1/candidates", headers=headers, json=body).status_code == 409
-    assert client.patch(f"/api/v1/candidates/{candidate_id}/group", headers=headers,
-                        json={"groupId": ids["ready"]}).status_code == 409
+    moved = client.patch(f"/api/v1/candidates/{candidate_id}/group", headers=headers,
+                         json={"groupId": ids["ready"]})
+    assert moved.status_code == 200 and moved.json()["sourceStatus"] == "pending"
+    direct = client.post("/api/v1/candidates", headers=headers,
+                         json={**body, "productId": "1000000000000000002", "groupId": ids["ready"]})
+    assert direct.status_code == 201 and direct.json()["sourceStatus"] == "pending"
+    rejected = client.patch(f"/api/v1/candidates/{candidate_id}/source", headers=headers,
+                            json={"status": "rejected"})
+    assert rejected.status_code == 200 and rejected.json()["groupId"] == ids["ready"]
     assert client.patch(f"/api/v1/candidates/{candidate_id}/source", headers=headers,
                         json={"status": "approved"}).status_code == 422
     assert client.patch(f"/api/v1/candidates/{candidate_id}/source", headers=headers,
                         json={"status": "approved", "reference": "supplier-item-1"}).status_code == 200
     moved = client.patch(f"/api/v1/candidates/{candidate_id}/group", headers=headers,
-                         json={"groupId": ids["ready"]})
-    assert moved.status_code == 200 and moved.json()["groupId"] == ids["ready"]
-    assert client.patch(f"/api/v1/candidates/{candidate_id}/source", headers=headers,
-                        json={"status": "rejected"}).status_code == 409
+                         json={"groupId": ids["sourcing"]})
+    assert moved.status_code == 200 and moved.json()["sourceStatus"] == "approved"
     assert client.delete(f"/api/v1/groups/{ids['ready']}", headers=headers).status_code == 409
+
+
+def test_scoped_token_can_create_only_in_authorized_group(context):
+    client, _app, admin, _settings = context
+    ids = groups(client, admin)
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name': '待采集写入', 'permissions': ['candidate.write'], 'groupIds': [ids['ready']],
+    }).json()['token']
+    scoped = {'Authorization': 'Bearer ' + token}
+    ready = client.post('/api/v1/candidates', headers=scoped, json={
+        'productId': '987654321', 'groupId': ids['ready'],
+    })
+    assert ready.status_code == 201 and ready.json()['sourceStatus'] == 'pending'
+    other = client.post('/api/v1/candidates', headers=scoped, json={
+        'productId': '987654322', 'groupId': ids['sourcing'],
+    })
+    assert other.status_code == 404
 
 
 def test_group_scope_is_enforced_on_reads_and_moves(context):

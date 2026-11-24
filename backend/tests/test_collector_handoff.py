@@ -2,6 +2,7 @@ import secrets
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -10,7 +11,10 @@ from app.main import create_app
 from app.selection.models import CollectionSubmission
 
 
-def test_handoff_requires_ready_and_replays_same_request_after_uncertain_response(tmp_path):
+@pytest.mark.parametrize(('initial_group', 'source_status'), [
+    ('sourcing', 'pending'), ('ready', 'pending'), ('ready', 'rejected'),
+])
+def test_handoff_requires_ready_and_replays_same_request_after_uncertain_response(tmp_path, initial_group, source_status):
     settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
         state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         local_schema=True, collector_origin='https://collector.test', collector_submit_token='synthetic-token',
@@ -44,15 +48,20 @@ def test_handoff_requires_ready_and_replays_same_request_after_uncertain_respons
     with TestClient(app) as client:
         groups = {g['purpose']: g['groupId'] for g in client.get('/api/v1/groups', headers=headers).json()['groups']}
         candidate = client.post('/api/v1/candidates', headers=headers, json={
-            'productId': '1000000000000000001', 'groupId': groups['sourcing'], 'categoryPath': []}).json()
+            'productId': '1000000000000000001', 'groupId': groups[initial_group], 'categoryPath': []}).json()
         candidate_id = candidate['candidateId']
         url = f'/api/v1/candidates/{candidate_id}/collection'
-        assert client.post(url, headers=headers).status_code == 409
         assert requests == []
-        assert client.patch(f'/api/v1/candidates/{candidate_id}/source', headers=headers,
-            json={'status': 'approved', 'reference': 'supplier-example'}).status_code == 200
-        assert client.patch(f'/api/v1/candidates/{candidate_id}/group', headers=headers,
-            json={'groupId': groups['ready']}).status_code == 200
+        if initial_group == 'sourcing':
+            assert client.post(url, headers=headers).status_code == 409
+            moved = client.patch(f'/api/v1/candidates/{candidate_id}/group', headers=headers,
+                json={'groupId': groups['ready']})
+            assert moved.status_code == 200 and moved.json()['sourceStatus'] == 'pending'
+        if source_status == 'rejected':
+            changed = client.patch(f'/api/v1/candidates/{candidate_id}/source', headers=headers,
+                json={'status': 'rejected'})
+            assert changed.status_code == 200 and changed.json()['groupId'] == groups['ready']
+        assert requests == []  # Saving and moving must not start collection.
         assert client.post(url, headers=headers).status_code == 503
         response = client.post(url, headers=headers)
         assert response.status_code == 202 and response.json()['taskId'] == task_id
