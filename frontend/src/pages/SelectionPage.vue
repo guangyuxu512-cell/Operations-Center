@@ -79,7 +79,7 @@ const columns: DataTableColumns<Candidate> = [
   { title: '操作', key: 'actions', width: 270, render: row => h(NSpace, { size: 12 }, { default: () => [
     can('candidate.source') && row.sourceStatus !== 'approved'
       ? h(NButton, { text: true, type: 'primary', onClick: () => openSource(row) }, { default: () => '确认货源' }) : null,
-    can('collection.submit') && capabilities.value.collector && row.sourceStatus === 'approved'
+    can('collection.submit') && capabilities.value.collector
       && groups.value.some(group => group.groupId === row.groupId && group.purpose === 'ready')
       ? h(NButton, { text: true, type: 'primary', loading: collectingIds.value.has(row.candidateId),
           onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
