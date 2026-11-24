@@ -186,7 +186,7 @@ def scheduled_selection(body: ScheduledSubmission, request: Request, svc: Servic
     svc.allow_strategies(principal)
     existing = svc.session.scalar(select(SelectionRun).where(SelectionRun.submission_key == str(body.submission_key)))
     if existing:
-        if existing.strategy_id != str(body.strategy_id):
+        if existing.strategy_id != str(body.strategy_id) or existing.conditions.get('endDate') is not None:
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
     strategy = _schedule_strategy(svc, principal, body.strategy_id)
@@ -201,14 +201,15 @@ def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: 
                  principal: Annotated[Principal, Depends(require_permission("selection.run"))]):
     svc.allow_strategies(principal)
     return create_run(svc.session, request.app.state.settings, str(strategy_id),
-                      str(body.submission_key), body.expected_version)
+                      str(body.submission_key), body.expected_version, end_date=body.end_date)
 
 
 @router.post('/selection-runs', status_code=202)
 def run_direct(body: DirectRunSubmission, request: Request, svc: Service,
                principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
     svc.allow_strategies(principal)
-    return create_direct_run(svc.session, request.app.state.settings, body.conditions, str(body.submission_key))
+    return create_direct_run(svc.session, request.app.state.settings, body.conditions, str(body.submission_key),
+                             end_date=body.end_date)
 
 
 @router.post('/selection-basic', status_code=202)

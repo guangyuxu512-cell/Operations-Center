@@ -1,6 +1,6 @@
 """Advance persisted selection runs using bounded, task-scoped Worker requests."""
 import asyncio
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import logging
 import time
 from uuid import uuid4
@@ -107,9 +107,12 @@ def _advance(session, settings, run_id, shops):
     if run is None or run.state not in ('queued', 'running'):
         return
     try:
-        conditions = StrategyConditions.model_validate(run.conditions)
-        prepared = prepare_selection(conditions, datetime.fromtimestamp(run.created_at, UTC))
-    except ValueError:
+        snapshot = dict(run.conditions)
+        raw_end_date = snapshot.pop('endDate', None)
+        end_date = date.fromisoformat(raw_end_date) if raw_end_date is not None else None
+        conditions = StrategyConditions.model_validate(snapshot)
+        prepared = prepare_selection(conditions, datetime.fromtimestamp(run.created_at, UTC), end_date=end_date)
+    except (TypeError, ValueError):
         _fail(run, 'SELECTION_CONDITIONS_INVALID')
         session.commit()
         return
