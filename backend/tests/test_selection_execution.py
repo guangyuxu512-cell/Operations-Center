@@ -391,6 +391,60 @@ def test_basic_platform_rejection_is_not_guessed_to_be_a_permission_failure(stat
             SelectionDispatch.operation == 'basic')).all()) == 1
 
 
+def test_unexplained_600002_tries_another_shop_without_blacklisting_category(state):
+    database, settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]
+    ready_basic_items(state, 2)
+    with database.sessions() as session:
+        _advance_basic(session, replace(settings, compass_basic_device_limit=1), _basic_requests[run_id], shops)
+    with database.sessions.begin() as session:
+        first = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).one()
+        failed_shop, product = first.platform_shop_id, first.request['product_id']
+        first.state, first.error_code, first.error_message = 'failed', 'PLATFORM_BUSINESS_REJECTED', '设备选品未完成'
+        first.result = {'kind': 'douyin.compass_selection', 'platform_code': 600002}
+        first.updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions.begin() as session:
+        active = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).all()
+        assert len(active) == 2
+        retry = next(step for step in active if step.request['product_id'] == product)
+        other = next(step for step in active if step.request['product_id'] != product)
+        assert retry.platform_shop_id != failed_shop
+        assert other.platform_shop_id == failed_shop
+        retry.state = 'success'
+        retry.result = {'data': {'product_id': product, 'first_on_shelf_time': '2026-01-01'}}
+        retry.updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions() as session:
+        item = session.scalars(select(SelectionBasicItem).where(
+            SelectionBasicItem.request_id == _basic_requests[run_id], SelectionBasicItem.product_id == product)).one()
+        assert item.state == 'success' and item.data['first_on_shelf_time'] == '2026-01-01'
+
+
+def test_unexplained_600002_redispatch_is_bounded(state):
+    database, _settings, main, run_id = state
+    shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(6)]
+    ready_basic_items(state, 1)
+    for _ in range(4):
+        advance(state, shops)
+        with database.sessions.begin() as session:
+            current = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                SelectionDispatch.operation == 'basic', SelectionDispatch.state == 'creating')).one()
+            current.state, current.error_code, current.error_message = 'failed', 'PLATFORM_BUSINESS_REJECTED', '设备选品未完成'
+            current.result = {'kind': 'douyin.compass_selection', 'platform_code': '600002'}
+            current.updated_at = int(time.time()) - 5
+    advance(state, shops)
+    with database.sessions() as session:
+        attempts = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'basic')).all()
+        assert len(attempts) == 4
+        assert len({step.platform_shop_id for step in attempts}) == 4
+        item = session.scalars(select(SelectionBasicItem).where(SelectionBasicItem.request_id == _basic_requests[run_id])).one()
+        assert item.state == 'failed' and item.error_code == 'PLATFORM_BUSINESS_REJECTED'
+
+
 def test_explicit_permission_denial_does_not_block_other_categories(state):
     database, settings, main, run_id = state
     shops = [EligibleShop(main.device_id, f'local-{i}', f'shop-{i}', f'shop {i}') for i in range(2)]

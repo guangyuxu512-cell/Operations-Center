@@ -31,8 +31,16 @@ def _basic_permission_denied(step, settings):
                  or str(platform_code) in settings.compass_basic_permission_codes))
 
 
-def _basic_shop_unavailable(step, settings):
-    return step.error_code in _BASIC_REASSIGNABLE or _basic_permission_denied(step, settings)
+def _basic_retry_on_other_shop(step, settings):
+    if step.error_code in _BASIC_REASSIGNABLE or _basic_permission_denied(step, settings):
+        return True
+    # A 600002 without an explicit permission message is still a rejection for
+    # this product on this shop. Try a different shop, but do not infer a
+    # category-wide permission failure from the code alone.
+    result = step.result if isinstance(step.result, dict) else {}
+    platform_code = result.get('platform_code')
+    return (step.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            and type(platform_code) in (str, int) and str(platform_code) == '600002')
 
 
 def _exhausted(failures, shops):
@@ -346,7 +354,7 @@ def _advance_basic(session, settings, request_id, shops):
                and step.state in ACTIVE_DISPATCH_STATES for step in steps):
             continue
         failures = [step for step in steps if step.request.get('product_id') == item.product_id and step.state == 'failed']
-        if failures and (any(not _basic_shop_unavailable(step, settings) for step in failures)
+        if failures and (any(not _basic_retry_on_other_shop(step, settings) for step in failures)
                          or len(failures) > _BASIC_MAX_REDISPATCHES):
             _set_basic_item(session, request, item, 'failed', error=failures[-1].error_code)
             continue
