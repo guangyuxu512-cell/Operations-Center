@@ -57,6 +57,8 @@ AI 可以选择长期策略或临时运行：
 - 长期使用：`POST /api/v1/strategies` 创建并保存策略，通过 `POST /api/v1/strategies/{strategyId}/runs` 立即运行，也可以使用现有定时接口。
 - 两种方式均通过 `GET /api/v1/selection-runs/{runId}` 读取结果，榜单项的 `basicState` 初始为 `not_requested`；需要基础信息时使用下述接口。两种运行都使用所选店铺的类目和榜单权限。
 
+两种立即运行请求的 JSON 顶层都可以传可选 `endDate`（`YYYY-MM-DD`），仅影响本次运行。例如临时运行可传 `{"conditions":{"platformShopId":"<店铺ID>","industryId":"7","categoryIds":["<类目ID>"],"period":"7d"},"endDate":"2026-11-03"}`，查询 10 月 28 日至 11 月 3 日。`1d`、`7d`、`30d` 可指定截止日期；实时榜不接受该参数，也不接受未来日期。指定日期后不自动改查其他日期，平台拒绝时保留错误；不传时继续使用原有日期及回退规则。结果的 `actualDateRange` 为实际获取的日期范围。长期策略和定时规则不保存本次截止日期。
+
 基础信息由人工或 AI 显式提交：
 
 1. `POST /api/v1/selection-basic`，例如 `{"productIds":["123","456"],"runId":"<选品运行ID>","requestKey":"<唯一UUID>"}`。`runId` 可省略；提供时结果会回填该运行，商品必须属于该运行。`requestKey` 可省略；提供后可用同一标识安全重试提交。

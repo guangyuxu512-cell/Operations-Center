@@ -1,4 +1,4 @@
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 
 import pytest
 
@@ -26,6 +26,29 @@ def test_prepares_confirmed_shanghai_dates_and_only_requested_pages(period, begi
     assert (result.primary['begin_date'], result.primary['end_date'], result.primary['date_type']) == (begin, end, date_type)
     assert result.page_numbers == (1, 2)
     assert (result.backup['begin_date'] if result.backup else None) == backup
+
+
+@pytest.mark.parametrize(('period', 'begin', 'date_type'), [
+    ('1d', '2026/11/03 00:00:00', '20'),
+    ('7d', '2026/10/28 00:00:00', '21'),
+    ('30d', '2026/10/05 00:00:00', '23'),
+])
+def test_explicit_end_date_calculates_inclusive_window_without_fallback(period, begin, date_type):
+    result = prepare_selection(conditions(period=period, brand='unknown', priceMode='custom',
+        priceAbove='40', priceBelow='60'), datetime(2026, 11, 4, 17, tzinfo=UTC),
+        end_date=date(2026, 11, 3))
+    assert (result.primary['begin_date'], result.primary['end_date'], result.primary['date_type']) == (
+        begin, '2026/11/03 00:00:00', date_type)
+    assert result.primary['brand_type'] == '0' and result.primary['price_bin'] == '40-60'
+    assert result.backup is None
+
+
+def test_explicit_date_rejects_future_and_realtime_windows():
+    accepted = datetime(2026, 11, 4, 17, tzinfo=UTC)  # 5 November in Shanghai
+    with pytest.raises(SelectionMappingError, match='END_DATE_UNSUPPORTED'):
+        prepare_selection(conditions(period='1d'), accepted, end_date=date(2026, 11, 6))
+    with pytest.raises(SelectionMappingError, match='END_DATE_UNSUPPORTED'):
+        prepare_selection(conditions(period='realtime'), accepted, end_date=date(2026, 11, 3))
 
 
 def test_preserves_brand_price_and_first_listed_filter_without_inventing_wire_fields():

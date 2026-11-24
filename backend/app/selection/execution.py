@@ -1,5 +1,5 @@
 """Persist selection requests and dispatch only through existing Worker APIs."""
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import hashlib
 import time
 from uuid import UUID, uuid4
@@ -31,12 +31,14 @@ def run_read(row: SelectionRun) -> dict:
             'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at}
 
 
-def create_run(session: Session, settings: Settings, strategy_id: str, submission_key: str, expected_version: int) -> dict:
+def create_run(session: Session, settings: Settings, strategy_id: str, submission_key: str, expected_version: int,
+               *, end_date: date | None = None) -> dict:
     if not settings.selection_enabled:
         raise DomainError(503, 'Worker 选品尚未启用')
     existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
     if existing:
-        if existing.strategy_id != strategy_id or existing.strategy_version != expected_version:
+        if (existing.strategy_id != strategy_id or existing.strategy_version != expected_version
+                or existing.conditions.get('endDate') != (end_date.isoformat() if end_date else None)):
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
     strategy = session.get(Strategy, strategy_id)
@@ -48,38 +50,45 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
         raise DomainError(409, '策略已停用')
     try:
         conditions = StrategyConditions.model_validate(strategy.conditions)
-        prepare_selection(conditions, datetime.now(UTC))
+        prepare_selection(conditions, datetime.now(UTC), end_date=end_date)
     except (ValueError, SelectionMappingError):
         raise DomainError(422, '选品条件不受支持或不完整') from None
     if not conditions.platform_shop_id:
         raise DomainError(409, '请先为策略选择店铺')
     now = int(time.time())
+    run_conditions = dict(strategy.conditions)
+    if end_date is not None:
+        run_conditions['endDate'] = end_date.isoformat()
     row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=strategy.id,
-        strategy_version=strategy.version, conditions=strategy.conditions, state='queued', created_at=now, updated_at=now)
+        strategy_version=strategy.version, conditions=run_conditions, state='queued', created_at=now, updated_at=now)
     session.add(row)
     try:
         session.commit()
     except IntegrityError:
         session.rollback()
         existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
-        if existing and existing.strategy_id == strategy_id and existing.strategy_version == expected_version:
+        if (existing and existing.strategy_id == strategy_id and existing.strategy_version == expected_version
+                and existing.conditions.get('endDate') == (end_date.isoformat() if end_date else None)):
             return run_read(existing)
         raise DomainError(409, '提交标识已用于其他选品任务') from None
     return run_read(row)
 
 
-def create_direct_run(session: Session, settings: Settings, conditions: StrategyConditions, submission_key: str) -> dict:
+def create_direct_run(session: Session, settings: Settings, conditions: StrategyConditions, submission_key: str,
+                      *, end_date: date | None = None) -> dict:
     """Run the existing selection flow without creating a reusable strategy."""
     if not settings.selection_enabled:
         raise DomainError(503, 'Worker 选品尚未启用')
     data = conditions.model_dump(mode='json', by_alias=True)
+    if end_date is not None:
+        data['endDate'] = end_date.isoformat()
     existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
     if existing:
         if existing.strategy_id is not None or existing.conditions != data:
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
     try:
-        prepare_selection(conditions, datetime.now(UTC))
+        prepare_selection(conditions, datetime.now(UTC), end_date=end_date)
     except (ValueError, SelectionMappingError):
         raise DomainError(422, '选品条件不受支持或不完整') from None
     if not conditions.platform_shop_id:

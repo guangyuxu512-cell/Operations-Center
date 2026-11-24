@@ -1,7 +1,9 @@
 """Temporary runs reuse selection without accumulating saved strategies."""
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 from fastapi.testclient import TestClient
 from sqlalchemy import func, select
@@ -60,10 +62,11 @@ def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):
     now = int(time.time())
     conditions = StrategyConditions.model_validate({'platformShopId':'123', 'industryId':'7',
         'categoryIds':['101'], 'period':'7d', 'rankFrom':1, 'rankTo':1})
+    end_date = datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=2)
     tree = {'industry_id':'7','nodes':[{'category_id':'7','name':'行业','children':[
         {'category_id':'101','name':'类目','children':[]}]}]}
     with db.sessions() as session:
-        run_id = create_direct_run(session, settings, conditions, str(uuid4()))['runId']
+        run_id = create_direct_run(session, settings, conditions, str(uuid4()), end_date=end_date)['runId']
         session.add(SelectionDispatch(id=str(uuid4()),device_id=shop.device_id,local_shop_id=shop.local_shop_id,
             platform_shop_id=shop.platform_shop_id,operation='categories',request={'operation':'categories'},
             state='success',result={'data':tree},created_at=now-5,updated_at=now-5))
@@ -77,6 +80,8 @@ def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):
         rank = session.scalar(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
                                                               SelectionDispatch.operation == 'rank'))
         assert rank is not None and rank.platform_shop_id == '123'
+        assert rank.request['end_date'] == end_date.strftime('%Y/%m/%d 00:00:00')
+        assert rank.request['begin_date'] == (end_date - timedelta(days=6)).strftime('%Y/%m/%d 00:00:00')
         rank.state='success'
         rank.result={'data':{'page_result':{'page_no':1,'page_size':10,'total':1},'data_result':[
             {'product_info':{'id':'123456789','rank':1,'leaf_category_id':'101','newly_on_ranking':True}}]}}
@@ -84,9 +89,45 @@ def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):
         _advance(session,settings,run_id,[shop])
         result=run_result(session,run_id)
         assert result['state']=='succeeded' and result['items'][0]['basicState']=='not_requested'
+        assert result['actualDateRange'] == {'beginDate':rank.request['begin_date'], 'endDate':rank.request['end_date']}
         assert result['items'][0]['basicData'] is None
         assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'basic')).all()
         assert session.scalar(select(func.count()).select_from(Strategy)) == 0
         assert recent_runs(session)['items'][0]['strategyName'] == '临时选品'
         assert session.get(SelectionRun,run_id).strategy_id is None
     db.engine.dispose()
+
+
+def test_explicit_date_is_per_run_and_idempotency_checks_it(tmp_path):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+        state_dir=tmp_path, admin_token='a' * 40, recovery_key='b' * 40, local_schema=True, selection_enabled=False)
+    today = datetime.now(ZoneInfo('Asia/Shanghai')).date()
+    end_date, other_date = (today - timedelta(days=2)).isoformat(), (today - timedelta(days=3)).isoformat()
+    conditions = {'platformShopId':'123', 'industryId':'7', 'categoryIds':['101'], 'period':'7d'}
+    with TestClient(create_app(settings)) as client:
+        client.app.state.settings = replace(settings, selection_enabled=True)
+        admin = {'Authorization':'Bearer '+settings.admin_token}
+        key = str(uuid4())
+        body = {'conditions':conditions, 'submissionKey':key, 'endDate':end_date}
+        first = client.post('/api/v1/selection-runs', headers=admin, json=body)
+        assert first.status_code == 202
+        assert client.post('/api/v1/selection-runs', headers=admin, json=body).json()['runId'] == first.json()['runId']
+        assert client.post('/api/v1/selection-runs', headers=admin, json={**body, 'endDate':other_date}).status_code == 409
+        assert client.post('/api/v1/selection-runs', headers=admin,
+                           json={'conditions':conditions, 'submissionKey':key}).status_code == 409
+        assert client.post('/api/v1/selection-runs', headers=admin,
+                           json={'conditions':conditions, 'endDate':'invalid'}).status_code == 422
+        assert client.post('/api/v1/selection-runs', headers=admin,
+                           json={'conditions':conditions, 'endDate':(today + timedelta(days=1)).isoformat()}).status_code == 422
+        assert client.post('/api/v1/selection-runs', headers=admin,
+                           json={'conditions':{**conditions, 'period':'realtime'}, 'endDate':end_date}).status_code == 422
+
+        strategy = client.post('/api/v1/strategies', headers=admin,
+                               json={'name':'日期测试', 'conditions':conditions}).json()
+        path = '/api/v1/strategies/' + strategy['strategyId'] + '/runs'
+        strategy_body = {'submissionKey':str(uuid4()), 'expectedVersion':1, 'endDate':end_date}
+        run = client.post(path, headers=admin, json=strategy_body)
+        assert run.status_code == 202
+        assert client.post(path, headers=admin, json=strategy_body).json()['runId'] == run.json()['runId']
+        assert client.post(path, headers=admin, json={**strategy_body, 'endDate':other_date}).status_code == 409
+        assert 'endDate' not in client.get('/api/v1/strategies', headers=admin).json()['items'][0]['conditions']

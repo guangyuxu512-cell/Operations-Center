@@ -2,8 +2,10 @@
 import asyncio
 import time
 from dataclasses import replace
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from sqlalchemy import select
@@ -154,6 +156,39 @@ def test_successful_fallback_reports_its_real_dates_and_keeps_failed_attempt_for
         assert result['actualDateRange'] == {'beginDate': backup['begin_date'], 'endDate': backup['end_date']}
         assert backup['begin_date'] != primary['begin_date']
         assert result['errorDetails'][0]['platformCode'] == 621000704
+
+
+@pytest.mark.parametrize('outcome', ['success', 'empty', 'rejected'])
+def test_explicit_date_reaches_rank_and_never_silently_uses_another_window(state, outcome):
+    database, settings, shop, existing_run = state
+    end_date = datetime.now(ZoneInfo('Asia/Shanghai')).date() - timedelta(days=2)
+    with database.sessions() as session:
+        original = session.get(SelectionRun, existing_run)
+        run_id = create_run(session, settings, original.strategy_id, str(uuid4()), original.strategy_version,
+                            end_date=end_date)['runId']
+    dated_state = (database, settings, shop, run_id)
+    advance(dated_state)
+    finish(dated_state, 'categories', category_tree())
+    advance(dated_state)
+    data = {'page_result': {'page_no':1, 'page_size':10, 'total':1 if outcome == 'success' else 0},
+            'data_result': [{'product_info': {'id':'123456789', 'rank':1}}] if outcome == 'success' else []}
+    request = finish(dated_state, 'rank', data if outcome != 'rejected' else None,
+                     code='PLATFORM_BUSINESS_REJECTED' if outcome == 'rejected' else None)
+    assert request['begin_date'] == (end_date - timedelta(days=6)).strftime('%Y/%m/%d 00:00:00')
+    assert request['end_date'] == end_date.strftime('%Y/%m/%d 00:00:00')
+    if outcome == 'rejected':
+        with database.sessions.begin() as session:
+            failure = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                SelectionDispatch.operation == 'rank')).one()
+            failure.result = {'platform_code':621000704}
+    advance(dated_state)
+    with database.sessions() as session:
+        result = run_result(session, run_id)
+        assert result['state'] == ('failed' if outcome == 'rejected' else 'succeeded')
+        assert len(session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                                                                  SelectionDispatch.operation == 'rank')).all()) == 1
+        if outcome != 'rejected':
+            assert result['actualDateRange'] == {'beginDate':request['begin_date'], 'endDate':request['end_date']}
 
 
 def test_different_shops_on_a_device_can_dispatch_but_same_shop_cannot(state):

@@ -94,7 +94,8 @@ def _scope(conditions: StrategyConditions, begin: date, end: date, date_type: st
     }
 
 
-def prepare_selection(conditions: StrategyConditions, accepted_at: datetime) -> PreparedSelection:
+def prepare_selection(conditions: StrategyConditions, accepted_at: datetime, *,
+                      end_date: date | None = None) -> PreparedSelection:
     """Freeze the confirmed query; the current shop tree must also be validated."""
     if conditions.channel != 'short-video':
         raise SelectionMappingError('CHANNEL_UNCONFIRMED')
@@ -106,9 +107,20 @@ def prepare_selection(conditions: StrategyConditions, accepted_at: datetime) -> 
         raise SelectionMappingError('CATEGORY_PATH_UNCONFIRMED')
     day = accepted_at.astimezone(ZoneInfo('Asia/Shanghai')).date()
     days, date_type = _PERIODS[conditions.period]
-    begin, end = ((day, day) if days == 0 else (day - timedelta(days=days), day - timedelta(days=1)))
+    if end_date is not None:
+        if days == 0 or end_date > day:
+            raise SelectionMappingError('END_DATE_UNSUPPORTED')
+        try:
+            begin, end = end_date - timedelta(days=days - 1), end_date
+        except OverflowError:
+            raise SelectionMappingError('END_DATE_UNSUPPORTED') from None
+    else:
+        begin, end = ((day, day) if days == 0 else (day - timedelta(days=days), day - timedelta(days=1)))
     primary = _scope(conditions, begin, end, date_type)
-    backup = _scope(conditions, begin - timedelta(days=1), end - timedelta(days=1), date_type) if days == 7 else None
+    # An explicit date is an exact request: never silently substitute another
+    # window. Keep the existing automatic fallback for undated seven-day runs.
+    backup = (_scope(conditions, begin - timedelta(days=1), end - timedelta(days=1), date_type)
+              if days == 7 and end_date is None else None)
     first = (conditions.rank_from - 1) // 10 + 1
     last = (conditions.rank_to - 1) // 10 + 1
     pages = tuple(dict.fromkeys((1, *range(first, last + 1))))

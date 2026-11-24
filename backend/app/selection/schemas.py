@@ -102,11 +102,13 @@ class CategoryQueryInput(Input):
 class RunSubmission(Input):
     submission_key: UUID = Field(alias='submissionKey')
     expected_version: int = Field(ge=1, strict=True, alias='expectedVersion')
+    end_date: date | None = Field(default=None, alias='endDate')
 
 
 class DirectRunSubmission(Input):
     conditions: StrategyConditions
     submission_key: UUID = Field(default_factory=uuid4, alias='submissionKey')
+    end_date: date | None = Field(default=None, alias='endDate')
 
 
 class BasicSubmission(Input):
