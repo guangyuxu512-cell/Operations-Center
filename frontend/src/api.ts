@@ -11,6 +11,10 @@ export interface Candidate {
   categoryPath: string[]
   groupId: string
   sourceStatus: 'pending' | 'approved' | 'rejected'
+  imageUrl?: string | null
+  basicState?: 'not_requested' | 'pending' | 'success' | 'failed'
+  basicData?: Record<string, unknown> | null
+  basicErrorCode?: string | null
 }
 
 export interface CandidatePage {

@@ -1,6 +1,7 @@
 from datetime import UTC, datetime, time, timedelta
 import time as clock
 import unicodedata
+from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -9,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Candidate, CollectionSubmission, Group, Strategy
+from app.selection.models import Candidate, CollectionSubmission, Group, SelectionBasicItem, SelectionItem, Strategy
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
 
@@ -29,13 +30,44 @@ def accessible(principal: Principal, group_id: str) -> bool:
     return principal.groups is None or group_id in principal.groups
 
 
-def candidate_read(row: Candidate) -> dict:
+def candidate_read(row: Candidate, overview: dict | None = None) -> dict:
     return {
         "candidateId": row.id, "platform": row.platform, "productId": row.product_id,
         "categoryPath": row.category_path, "groupId": row.group_id,
         "sourceStatus": row.source_status, "sourceReference": row.source_reference,
         "sourceNote": row.source_note, "selectedAt": row.selected_at, "updatedAt": row.updated_at,
+        **(overview or {"imageUrl": None, "basicState": "not_requested", "basicData": None, "basicErrorCode": None}),
     }
+
+
+def basic_summary(data):
+    """Expose only the two fields used by the candidate pool."""
+    if not isinstance(data, dict):
+        return None
+    result = {}
+    date = data.get('first_on_shelf_time')
+    if isinstance(date, str):
+        result['first_on_shelf_time'] = date
+    rate = data.get('bad_comment_rate')
+    value = rate.get('value') if isinstance(rate, dict) else None
+    if isinstance(value, dict):
+        result['bad_comment_rate'] = {'value': {'value': value.get('value'), 'unit': value.get('unit')}}
+    return result or None
+
+
+def public_image(value):
+    """Apply the Worker image projection rules to older selection records too."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in {'https', 'http'} or not parsed.hostname or parsed.username or parsed.password
+                or parsed.fragment or any(key.lower() in {'cookie', 'token', 'mstoken', 'a_bogus',
+                       'authorization', 'sessionid', 'verifyfp', 'fp', '_lid'} for key, _ in parse_qsl(parsed.query))):
+            return None
+    except ValueError:
+        return None
+    return value
 
 
 def strategy_read(row: Strategy) -> dict:
@@ -48,6 +80,53 @@ class SelectionService:
     def __init__(self, session: Session):
         self.session = session
         self.repo = Repository(session)
+
+    def candidate_views(self, rows: list[Candidate]) -> list[dict]:
+        """Join already-authorized candidates to existing selection results in batches."""
+        if not rows:
+            return []
+        ids = {row.product_id for row in rows if row.platform == 'douyin'}
+        overviews = {product_id: {'imageUrl': None, 'basicState': 'not_requested', 'basicData': None, 'basicErrorCode': None}
+                     for product_id in ids}
+        if ids:
+            image = SelectionItem.rank_data['product_info']['image_url'].as_string()
+            images = select(SelectionItem.product_id, image.label('url'), func.row_number().over(
+                partition_by=SelectionItem.product_id,
+                order_by=(SelectionItem.created_at.desc(), SelectionItem.id.desc())).label('position')
+            ).where(SelectionItem.product_id.in_(ids), image.is_not(None), image != '').subquery()
+            for product_id, url in self.session.execute(select(images.c.product_id, images.c.url)
+                                                         .where(images.c.position == 1)):
+                overviews[product_id]['imageUrl'] = public_image(url)
+
+            basics = select(SelectionBasicItem.product_id, SelectionBasicItem.state, SelectionBasicItem.data, SelectionBasicItem.error_code,
+                func.row_number().over(partition_by=SelectionBasicItem.product_id,
+                    order_by=(SelectionBasicItem.created_at.desc(), SelectionBasicItem.id.desc())).label('position')
+            ).where(SelectionBasicItem.product_id.in_(ids)).subquery()
+            seen = set()
+            for product_id, state, data, error in self.session.execute(select(basics.c.product_id, basics.c.state, basics.c.data, basics.c.error_code)
+                                                                   .where(basics.c.position == 1)):
+                seen.add(product_id)
+                overviews[product_id]['basicState'] = state
+                overviews[product_id]['basicData'] = basic_summary(data) if state == 'success' else None
+                overviews[product_id]['basicErrorCode'] = error if state == 'failed' else None
+
+            # Before on-demand requests existed, successful basic data lived
+            # only on the rank item. Preserve its visibility for older results.
+            remaining = ids - seen
+            if remaining:
+                previous = select(SelectionItem.product_id, SelectionItem.basic_data,
+                    func.row_number().over(partition_by=SelectionItem.product_id,
+                        order_by=(SelectionItem.created_at.desc(), SelectionItem.id.desc())).label('position')
+                ).where(SelectionItem.product_id.in_(remaining), SelectionItem.basic_state == 'success',
+                        SelectionItem.basic_data.is_not(None)).subquery()
+                for product_id, data in self.session.execute(select(previous.c.product_id, previous.c.basic_data)
+                                                              .where(previous.c.position == 1)):
+                    overviews[product_id]['basicState'] = 'success'
+                    overviews[product_id]['basicData'] = basic_summary(data)
+        return [candidate_read(row, overviews.get(row.product_id)) for row in rows]
+
+    def candidate_view(self, row: Candidate) -> dict:
+        return self.candidate_views([row])[0]
 
     def commit(self):
         try:
@@ -109,7 +188,7 @@ class SelectionService:
             start = int(datetime.combine(local_today, time.min, zone).astimezone(UTC).timestamp())
             end = int(datetime.combine(local_today + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
         rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit)
-        return {"items": [candidate_read(row) for row in rows], "total": total, "offset": offset, "limit": limit}
+        return {"items": self.candidate_views(rows), "total": total, "offset": offset, "limit": limit}
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):
         group = self.group(principal, str(body.group_id))
@@ -121,7 +200,7 @@ class SelectionService:
                         selected_at=now, updated_at=now)
         self.session.add(row)
         self.commit()
-        return candidate_read(row)
+        return self.candidate_view(row)
 
     def delete_candidate(self, principal: Principal, candidate_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
@@ -147,7 +226,7 @@ class SelectionService:
         row.source_note = body.note
         row.updated_at = int(clock.time())
         self.commit()
-        return candidate_read(row)
+        return self.candidate_view(row)
 
     def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
@@ -157,7 +236,7 @@ class SelectionService:
         row.group_id = target.id
         row.updated_at = int(clock.time())
         self.commit()
-        return candidate_read(row)
+        return self.candidate_view(row)
 
     @staticmethod
     def allow_strategies(principal: Principal):

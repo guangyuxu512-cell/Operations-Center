@@ -3,6 +3,7 @@ from pathlib import Path
 import secrets
 import subprocess
 import sys
+import time
 from uuid import uuid4
 
 import pytest
@@ -11,7 +12,7 @@ from sqlalchemy import create_engine, inspect, select, text
 
 from app.config import Settings
 from app.main import create_app
-from app.selection.models import CollectionSubmission
+from app.selection.models import CollectionSubmission, SelectionBasicItem, SelectionBasicRequest, SelectionItem, SelectionRun
 
 
 @pytest.fixture
@@ -95,6 +96,71 @@ def test_group_scope_is_enforced_on_reads_and_moves(context):
     assert client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=scoped).status_code == 404
     assert client.patch(f"/api/v1/candidates/{candidate['candidateId']}/group", headers=scoped,
                         json={"groupId": ids["ready"]}).status_code == 404
+
+
+def test_candidate_overview_reuses_existing_rank_and_basic_results(context):
+    client, app, admin, _settings = context
+    group_id = groups(client, admin)['sourcing']
+    candidate = client.post('/api/v1/candidates', headers=admin,
+        json={'productId': '12345', 'categoryPath': ['厨房'], 'groupId': group_id}).json()
+    missing = client.post('/api/v1/candidates', headers=admin,
+        json={'productId': '67890', 'groupId': group_id}).json()
+    now = int(time.time())
+    run_id, request_id = str(uuid4()), str(uuid4())
+    with app.state.database.sessions.begin() as session:
+        session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), conditions={}, state='succeeded',
+                                 created_at=now-100, updated_at=now-100))
+        session.flush()
+        session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id='12345', rank=1,
+            rank_data={'product_info': {'image_url': 'https://example.test/product.png', 'name': 'private-extra'}},
+            category_path=['厨房'], basic_state='not_requested', created_at=now-90))
+        session.add(SelectionBasicRequest(id=request_id, request_key=str(uuid4()), run_id=run_id,
+                                          state='running', created_at=now-10, updated_at=now-10))
+        session.flush()
+        session.add(SelectionBasicItem(id=str(uuid4()), request_id=request_id, product_id='12345',
+                                       state='pending', created_at=now-10, updated_at=now-10))
+
+    items = {item['productId']: item for item in client.get('/api/v1/candidates', headers=admin).json()['items']}
+    assert items['12345']['imageUrl'] == 'https://example.test/product.png'
+    assert items['12345']['basicState'] == 'pending' and items['12345']['basicData'] is None
+    assert items['67890']['imageUrl'] is None and items['67890']['basicState'] == 'not_requested'
+    assert 'private-extra' not in str(items)
+    with app.state.database.sessions.begin() as session:
+        item = session.scalar(select(SelectionBasicItem).where(SelectionBasicItem.request_id == request_id))
+        item.state = 'success'
+        item.data = {'first_on_shelf_time': '2026-01-01',
+                     'bad_comment_rate': {'value': {'value': 0.001, 'unit': 4}}, 'cid_info': ['private-extra']}
+        item.updated_at = now
+    details = client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=admin).json()
+    assert details['basicState'] == 'success'
+    assert details['basicData'] == {'first_on_shelf_time': '2026-01-01',
+                                    'bad_comment_rate': {'value': {'value': 0.001, 'unit': 4}}}
+    assert client.get(f"/api/v1/candidates/{missing['candidateId']}", headers=admin).json()['basicData'] is None
+
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name': '只读其他组', 'permissions': ['candidate.read'], 'groupIds': [groups(client, admin)['ready']],
+    }).json()['token']
+    scoped = {'Authorization': f'Bearer {token}'}
+    assert client.get('/api/v1/candidates', headers=scoped).json()['items'] == []
+    assert client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=scoped).status_code == 404
+
+
+def test_candidate_overview_preserves_existing_legacy_basic_data(context):
+    client, app, admin, _settings = context
+    group_id = groups(client, admin)['sourcing']
+    client.post('/api/v1/candidates', headers=admin, json={'productId': '98765', 'groupId': group_id})
+    now, run_id = int(time.time()), str(uuid4())
+    with app.state.database.sessions.begin() as session:
+        session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), conditions={}, state='succeeded',
+                                 created_at=now-20, updated_at=now-20))
+        session.flush()
+        session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id='98765', rank=1,
+            rank_data={'product_info': {'image_url': 'https://example.test/image.png?token=not-for-display'}},
+            basic_state='success', basic_data={'first_on_shelf_time': '2025-08-01'},
+            created_at=now-10))
+    item = client.get('/api/v1/candidates', headers=admin).json()['items'][0]
+    assert item['basicState'] == 'success' and item['basicData']['first_on_shelf_time'] == '2025-08-01'
+    assert item['imageUrl'] is None
 
 
 def test_candidate_deletion_is_scoped_and_updates_group_counts(context):

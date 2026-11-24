@@ -13,7 +13,7 @@ from app.selection.execution import categories_result, create_categories, create
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
-from app.selection.service import DomainError, SelectionService, candidate_read
+from app.selection.service import DomainError, SelectionService
 
 
 router = APIRouter(prefix="/api/v1")
@@ -79,7 +79,7 @@ def create_candidate(body: CandidateCreate, svc: Service,
 @router.get("/candidates/{candidate_id}")
 def candidate(candidate_id: UUID, svc: Service,
               principal: Annotated[Principal, Depends(require_permission("candidate.read"))]):
-    return candidate_read(svc.candidate(principal, str(candidate_id)))
+    return svc.candidate_view(svc.candidate(principal, str(candidate_id)))
 
 
 @router.delete("/candidates/{candidate_id}", status_code=204)
