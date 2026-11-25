@@ -3,6 +3,7 @@ import secrets
 from uuid import uuid4
 
 import httpx
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
@@ -90,3 +91,68 @@ def test_explicit_group_can_resolve_a_definite_routing_rejection(tmp_path):
         assert client.post(url,headers=headers).status_code == 409
         assert client.post(url,headers=headers,json={'groupId':group}).status_code == 202
         assert calls[0]['requestId']==calls[1]['requestId']
+
+
+@pytest.mark.parametrize(('workers', 'explicit_group', 'expected_mode'), [
+    ([{'lastSeen': None}], None, 'legacy'),
+    ([], None, 'legacy'),
+    ([{'lastSeen': 100, 'online': True}], None, 'dispatch'),
+    ([{'lastSeen': 100, 'online': False}], None, 'dispatch'),
+    ([{'lastSeen': None}], 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa', 'dispatch'),
+])
+def test_cutover_keeps_legacy_until_first_heartbeat_without_misdirecting(tmp_path, workers, explicit_group, expected_mode):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+        state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
+        local_schema=True, collector_enabled=True, collector_origin='https://collector.test',
+        collector_submit_token='legacy-secret', collector_dispatch_token='dispatch-secret')
+    app = create_app(settings)
+    requests = []
+
+    def relay(request):
+        import json
+        requests.append((request.method, request.url.path, request.headers['authorization']))
+        if request.method == 'GET':
+            return httpx.Response(200, json={'items': workers})
+        body = json.loads(request.content)
+        return httpx.Response(202, json={'taskId': uuid4().hex, 'requestId': body['requestId'],
+            'status': 'queued', 'items': [{'productId': '123456789', 'status': 'queued'}]})
+
+    app.state.collector_transport = httpx.MockTransport(relay)
+    headers = {'Authorization': 'Bearer ' + settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=headers).json()['groups'][0]['groupId']
+        candidate = client.post('/api/v1/candidates', headers=headers,
+            json={'productId': '123456789', 'groupId': group}).json()
+        body = {'groupId': explicit_group} if explicit_group else {}
+        response = client.post(f"/api/v1/candidates/{candidate['candidateId']}/collection", headers=headers, json=body)
+        assert response.status_code == 202
+        assert response.json()['relayMode'] == expected_mode
+        expected_path = '/collector-api/v1/dispatch/tasks' if expected_mode == 'dispatch' else '/collector-api/v1/tasks'
+        assert requests[-1] == ('POST', expected_path, 'Bearer ' + expected_mode + '-secret')
+        assert (len(requests) == 1) is bool(explicit_group)
+
+
+@pytest.mark.parametrize('response', [httpx.Response(503), httpx.Response(200, json={'items': [{}]})])
+def test_cutover_does_not_fallback_when_window_state_unknown(tmp_path, response):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+        state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
+        local_schema=True, collector_enabled=True, collector_origin='https://collector.test',
+        collector_submit_token='legacy-secret', collector_dispatch_token='dispatch-secret')
+    app = create_app(settings)
+    requests = []
+
+    def relay(request):
+        requests.append(request.method)
+        return response
+
+    app.state.collector_transport = httpx.MockTransport(relay)
+    headers = {'Authorization': 'Bearer ' + settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=headers).json()['groups'][0]['groupId']
+        candidate = client.post('/api/v1/candidates', headers=headers,
+            json={'productId': '123456789', 'groupId': group}).json()
+        response = client.post(f"/api/v1/candidates/{candidate['candidateId']}/collection", headers=headers)
+        assert response.status_code == 503
+        assert requests == ['GET']
+        with app.state.database.sessions() as session:
+            assert session.scalar(select(CollectionSubmission)) is None
