@@ -124,6 +124,10 @@ export interface CollectionStatus {
   state: string
   itemStatus: string | null
   productLibraryId: string | null
+  browserId?: string | null
+  browserName?: string | null
+  message?: string | null
+  errorCode?: string | null
   updatedAt?: number
 }
 

@@ -18,6 +18,38 @@ def test_migration_revision_ids_fit_postgresql_alembic_column():
     assert all(len(revision.revision) <= 32 for revision in ScriptDirectory.from_config(config).walk_revisions())
 
 
+def test_collection_dispatch_migration_preserves_legacy_and_protects_new_routes(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0009_sourcing_matches')
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        group_id = connection.scalar(text("SELECT id FROM ops_groups WHERE purpose='sourcing'"))
+        connection.execute(text("INSERT INTO ops_candidates "
+            "(id,platform,product_id,category_path,group_id,source_status,selected_at,updated_at) "
+            "VALUES ('candidate','douyin','12345','[]',:group_id,'pending',1,1)"), {'group_id':group_id})
+        connection.execute(text("INSERT INTO ops_collection_submissions "
+            "(id,candidate_id,collector_task_id,state,created_at,updated_at) "
+            "VALUES ('job','candidate','12345678901234567890123456789012','queued',1,1)"))
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        assert connection.execute(text('SELECT state,relay_mode FROM ops_collection_submissions')).one() == ('queued','legacy')
+        connection.execute(text("UPDATE ops_collection_submissions SET relay_mode='dispatch'"))
+    with pytest.raises(RuntimeError, match='must be preserved'):
+        command.downgrade(config, '0009_sourcing_matches')
+    with engine.begin() as connection:
+        assert connection.scalar(text('SELECT relay_mode FROM ops_collection_submissions')) == 'dispatch'
+        connection.execute(text("UPDATE ops_collection_submissions SET relay_mode='legacy'"))
+    command.downgrade(config, '0009_sourcing_matches')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT state FROM ops_collection_submissions')) == 'queued'
+    engine.dispose()
+
+
 def test_candidate_context_migration_preserves_existing_rows_and_protects_new_context(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"

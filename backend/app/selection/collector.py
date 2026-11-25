@@ -24,7 +24,8 @@ _TASK_STATES = {'queued', 'running', 'completed', 'attention'}
 def _read(row):
     return {'id': row.id, 'candidateId': row.candidate_id, 'taskId': row.collector_task_id,
             'state': row.state, 'itemStatus': row.item_status, 'productLibraryId': row.product_library_id,
-            'errorCode': row.error_code, 'updatedAt': row.updated_at}
+            'errorCode': row.error_code, 'message': row.message, 'browserId': row.browser_id,
+            'browserName': row.browser_name, 'updatedAt': row.updated_at}
 
 
 def _authorized_candidate(service: SelectionService, principal: Principal, candidate_id: str):
@@ -33,10 +34,10 @@ def _authorized_candidate(service: SelectionService, principal: Principal, candi
     return service.candidate(principal, candidate_id)
 
 
-async def _request(settings: Settings, method: str, path: str, *, body=None, transport=None):
-    if not settings.collector_enabled or not settings.collector_submit_token:
+async def _request(settings: Settings, method: str, path: str, *, mode='legacy', body=None, transport=None):
+    token = settings.collector_dispatch_token if mode == 'dispatch' else settings.collector_submit_token
+    if not settings.collector_enabled or not token:
         raise DomainError(503, '采集服务尚未接入')
-    token = settings.collector_submit_token
     if len(token) > 4096 or any(char in token for char in '\r\n\0'):
         raise DomainError(503, '采集服务配置无效')
     try:
@@ -50,6 +51,10 @@ async def _request(settings: Settings, method: str, path: str, *, body=None, tra
         raise DomainError(503, '采集服务地址无效') from None
     if response.status_code in (401, 403):
         raise DomainError(503, '采集服务授权不可用')
+    if response.status_code == 409 and mode == 'dispatch':
+        raise DomainError(409, '采集窗口或目标分组尚未就绪，请选择商品库分组或等待窗口上线')
+    if response.status_code == 404 and mode == 'dispatch':
+        raise DomainError(404, '指定采集窗口不存在')
     if response.status_code not in (200, 202):
         raise DomainError(503, '采集服务未确认请求')
     try:
@@ -71,13 +76,35 @@ def _apply(row: CollectionSubmission, value, product_id: str):
     cloud_id = item.get('cloudProductId')
     if cloud_id is not None and (not isinstance(cloud_id, str) or len(cloud_id) > 128):
         raise DomainError(503, '采集服务返回无效')
+    item_message, wait_reason = item.get('message', ''), value.get('waitReason', '')
+    if (not isinstance(item_message, str) or len(item_message) > 300
+            or not isinstance(wait_reason, str) or len(wait_reason) > 200):
+        raise DomainError(503, '采集服务返回无效')
+    message = '；'.join(part for part in (item_message, wait_reason) if part)[:300]
+    browser_id, browser_name = value.get('browserId'), value.get('browserName')
+    if ((browser_id is not None and (not isinstance(browser_id, str) or not _TASK_ID.fullmatch(browser_id)))
+            or (browser_name is not None and (not isinstance(browser_name, str) or len(browser_name) > 120))):
+        raise DomainError(503, '采集服务返回的窗口无效')
+    if row.requested_browser_id and browser_id and row.requested_browser_id != browser_id:
+        raise DomainError(503, '采集服务返回的窗口不匹配')
+    if row.requested_group_id and value.get('groupId') not in (None, row.requested_group_id):
+        raise DomainError(503, '采集服务返回的分组不匹配')
+    updated = value.get('updatedAt')
+    if updated is not None and (not isinstance(updated, int) or isinstance(updated, bool)):
+        raise DomainError(503, '采集服务更新时间无效')
+    if updated is not None and row.relay_updated_at is not None and updated < row.relay_updated_at:
+        return
     row.collector_task_id, row.state = value['taskId'], value['status']
     row.item_status, row.product_library_id = item['status'], cloud_id or None
+    row.message = re.sub(r'(?i)https?://\S+|bearer\s+\S+|pdc_[A-Za-z0-9_-]+', '[已隐藏]', message) or None
+    row.browser_id, row.browser_name = browser_id, browser_name
+    if updated is not None:
+        row.relay_updated_at = updated
     row.error_code, row.updated_at = None, int(time.time())
 
 
 async def submit(service: SelectionService, principal: Principal, candidate_id: str,
-                 settings: Settings, *, transport=None):
+                 settings: Settings, *, browser_id=None, group_id=None, transport=None):
     if not settings.collector_enabled:
         raise DomainError(503, '采集服务尚未接入')
     candidate = _authorized_candidate(service, principal, candidate_id)
@@ -86,8 +113,12 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
     session = service.session
     row = session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
     if row is None:
+        mode = 'dispatch' if settings.collector_dispatch_token else 'legacy'
+        if mode == 'legacy' and (browser_id or group_id):
+            raise DomainError(503, '采集多窗口调度尚未启用')
         now = int(time.time())
         row = CollectionSubmission(id=str(uuid4()), candidate_id=candidate.id, state='submitting',
+                                   relay_mode=mode, requested_browser_id=browser_id, requested_group_id=group_id,
                                    created_at=now, updated_at=now)
         session.add(row)
         try:
@@ -97,10 +128,28 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
             row = session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
             if row is None:
                 raise DomainError(409, '采集请求状态冲突') from None
+    if ((browser_id and browser_id != row.requested_browser_id)
+            or (group_id and group_id != row.requested_group_id)):
+        if row.collector_task_id or row.error_code != 'ROUTING_REQUIRED':
+            raise DomainError(409, '该商品已有采集任务，不能更改窗口或分组')
+        row.requested_browser_id, row.requested_group_id = browser_id, group_id
+        row.state, row.error_code, row.message = 'submitting', None, None
+        session.commit()
     if row.collector_task_id:
         return _read(row)
-    value = await _request(settings, 'POST', '/tasks', transport=transport,
-                           body={'requestId': 'ops-' + row.id, 'productIds': [candidate.product_id]})
+    body = {'requestId': 'ops-' + row.id, 'productIds': [candidate.product_id]}
+    if row.requested_browser_id:
+        body['browserId'] = row.requested_browser_id
+    if row.requested_group_id:
+        body['groupId'] = row.requested_group_id
+    path = '/dispatch/tasks' if row.relay_mode == 'dispatch' else '/tasks'
+    try:
+        value = await _request(settings, 'POST', path, mode=row.relay_mode, transport=transport, body=body)
+    except DomainError as error:
+        if error.status in (404, 409):
+            row.state, row.error_code, row.message, row.updated_at = 'attention', 'ROUTING_REQUIRED', error.message, int(time.time())
+            session.commit()
+        raise
     _apply(row, value, candidate.product_id)
     try:
         session.commit()
@@ -118,7 +167,8 @@ async def status(service: SelectionService, principal: Principal, candidate_id: 
         raise DomainError(404, '该商品尚未提交采集')
     if row.collector_task_id and row.state != 'completed':
         task_id = row.collector_task_id
-        value = await _request(settings, 'GET', '/tasks/' + task_id, transport=transport)
+        path = ('/dispatch/tasks/' if row.relay_mode == 'dispatch' else '/tasks/') + task_id
+        value = await _request(settings, 'GET', path, mode=row.relay_mode, transport=transport)
         # Another browser may have confirmed completion while this request was
         # in flight. Refresh under a row lock before applying an older reply.
         row = service.session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id)
@@ -132,3 +182,14 @@ async def status(service: SelectionService, principal: Principal, candidate_id: 
         _apply(row, value, candidate.product_id)
         service.session.commit()
     return _read(row)
+
+
+async def windows(principal: Principal, settings: Settings, *, transport=None):
+    if principal.groups is not None:
+        raise DomainError(403, '查看采集窗口需要全部分组范围')
+    if not settings.collector_dispatch_token:
+        raise DomainError(503, '采集多窗口调度尚未启用')
+    result = await _request(settings, 'GET', '/dispatch/workers', mode='dispatch', transport=transport)
+    if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+        raise DomainError(503, '采集窗口状态无效')
+    return result

@@ -25,6 +25,7 @@ class Settings:
     compass_basic_cache_seconds: int = 900
     collector_origin: str | None = None
     collector_submit_token: str | None = field(default=None, repr=False)
+    collector_dispatch_token: str | None = field(default=None, repr=False)
     collector_enabled: bool = False
     product_library_origin: str | None = None
     product_library_token_file: Path | None = field(default=None, repr=False)
@@ -58,6 +59,7 @@ def settings_from_environment() -> Settings:
         compass_basic_cache_seconds=max(0, min(86400, int(os.environ.get('OPS_COMPASS_BASIC_CACHE_SECONDS', '900')))),
         collector_origin=os.environ.get("OPS_COLLECTOR_ORIGIN"),
         collector_submit_token=os.environ.get("OPS_COLLECTOR_SUBMIT_TOKEN"),
+        collector_dispatch_token=os.environ.get("OPS_COLLECTOR_DISPATCH_TOKEN"),
         collector_enabled=os.environ.get("OPS_COLLECTOR_ENABLED") == "1",
         product_library_origin=os.environ.get("OPS_PRODUCT_LIBRARY_ORIGIN", "https://pdc.mysiyuai.top"),
         product_library_token_file=Path(os.environ.get("OPS_PRODUCT_LIBRARY_TOKEN_FILE", str(state / 'product-library-read.token'))),

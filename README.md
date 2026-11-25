@@ -41,6 +41,8 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。
 - 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，允许在找货源等任意已授权分组中提交，需要 `collection.submit` 权限；保存或移动商品不会自动采集或确认货源。重复提交复用原任务，不移动商品分组。
 - 具有 `collection.read` 权限时，候选列表可显示已有的采集状态；确认入库且采集服务返回商品库 ID 后，可打开商品库详情。商品资料仍由商品库保存。
+- 配置服务间 `OPS_COLLECTOR_DISPATCH_TOKEN` 后，运营中心可将新采集任务分配给多个插件窗口。`GET /api/v1/collection/windows`（`collection.read` 且全部候选分组范围）返回窗口在线状态和其选中的商品库分组；提交采集时可选传 `{"browserId":"...","groupId":"..."}`，也可省略由中转服务自动分配。这里的 `groupId` 是**商品库**分组，与候选池分组不同。自动分配未指定分组且在线窗口分组不一致时返回 409，避免写错分组。
+- 后台定期同步已提交任务的逐件状态、窗口名称、提示和商品库 ID；旧单窗口任务继续使用 `OPS_COLLECTOR_SUBMIT_TOKEN` 查询，不会迁移或重复提交。调度令牌由受保护的部署配置提供，不交给 AI；AI 继续使用运营中心 Token 的 `collection.submit` / `collection.read` 权限。
 
 ## 货源链接与 SKU 对应
 

@@ -146,7 +146,8 @@ class SelectionService:
             collection = collections.get(row.id)
             overview['collection'] = ({'candidateId': collection.candidate_id, 'state': collection.state, 'itemStatus': collection.item_status,
                 'taskId': collection.collector_task_id, 'productLibraryId': collection.product_library_id,
-                'errorCode': collection.error_code, 'updatedAt': collection.updated_at} if collection else None)
+                'errorCode': collection.error_code, 'message': collection.message, 'browserId': collection.browser_id,
+                'browserName': collection.browser_name, 'updatedAt': collection.updated_at} if collection else None)
             output.append(candidate_read(row, overview))
         return output
 
