@@ -5,7 +5,7 @@ import {
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
-import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
+import { api, type Candidate, type Capabilities, type CapturedProduct, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import { collectionLabels } from '@/features/collection/status'
@@ -92,15 +92,21 @@ function productLibraryUrl(value: string | null | undefined) {
   return `https://pdc.mysiyuai.top/#/products?productId=${encodeURIComponent(value)}`
 }
 
+function collectionLabel(value: CollectionStatus | null | undefined) {
+  if (value?.relayMode === 'native' && value.itemStatus === 'saved') return '已采集'
+  return collectionLabels[value?.itemStatus ?? ''] ?? collectionLabels[value?.state ?? ''] ?? value?.state ?? '未提交'
+}
+
 function collectionCell(row: Candidate) {
   if (!can('collection.read')) return null
   const collection = row.collection
   if (!collection) return '未提交'
-  const state = collectionRefreshErrors.value.has(row.candidateId) ? '状态待更新'
-    : collectionLabels[collection.itemStatus ?? ''] ?? collectionLabels[collection.state] ?? collection.state
+  const state = collectionRefreshErrors.value.has(row.candidateId) ? '状态待更新' : collectionLabel(collection)
   const url = ['saved', 'exists'].includes(collection.itemStatus ?? '') ? productLibraryUrl(collection.productLibraryId) : null
   return h('div', { style: 'display:flex;align-items:center;gap:8px;white-space:nowrap' }, [
-    h('span', state), url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer',
+    h('span', state), collection.captureAvailable ? h(NButton, { text: true, type: 'primary',
+      onClick: () => showCapture(row.candidateId) }, { default: () => '查看采集' }) : null,
+    url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer',
       style: 'white-space:nowrap' }, '查看商品') : null,
   ])
 }
@@ -143,7 +149,7 @@ const columns: DataTableColumns<Candidate> = [
     can('candidate.delete') ? h(NPopconfirm, { positiveText: '确认', negativeText: '取消',
       onPositiveClick: () => removeCandidates([row.candidateId]) }, {
       trigger: () => h(NButton, { text: true, type: 'error', disabled: removingCandidates.value }, { default: () => '删除' }),
-      default: () => '删除候选商品及其货源对应关系？不影响商品库。',
+      default: () => '删除候选商品及其运营中心采集资料、货源对应关系？',
     }) : null,
   ] }) },
 ]
@@ -447,6 +453,12 @@ async function submitMove() {
 const collectingIds = ref(new Set<string>())
 const collectionDialog = ref(false)
 const collectionResult = ref<CollectionStatus | null>(null)
+const captureDialog = ref(false)
+const captureProduct = ref<CapturedProduct | null>(null)
+async function showCapture(candidateId: string) {
+  try { captureProduct.value = (await api.collectionCapture(candidateId)).product; captureDialog.value = true }
+  catch (failure) { message.error(failure instanceof Error ? failure.message : '读取采集资料失败') }
+}
 function updateSourcingCandidate(candidate: Candidate) {
   const index = candidates.value.findIndex(row => row.candidateId === candidate.candidateId)
   if (index >= 0) candidates.value[index] = candidate
@@ -624,7 +636,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
           <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"
             @positive-click="removeCandidates(selectedKeys.map(String))">
             <template #trigger><NButton :disabled="!selectedKeys.length || removingCandidates" type="error">删除</NButton></template>
-            删除选中的候选商品及其货源对应关系？不影响商品库。
+            删除选中的候选商品及其运营中心采集资料、货源对应关系？
           </NPopconfirm>
         </NSpace>
       </section>
@@ -668,11 +680,27 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </template>
     </NModal>
     <NModal v-model:show="collectionDialog" preset="dialog" title="采集状态">
-      <p>{{ collectionLabels[collectionResult?.itemStatus ?? ''] ?? collectionLabels[collectionResult?.state ?? ''] ?? collectionResult?.state }}</p>
+      <p>{{ collectionLabel(collectionResult) }}</p>
       <p v-if="collectionResult?.browserName">采集窗口：{{ collectionResult.browserName }}</p>
       <p v-if="collectionResult?.message">{{ collectionResult.message }}</p>
       <p v-if="collectionResult?.productLibraryId">商品库 ID：{{ collectionResult.productLibraryId }}</p>
       <template #action><NButton @click="collectionDialog = false">关闭</NButton></template>
+    </NModal>
+    <NModal v-model:show="captureDialog" preset="card" title="采集资料" style="width:min(900px,95vw);max-height:90vh;overflow:auto">
+      <template v-if="captureProduct">
+        <p>{{ captureProduct.title || captureProduct.productId }}</p>
+        <p>商品主图（{{ captureProduct.mainImages.length }}）</p>
+        <NSpace><NImage v-for="url in captureProduct.mainImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" /></NSpace>
+        <p>商品详情图（{{ captureProduct.detailImages.length }}）</p>
+        <NSpace><NImage v-for="url in captureProduct.detailImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" /></NSpace>
+        <p>SKU（{{ captureProduct.skus.length }}）</p>
+        <div v-for="(sku, index) in captureProduct.skus" :key="sku.skuId || index" style="display:flex;align-items:center;gap:12px;margin:8px 0">
+          <NImage v-if="sku.image" :src="sku.image" :width="56" :height="56" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" />
+          <span v-else style="width:56px;color:#999">无图片</span>
+          <span>{{ sku.specs.map(spec => `${spec.name || '规格'}：${spec.value || '未取得'}`).join(' / ') || '规格未取得' }}</span>
+          <span style="color:#888">¥{{ sku.price }} · 库存 {{ sku.stock }}（预设）</span>
+        </div>
+      </template>
     </NModal>
     <NModal v-model:show="scheduleDialog" preset="dialog" title="选品定时">
       <NSpace vertical :size="16">

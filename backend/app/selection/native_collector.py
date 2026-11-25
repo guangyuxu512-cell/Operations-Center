@@ -1,0 +1,240 @@
+"""Operations-owned collector jobs, worker identity, and captured product data."""
+import hashlib
+import json
+import re
+import time
+from uuid import uuid4
+
+from sqlalchemy import or_, select
+from sqlalchemy.exc import IntegrityError
+
+from app.security.scoped_tokens import Principal
+from app.selection.models import Candidate, CapturedProduct, CollectionWorker, Group, NativeCollectionJob, NativeCollectionReceipt
+from app.selection.native_schemas import NativeWorkerSync
+from app.selection.service import DomainError, SelectionService
+
+TTL_SECONDS = 90
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+
+
+def _message(value: str) -> str:
+    return re.sub(r'(?i)https?://\S+|bearer\s+\S+|(?:pdc|ops)_[A-Za-z0-9_-]+', '[已隐藏]', value)[:300]
+
+
+def read(row: NativeCollectionJob):
+    return {'id':row.id, 'candidateId':row.candidate_id, 'taskId':row.task_id,
+            'state':row.state, 'itemStatus':row.item_status, 'productLibraryId':None,
+            'errorCode':row.error_code, 'message':row.message, 'relayMode':'native',
+            'browserId':row.browser_id, 'browserName':row.browser_name,
+            'captureAvailable':row.state == 'completed' and row.item_status == 'saved',
+            'updatedAt':row.updated_at}
+
+
+def _worker_allowed(principal: Principal):
+    # Existing issued collector tokens already carry both permissions. New
+    # dedicated worker tokens can use the narrower collection.worker scope.
+    if principal.master or not principal.token_id or not (
+            principal.has('collection.worker') or
+            (principal.has('collection.submit') and principal.has('collection.read'))):
+        raise DomainError(403, '请使用有采集任务权限的独立窗口 Token')
+
+
+def submit(service: SelectionService, principal: Principal, candidate_id: str,
+           *, browser_id=None, group_id=None, retry=False):
+    candidate = service.candidate(principal, candidate_id)
+    if not re.fullmatch(r'\d{5,30}', candidate.product_id):
+        raise DomainError(422, '商品 ID 不符合采集要求')
+    if group_id and group_id != candidate.group_id:
+        raise DomainError(409, '商品不在指定的运营中心分组')
+    session = service.session
+    row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.candidate_id == candidate.id)
+                         .with_for_update())
+    if row is not None:
+        if retry:
+            if row.state != 'completed' or row.item_status not in ('failed', 'skipped'):
+                raise DomainError(409, '只有失败或跳过的采集任务可以重新采集')
+            if browser_id and session.get(CollectionWorker, browser_id) is None:
+                raise DomainError(404, '指定采集窗口不存在')
+            row.task_id, row.state, row.item_status = uuid4().hex, 'queued', 'queued'
+            row.requested_browser_id, row.requested_group_id = browser_id, group_id
+            row.browser_id, row.browser_name, row.message, row.error_code = None, None, None, None
+            row.updated_at = int(time.time())
+            session.commit()
+            return read(row)
+        if ((browser_id and browser_id != row.requested_browser_id) or
+                (group_id and group_id != row.requested_group_id)):
+            raise DomainError(409, '该商品已有采集任务，不能更改窗口或分组')
+        return read(row)
+    if browser_id and session.get(CollectionWorker, browser_id) is None:
+        raise DomainError(404, '指定采集窗口不存在')
+    now = int(time.time())
+    row = NativeCollectionJob(id=str(uuid4()), candidate_id=candidate.id, task_id=uuid4().hex,
+        state='queued', item_status='queued', requested_browser_id=browser_id, requested_group_id=group_id,
+        created_at=now, updated_at=now)
+    session.add(row)
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.candidate_id == candidate.id))
+        if row is None:
+            raise DomainError(409, '采集任务状态冲突') from None
+        if ((browser_id and browser_id != row.requested_browser_id) or
+                (group_id and group_id != row.requested_group_id)):
+            raise DomainError(409, '该商品已有采集任务，不能更改窗口或分组') from None
+    return read(row)
+
+
+def status(service: SelectionService, principal: Principal, candidate_id: str):
+    candidate = service.candidate(principal, candidate_id)
+    row = service.session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.candidate_id == candidate.id))
+    return read(row) if row else None
+
+
+def capture(service: SelectionService, principal: Principal, candidate_id: str):
+    candidate = service.candidate(principal, candidate_id)
+    row = service.session.get(CapturedProduct, candidate.id)
+    if row is None:
+        raise DomainError(404, '该商品还没有采集资料')
+    return {'candidateId':candidate.id, 'capturedAt':row.captured_at, 'product':row.payload}
+
+
+def windows(service: SelectionService, principal: Principal):
+    if principal.groups is not None:
+        raise DomainError(403, '查看采集窗口需要全部分组范围')
+    now = int(time.time())
+    rows = service.session.scalars(select(CollectionWorker).order_by(CollectionWorker.name, CollectionWorker.browser_id)).all()
+    groups = {group.id:group.name for group in service.session.scalars(select(Group)).all()}
+    active = set(service.session.scalars(select(NativeCollectionJob.browser_id).where(
+        NativeCollectionJob.state == 'running', NativeCollectionJob.browser_id.is_not(None))).all())
+    return {'items':[{'browserId':row.browser_id, 'name':row.name,
+        'online':0 <= now-row.last_seen < TTL_SECONDS,
+        'state':('busy' if row.state == 'ready' and row.browser_id in active else row.state)
+                if 0 <= now-row.last_seen < TTL_SECONDS else 'offline',
+        'groupId':row.group_id or '', 'groupName':groups.get(row.group_id, ''),
+        'reason':row.reason if 0 <= now-row.last_seen < TTL_SECONDS else '', 'lastSeen':row.last_seen}
+        for row in rows]}
+
+
+def _capture_payload(report, candidate):
+    product = report.capture.model_dump(by_alias=True)
+    if product['productId'] != candidate.product_id:
+        raise DomainError(409, '采集商品 ID 与任务不一致')
+    # Presets are deliberately labelled; they are not platform price or stock.
+    for sku in product['skus']:
+        sku.update({'price':'10.00', 'stock':999, 'priceSource':'preset'})
+    encoded = json.dumps(product, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
+    if len(encoded) > MAX_CAPTURE_BYTES:
+        raise DomainError(413, '商品资料过大，请检查图片和规格数量')
+    return product, hashlib.sha256(encoded).hexdigest()
+
+
+def _apply_report(service, principal, worker, report, now):
+    session = service.session
+    receipt = session.get(NativeCollectionReceipt, report.task_id)
+    if receipt is not None:
+        if receipt.browser_id != worker.browser_id or receipt.item_status != report.status:
+            raise DomainError(409, '重复回传的任务状态不一致')
+        candidate = service.candidate(principal, receipt.candidate_id)
+        if report.capture is not None and _capture_payload(report, candidate)[1] != receipt.payload_sha256:
+            raise DomainError(409, '重复回传的商品资料不一致')
+        return
+    row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id == report.task_id).with_for_update())
+    if row is None or row.browser_id != worker.browser_id:
+        raise DomainError(404, '采集任务不存在或不属于此窗口')
+    candidate = service.candidate(principal, row.candidate_id)
+    payload, digest = (None, None)
+    if report.capture is not None:
+        payload, digest = _capture_payload(report, candidate)
+    if row.state == 'completed':
+        if row.item_status != report.status:
+            raise DomainError(409, '采集任务已结束')
+        if report.status == 'saved':
+            existing = session.get(CapturedProduct, candidate.id)
+            if not existing or existing.payload_sha256 != digest or existing.submission_id != row.id:
+                raise DomainError(409, '重复回传的商品资料不一致')
+        return
+    if row.state != 'running':
+        raise DomainError(409, '采集任务尚未领取')
+    if report.status == 'saved':
+        existing = session.get(CapturedProduct, candidate.id)
+        if existing:
+            if existing.submission_id != row.id or existing.payload_sha256 != digest:
+                raise DomainError(409, '该商品已有不同的采集资料')
+        else:
+            session.add(CapturedProduct(candidate_id=candidate.id, submission_id=row.id,
+                                        payload=payload, payload_sha256=digest, captured_at=now))
+    row.item_status = report.status
+    row.state = 'running' if report.status == 'collecting' else 'completed'
+    row.message = _message(report.message) or ('已采集到运营中心' if report.status == 'saved' else None)
+    row.error_code = 'COLLECTION_FAILED' if report.status == 'failed' else None
+    row.updated_at = now
+    if row.state == 'completed':
+        session.add(NativeCollectionReceipt(task_id=row.task_id, candidate_id=candidate.id, job_id=row.id,
+            browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))
+
+
+def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync):
+    _worker_allowed(principal)
+    session, now = service.session, int(time.time())
+    group_id = str(body.group_id) if body.group_id else None
+    if group_id:
+        service.group(principal, group_id)
+    matches = session.scalars(select(CollectionWorker).where(or_(
+        CollectionWorker.browser_id == body.browser_id, CollectionWorker.token_id == principal.token_id)).with_for_update()).all()
+    if len(matches) > 1 or (matches and (matches[0].browser_id != body.browser_id or matches[0].token_id != principal.token_id)):
+        raise DomainError(409, '此 Token 或浏览器标识已绑定到其他窗口')
+    worker = matches[0] if matches else None
+    if worker and worker.instance_id != body.instance_id and 0 <= now-worker.last_seen < TTL_SECONDS:
+        raise DomainError(409, '此浏览器标识正在另一个窗口使用')
+    if worker is None:
+        worker = CollectionWorker(browser_id=body.browser_id, token_id=principal.token_id,
+            instance_id=body.instance_id, name=body.name or ('浏览器 ' + body.browser_id[-4:]),
+            state=body.state, reason='', group_id=group_id, last_seen=now)
+        session.add(worker)
+        try:
+            session.flush()
+        except IntegrityError:
+            session.rollback()
+            raise DomainError(409, '窗口绑定发生冲突，请重试') from None
+    else:
+        worker.instance_id, worker.name = body.instance_id, body.name or worker.name
+        worker.state, worker.group_id, worker.last_seen = body.state, group_id, now
+    worker.reason = _message(body.reason)[:200]
+    for report in body.reports:
+        _apply_report(service, principal, worker, report, now)
+    session.flush()
+    row = session.execute(select(NativeCollectionJob, Candidate).join(Candidate, Candidate.id == NativeCollectionJob.candidate_id)
+        .where(NativeCollectionJob.browser_id == worker.browser_id, NativeCollectionJob.state == 'running')
+        .order_by(NativeCollectionJob.created_at).limit(1)).first()
+    has_active = row is not None
+    if row and ((principal.groups is not None and row.Candidate.group_id not in principal.groups) or
+                (group_id and row.Candidate.group_id != group_id)):
+        row = None
+    if not has_active and body.state == 'ready':
+        stmt = (select(NativeCollectionJob, Candidate).join(Candidate, Candidate.id == NativeCollectionJob.candidate_id)
+            .where(NativeCollectionJob.state == 'queued',
+                   or_(NativeCollectionJob.requested_browser_id.is_(None), NativeCollectionJob.requested_browser_id == worker.browser_id),
+                   or_(NativeCollectionJob.requested_group_id.is_(None), NativeCollectionJob.requested_group_id == Candidate.group_id)))
+        if principal.groups is not None:
+            stmt = stmt.where(Candidate.group_id.in_(principal.groups))
+        if group_id:
+            stmt = stmt.where(Candidate.group_id == group_id)
+        row = session.execute(stmt.order_by(NativeCollectionJob.created_at, NativeCollectionJob.id)
+            .with_for_update(skip_locked=True, of=NativeCollectionJob).limit(1)).first()
+        if row:
+            job = row.NativeCollectionJob
+            job.state, job.item_status = 'running', 'collecting'
+            job.browser_id, job.browser_name, job.updated_at = worker.browser_id, worker.name, now
+    if row and body.state in ('ready', 'busy'):
+        job, candidate = row.NativeCollectionJob, row.Candidate
+        task = {'taskId':job.task_id, 'candidateId':candidate.id, 'productId':candidate.product_id,
+                'groupId':candidate.group_id, 'status':job.item_status}
+    else:
+        task = None
+    try:
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise DomainError(409, '采集任务同步冲突，请重试') from None
+    return {'browserId':worker.browser_id, 'task':task, 'acknowledged':[report.task_id for report in body.reports]}

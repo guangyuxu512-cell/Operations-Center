@@ -166,3 +166,54 @@ class CollectionSubmission(Base):
     relay_updated_at: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class CollectionWorker(Base):
+    __tablename__ = 'ops_collection_workers'
+    browser_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    token_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    instance_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    reason: Mapped[str] = mapped_column(String(200), nullable=False, default='')
+    group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='SET NULL'))
+    last_seen: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class NativeCollectionJob(Base):
+    __tablename__ = 'ops_native_collection_jobs'
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='RESTRICT'),
+                                               nullable=False, unique=True)
+    task_id: Mapped[str] = mapped_column(String(32), nullable=False, unique=True)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    item_status: Mapped[str | None] = mapped_column(String(32))
+    requested_browser_id: Mapped[str | None] = mapped_column(String(32))
+    requested_group_id: Mapped[str | None] = mapped_column(String(36))
+    browser_id: Mapped[str | None] = mapped_column(String(32))
+    browser_name: Mapped[str | None] = mapped_column(String(80))
+    message: Mapped[str | None] = mapped_column(String(300))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class CapturedProduct(Base):
+    __tablename__ = 'ops_captured_products'
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    submission_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_native_collection_jobs.id', ondelete='CASCADE'),
+                                               nullable=False, unique=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    captured_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class NativeCollectionReceipt(Base):
+    __tablename__ = 'ops_native_collection_receipts'
+    task_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), nullable=False)
+    job_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_native_collection_jobs.id', ondelete='CASCADE'), nullable=False)
+    browser_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    item_status: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload_sha256: Mapped[str | None] = mapped_column(String(64))
+    received_at: Mapped[int] = mapped_column(Integer, nullable=False)

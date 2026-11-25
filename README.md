@@ -40,10 +40,10 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 - 从选品结果加入候选时，可在创建请求中传 `selectionRunId`；服务核对商品属于该次结果并保存该次品牌、筛选价格、周期与实际日期。此操作需要 `candidate.write` 和 `selection.read` 权限。已有候选可用 `PATCH /api/v1/candidates/{candidateId}/selection` 指定 `selectionRunId`。未显式关联的历史候选仅在存在唯一先前榜单记录时显示“历史匹配”，有歧义则不猜测。
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。
 - 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，允许在找货源等任意已授权分组中提交，需要 `collection.submit` 权限；保存或移动商品不会自动采集或确认货源。重复提交复用原任务，不移动商品分组。
-- 具有 `collection.read` 权限时，候选列表可显示已有的采集状态；确认入库且采集服务返回商品库 ID 后，可打开商品库详情。商品资料仍由商品库保存。
-- 配置服务间 `OPS_COLLECTOR_DISPATCH_TOKEN` 后，运营中心可将新采集任务分配给多个插件窗口。`GET /api/v1/collection/windows`（`collection.read` 且全部候选分组范围）返回窗口在线状态和其选中的商品库分组；提交采集时可选传 `{"browserId":"...","groupId":"..."}`，也可省略由中转服务自动分配。这里的 `groupId` 是**商品库**分组，与候选池分组不同。自动分配未指定分组且在线窗口分组不一致时返回 409，避免写错分组。
-- 后台定期同步已提交任务的逐件状态、窗口名称、提示和商品库 ID；旧单窗口任务继续使用 `OPS_COLLECTOR_SUBMIT_TOKEN` 查询，不会迁移或重复提交。调度令牌由受保护的部署配置提供，不交给 AI；AI 继续使用运营中心 Token 的 `collection.submit` / `collection.read` 权限。
-- 兼容升级期间：旧令牌仍配置且新插件从未上报时，不指定窗口或分组的任务继续走旧单窗口；新插件首次上报后，即使窗口离线也不会回退到其他窗口。显式指定窗口或商品库分组始终使用多窗口调度。任务返回的 `relayMode` 标识所用链路；无法确认窗口状态时返回错误，不静默改派。
+- 启用 `OPS_NATIVE_COLLECTOR_ENABLED=1` 后，新任务直接由运营中心分配给插件窗口，商品标题、SKU、主图及详情图保存在运营中心。`GET /api/v1/candidates/{candidateId}/capture`（`collection.read`）读取采集资料；`GET /api/v1/collection/windows`（全部候选分组范围）读取窗口状态。`groupId` 如有指定，必须是候选商品当前所在的**运营中心分组**。
+- 每个浏览器配置使用独立运营中心 Token。窗口使用 `collection.worker` 权限进行心跳、领取和回传；为兼容已经签发的 Token，也接受同时具有 `collection.submit` 和 `collection.read` 权限的非管理 Token。一个 Token 绑定一个窗口；已领取的任务不会因窗口离线自动改派。
+- 同一候选的重复提交复用原任务；明确传入 `{"retry":true}` 可重新采集失败或跳过的任务。历史回执按任务 ID 去重，不会把旧回执误作新任务。SKU 缺图保持为空；价格与库存按预设 10 元、999 记录并标记来源。
+- 已存在的旧中转任务与商品库关联保持原样，不会自动迁移或删除。未启用原生采集时，原有中转模式继续使用其既有商品库分组语义。
 
 ## 货源链接与 SKU 对应
 

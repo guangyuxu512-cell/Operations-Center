@@ -13,6 +13,7 @@ const calls = vi.hoisted(() => ({
   requestBasic: vi.fn(),
   submitCollection: vi.fn(),
   collectionStatus: vi.fn(),
+  collectionCapture: vi.fn(),
   candidates: vi.fn(),
   deleteCandidate: vi.fn(),
   strategies: vi.fn(),
@@ -55,6 +56,7 @@ vi.mock('@/api', () => ({
     requestBasic: calls.requestBasic,
     submitCollection: calls.submitCollection,
     collectionStatus: calls.collectionStatus,
+    collectionCapture: calls.collectionCapture,
   },
 }))
 
@@ -67,6 +69,9 @@ beforeEach(() => {
   calls.selectionShops.mockResolvedValue({ shops: [] })
   calls.submitCollection.mockResolvedValue({ candidateId: 'c1', state: 'queued' })
   calls.collectionStatus.mockResolvedValue({ candidateId: 'c1', state: 'queued', taskId: 'task', itemStatus: 'queued' })
+  calls.collectionCapture.mockResolvedValue({ product: { productId: '123', title: '测试商品',
+    mainImages: ['https://example.test/main.jpg'], detailImages: ['https://example.test/detail.jpg'],
+    skus: [{ skuId: 'sku-1', image: null, specs: [{ name: '颜色', value: '蓝色' }], price: '10.00', stock: 999 }] } })
   calls.groups.mockResolvedValue({ groups: [] })
   calls.createGroup.mockResolvedValue({})
   calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-1', strategyId: 'strategy-1',
@@ -367,6 +372,27 @@ it('删除候选商品需要确认并调用删除接口', async () => {
   confirm!.click()
   await flushPromises()
   expect(calls.deleteCandidate).toHaveBeenCalledExactlyOnceWith('c1')
+  wrapper.unmount()
+})
+
+it('运营中心采集资料可查看 SKU 和图片，缺失 SKU 图不补主图', async () => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.read', canGrant: true }, { id: 'collection.read', canGrant: true }] })
+  calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: true })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
+    groupId: 'g1', sourceStatus: 'pending', collection: { candidateId: 'c1', taskId: 'task', state: 'completed',
+      itemStatus: 'saved', relayMode: 'native', captureAvailable: true, productLibraryId: null } }], total: 1 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.text()).toContain('已采集')
+  const button = wrapper.findAll('button').find(item => item.text() === '查看采集')!
+  await button.trigger('click'); await flushPromises()
+  expect(calls.collectionCapture).toHaveBeenCalledWith('c1')
+  expect(document.body.textContent).toContain('颜色：蓝色')
+  expect(document.body.textContent).toContain('无图片')
+  expect(document.querySelector('img[src="https://example.test/main.jpg"]')).not.toBeNull()
   wrapper.unmount()
 })
 
