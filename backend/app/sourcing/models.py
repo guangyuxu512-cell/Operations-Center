@@ -1,0 +1,51 @@
+from decimal import Decimal
+
+from sqlalchemy import (Boolean, CheckConstraint, ForeignKey, ForeignKeyConstraint, Index,
+                        Integer, Numeric, String, UniqueConstraint, text)
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.selection.models import Base
+
+
+class SourceOffer(Base):
+    __tablename__ = 'ops_source_offers'
+    __table_args__ = (
+        UniqueConstraint('id', 'candidate_id', name='uq_source_offer_candidate'),
+        UniqueConstraint('candidate_id', 'url_hash', name='uq_source_candidate_url'),
+        CheckConstraint("platform IN ('pinduoduo','1688','other')", name='ck_source_platform'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), nullable=False, index=True)
+    platform: Mapped[str] = mapped_column(String(16), nullable=False)
+    url: Mapped[str] = mapped_column(String(2048), nullable=False)
+    url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False, default='')
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SourceMatch(Base):
+    __tablename__ = 'ops_source_matches'
+    __table_args__ = (
+        ForeignKeyConstraint(['offer_id', 'candidate_id'], ['ops_source_offers.id', 'ops_source_offers.candidate_id'], ondelete='CASCADE'),
+        UniqueConstraint('offer_id', 'library_product_id', 'sku_id', 'source_spec', name='uq_source_match_spec'),
+        CheckConstraint('quantity >= 1 AND quantity <= 100000', name='ck_source_match_quantity'),
+        CheckConstraint('unit_price IS NULL OR unit_price >= 0', name='ck_source_match_price'),
+        CheckConstraint('shipping IS NULL OR shipping >= 0', name='ck_source_match_shipping'),
+        Index('uq_source_selected_sku', 'candidate_id', 'library_product_id', 'sku_id', unique=True,
+              sqlite_where=text('selected = 1'), postgresql_where=text('selected IS TRUE')),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    offer_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    library_product_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    sku_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    sku_name: Mapped[str] = mapped_column(String(500), nullable=False)
+    source_spec: Mapped[str] = mapped_column(String(300), nullable=False)
+    unit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    quantity: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    shipping: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
+    price_recorded_at: Mapped[int | None] = mapped_column(Integer)
+    selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)

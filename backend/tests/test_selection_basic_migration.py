@@ -217,3 +217,30 @@ def test_sqlite_direct_run_migration_preserves_existing_references(tmp_path, mon
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_items WHERE run_id=:id'), {'id':original}) == 1
         assert connection.execute(text('PRAGMA foreign_key_check')).all() == []
     engine.dispose()
+
+
+def test_sourcing_migration_preserves_existing_candidates_and_refuses_data_loss(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0008_candidate_selection_context')
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        group_id = connection.scalar(text("SELECT id FROM ops_groups WHERE purpose='sourcing'"))
+        connection.execute(text("INSERT INTO ops_candidates "
+            "(id,platform,product_id,category_path,group_id,source_status,source_reference,selected_at,updated_at) "
+            "VALUES ('old','douyin','123456789','[]',:group_id,'approved','original',1,1)"), {'group_id':group_id})
+    command.upgrade(config, 'head')
+    with engine.begin() as connection:
+        assert connection.execute(text("SELECT source_status,source_reference FROM ops_candidates WHERE id='old'")).one() == ('approved', 'original')
+        connection.execute(text("INSERT INTO ops_source_offers "
+            "(id,candidate_id,platform,url,url_hash,title,created_at,updated_at) "
+            "VALUES ('offer','old','pinduoduo','https://example.test/item','hash','',1,1)"))
+    with pytest.raises(RuntimeError, match='must be preserved'):
+        command.downgrade(config, '0008_candidate_selection_context')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT count(*) FROM ops_source_offers')) == 1
+    engine.dispose()

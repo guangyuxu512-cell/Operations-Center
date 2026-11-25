@@ -4,6 +4,7 @@ import { createRouter, createWebHashHistory } from 'vue-router'
 
 import App from './App.vue'
 import SelectionPage from './pages/SelectionPage.vue'
+import SourcingPage from './features/sourcing/SourcingPage.vue'
 import { useThemeStore } from './stores/theme'
 import './shared/styles/theme.css'
 
@@ -12,6 +13,7 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/selection' },
     { path: '/selection', component: SelectionPage, meta: { moduleCode: 'selection' } },
+    { path: '/selection/candidates/:candidateId/sourcing', component: SourcingPage, meta: { moduleCode: 'selection' } },
   ],
 })
 const app = createApp(App)

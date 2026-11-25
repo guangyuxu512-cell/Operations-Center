@@ -28,11 +28,9 @@ def _read(row):
 
 
 def _authorized_candidate(service: SelectionService, principal: Principal, candidate_id: str):
-    candidate = service.candidate(principal, candidate_id)
-    group = service.group(principal, candidate.group_id)
-    if group.purpose != 'ready':
-        raise DomainError(409, '请先将商品移入待采集分组')
-    return candidate
+    # Explicit collection is allowed while sourcing; it does not move a group
+    # or confirm a supplier. The candidate's group scope still applies.
+    return service.candidate(principal, candidate_id)
 
 
 async def _request(settings: Settings, method: str, path: str, *, body=None, transport=None):
