@@ -4,15 +4,17 @@ import { useRoute, useRouter } from 'vue-router'
 import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 
-import { api, type Capabilities } from '@/api'
+import { api, type Candidate, type Capabilities } from '@/api'
 import DataTable from '@/shared/components/DataTable.vue'
 import { collectionLabels } from '@/features/collection/status'
 import { sourcingApi, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
 import SkuImage from './SkuImage.vue'
 
 type Sku = SourceProduct['skus'][number]
+const props = defineProps<{ candidateId?: string; embedded?: boolean; initialPermissions?: string[]; initialCapabilities?: Capabilities }>()
+const emit = defineEmits<{ 'candidate-update': [candidate: Candidate] }>()
 const route = useRoute(), router = useRouter(), message = useMessage()
-const candidateId = computed(() => String(route.params.candidateId ?? ''))
+const candidateId = computed(() => props.candidateId || String(route.params.candidateId ?? ''))
 const permissions = ref(new Set<string>())
 const capabilities = ref<Capabilities>({ selectionExecution: false, centralSchedule: false, collector: false })
 const workspace = ref<Workspace | null>(null), product = ref<SourceProduct | null>(null)
@@ -50,7 +52,7 @@ function formatTime(value: number | null) {
 async function loadWorkspace(id = candidateId.value, current = generation) {
   try {
     const result = await sourcingApi.workspace(id)
-    if (current === generation) { workspace.value = result; error.value = '' }
+    if (current === generation) { workspace.value = result; error.value = ''; emit('candidate-update', result.candidate) }
   } catch (failure) {
     if (current === generation) error.value = failure instanceof Error ? failure.message : '加载失败'
   }
@@ -70,9 +72,13 @@ async function initialize(id: string) {
   workspace.value = null; product.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''
   loading.value = true
   try {
-    const [info, caps] = await Promise.all([api.permissions(), api.capabilities()]) as [{ items: { id: string; canGrant: boolean }[] }, Capabilities]
-    if (current !== generation) return
-    permissions.value = new Set(info.items.filter(item => item.canGrant).map(item => item.id)); capabilities.value = caps
+    if (props.initialPermissions && props.initialCapabilities) {
+      permissions.value = new Set(props.initialPermissions); capabilities.value = props.initialCapabilities
+    } else {
+      const [info, caps] = await Promise.all([api.permissions(), api.capabilities()]) as [{ items: { id: string; canGrant: boolean }[] }, Capabilities]
+      if (current !== generation) return
+      permissions.value = new Set(info.items.filter(item => item.canGrant).map(item => item.id)); capabilities.value = caps
+    }
     await Promise.all([loadWorkspace(id, current), loadProduct(id, current)])
   } catch (failure) {
     if (current === generation) error.value = failure instanceof Error ? failure.message : '加载失败'
@@ -168,7 +174,7 @@ async function refreshCollection() {
 }
 
 const skuColumns = computed<DataTableColumns<Sku>>(() => [
-  { title: '商品规格', key: 'name', minWidth: 220, render: row => h('div', { class: 'sku-cell' }, [
+  { title: '商品规格', key: 'name', minWidth: 150, render: row => h('div', { class: 'sku-cell' }, [
     h(SkuImage, { candidateId: candidateId.value, url: row.imageUrl, position: row.imageIndex }),
     h('span', row.name || row.skuId),
   ]) },
@@ -215,8 +221,8 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 </script>
 
 <template>
-  <div class="sourcing-page">
-    <header class="page-heading">
+  <div class="page-container sourcing-page" :class="{ 'sourcing-page--embedded': embedded }">
+    <header v-if="!embedded" class="page-heading">
       <NSpace align="center"><NButton text type="primary" @click="router.push('/selection')">返回候选池</NButton><strong>货源匹配</strong></NSpace>
       <span v-if="workspace">商品 ID：{{ workspace.candidate.productId }}</span>
     </header>
@@ -224,7 +230,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     <template v-else-if="workspace">
       <div class="overview panel">
         <NImage v-if="product?.imageUrl || workspace.candidate.imageUrl" :src="product?.imageUrl || workspace.candidate.imageUrl || ''" :width="56" :height="56" object-fit="cover" />
-        <div><strong>{{ product?.title || workspace.candidate.productId }}</strong><div class="muted">{{ workspace.candidate.categoryPath.join(' / ') || '—' }}</div>
+        <div><strong>{{ product?.title || workspace.candidate.productId }}</strong><div v-if="embedded" class="muted">商品 ID：{{ workspace.candidate.productId }}</div><div class="muted">{{ workspace.candidate.categoryPath.join(' / ') || '—' }}</div>
           <div v-if="can('collection.read')" class="muted">{{ workspace.candidate.collection ? (collectionLabels[workspace.candidate.collection.itemStatus || ''] || collectionLabels[workspace.candidate.collection.state] || workspace.candidate.collection.state) : '未提交采集' }}</div></div>
         <NSpace class="overview__actions">
           <NButton v-if="can('collection.submit') && capabilities.collector && !workspace.candidate.collection?.taskId" size="small" :loading="collecting" @click="collect">采集商品</NButton>
@@ -233,26 +239,26 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
         </NSpace>
       </div>
       <div class="sourcing-grid">
-        <section class="panel">
+        <section class="panel list-panel">
           <div class="panel-title"><strong>商品 SKU</strong><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></div>
           <div v-if="productError" class="muted">{{ productError }}</div>
           <div v-else-if="productState === 'not_found'" class="muted">商品库暂无该商品</div>
-          <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" empty-description="暂无 SKU" />
+          <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="500" viewport="fill" empty-description="暂无 SKU" />
           <div v-if="product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
             <SkuImage v-for="(image, index) in product.skuImages" :key="index" :candidate-id="candidateId" :url="image.imageUrl" :position="image.imageIndex" />
           </div></div>
         </section>
-        <section class="panel">
+        <section class="panel list-panel">
           <div class="panel-title"><strong>货源链接</strong><NButton v-if="can('candidate.source')" size="small" type="primary" @click="openOffer()">添加货源</NButton></div>
-          <DataTable :columns="offerColumns" :data="workspace.offers" :row-key="row => (row as Offer).offerId" show-header-when-empty empty-description="暂无货源" />
+          <DataTable :columns="offerColumns" :data="workspace.offers" :row-key="row => (row as Offer).offerId" :scroll-x="500" viewport="fill" show-header-when-empty empty-description="暂无货源" />
           <div v-if="workspace.previousSource.reference" class="legacy muted">原有货源：<a v-if="safeLink(workspace.previousSource.reference)" :href="safeLink(workspace.previousSource.reference) || ''" target="_blank" rel="noopener noreferrer">{{ workspace.previousSource.reference }}</a><span v-else>{{ workspace.previousSource.reference }}</span>
             <NButton v-if="can('candidate.source') && safeLink(workspace.previousSource.reference)" text type="primary" @click="importPreviousSource">加入货源</NButton>
           </div>
         </section>
       </div>
-      <section class="panel">
+      <section class="panel list-panel matches-panel">
         <div class="panel-title"><strong>SKU 对应</strong><span class="muted">{{ workspace.matches.length }} 项</span></div>
-        <DataTable :columns="matchColumns" :data="workspace.matches" :scroll-x="1000" :row-key="row => (row as SkuMatch).matchId" show-header-when-empty empty-description="暂无对应关系" />
+        <DataTable :columns="matchColumns" :data="workspace.matches" :scroll-x="1000" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
       </section>
     </template>
     <div v-else-if="loading" class="panel muted">加载中</div>
@@ -276,19 +282,27 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 </template>
 
 <style scoped>
-.sourcing-page { display: flex; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.sourcing-page { display: flex; height: 100%; min-height: 0; flex-direction: column; gap: var(--space-4); min-width: 0; }
+.sourcing-page--embedded { flex: 1; padding: 0; }
 .page-heading, .panel-title, .overview { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: var(--space-4); min-width: 0; }
+.list-panel { display: flex; min-height: 0; flex-direction: column; }
+.matches-panel { flex: 2 1 40%; }
 .overview { justify-content: flex-start; }
 .overview__actions { margin-left: auto; }
-.sourcing-grid { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: var(--space-4); }
+.sourcing-grid { display: grid; min-height: 0; flex: 3 1 60%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: var(--space-4); }
+.page-heading, .overview, .panel-title { flex-shrink: 0; }
 .panel-title { margin-bottom: var(--space-3); }
 .muted { color: var(--text-secondary); font-size: var(--font-size-secondary); }
-.legacy { margin-top: var(--space-3); overflow-wrap: anywhere; }
-.sku-gallery { margin-top: var(--space-4); }
-.sku-gallery__images { display: flex; flex-wrap: wrap; gap: var(--space-2); margin-top: var(--space-2); }
+.legacy { max-height: 68px; flex-shrink: 0; margin-top: var(--space-3); overflow: auto; overflow-wrap: anywhere; }
+.sku-gallery { flex-shrink: 0; margin-top: var(--space-3); }
+.sku-gallery__images { display: flex; gap: var(--space-2); margin-top: var(--space-2); overflow-x: auto; }
 .error { color: var(--color-error, #d03050); }
 :deep(.sku-cell) { display: flex; align-items: center; gap: var(--space-2); }
-@media (max-width: 1500px) { .sourcing-grid { grid-template-columns: 1fr; } }
 @media (max-width: 1000px) { .overview { flex-wrap: wrap; } }
+@media (max-width: 700px) {
+  .sourcing-page { height: auto; min-height: 100%; }
+  .sourcing-grid { flex: none; grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(260px, 1fr)); }
+  .matches-panel { height: 280px; flex: none; }
+}
 </style>

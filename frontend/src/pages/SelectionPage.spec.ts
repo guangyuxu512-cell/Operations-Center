@@ -24,6 +24,20 @@ const calls = vi.hoisted(() => ({
 }))
 
 vi.mock('vue-router', () => ({ useRouter: () => ({ push: calls.routerPush }) }))
+vi.mock('@/features/sourcing/SourcingPage.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return { default: defineComponent({
+    name: 'SourcingPageStub',
+    props: ['candidateId', 'embedded', 'initialPermissions', 'initialCapabilities'],
+    emits: ['candidate-update'],
+    setup(props, { emit }) {
+      return () => h('button', { 'data-test': 'update-source', onClick: () => emit('candidate-update', {
+        candidateId: props.candidateId, productId: '123', categoryPath: [], groupId: 'g1',
+        sourceStatus: 'pending', sourcing: { offerCount: 1, selectedCount: 0 },
+      }) }, '模拟更新')
+    },
+  }) }
+})
 
 vi.mock('@/api', () => ({
   api: {
@@ -161,7 +175,33 @@ it('新建分组弹窗保存时调用接口并关闭', async () => {
   await flushPromises()
   expect(calls.createGroup).toHaveBeenCalledOnce()
   expect(calls.createGroup).toHaveBeenCalledWith('厨房好物')
-  expect(wrapper.findAllComponents(NModal)[0]?.props('show')).toBe(false)
+  expect(wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '新建分组')?.props('show')).toBe(false)
+  wrapper.unmount()
+})
+
+it('货源匹配在弹窗中更新当前行，关闭后不重新加载候选列表', async () => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.read', canGrant: true }] })
+  calls.groups.mockResolvedValue({ groups: [{ groupId: 'g1', name: '找货源', purpose: 'sourcing', productCount: 1 }] })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
+    groupId: 'g1', sourceStatus: 'pending' }], total: 1 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenCalledTimes(1)
+  await wrapper.findAll('button').find(button => button.text() === '货源匹配')!.trigger('click')
+  await flushPromises()
+  const sourcing = wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '货源匹配')!
+  expect(sourcing.props('show')).toBe(true)
+  expect(document.querySelector<HTMLButtonElement>('[data-test="update-source"]')).not.toBeNull()
+  document.querySelector<HTMLButtonElement>('[data-test="update-source"]')!.click()
+  await flushPromises()
+  expect(wrapper.text()).toContain('匹配中')
+  sourcing.vm.$emit('update:show', false)
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenCalledTimes(1)
+  expect(calls.routerPush).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
