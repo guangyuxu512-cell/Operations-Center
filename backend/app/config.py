@@ -30,6 +30,7 @@ class Settings:
     native_collector_enabled: bool = False
     product_library_origin: str | None = None
     product_library_token_file: Path | None = field(default=None, repr=False)
+    product_library_write_token_file: Path | None = field(default=None, repr=False)
 
 
 def settings_from_environment() -> Settings:
@@ -65,4 +66,5 @@ def settings_from_environment() -> Settings:
         native_collector_enabled=os.environ.get("OPS_NATIVE_COLLECTOR_ENABLED") == "1",
         product_library_origin=os.environ.get("OPS_PRODUCT_LIBRARY_ORIGIN", "https://pdc.mysiyuai.top"),
         product_library_token_file=Path(os.environ.get("OPS_PRODUCT_LIBRARY_TOKEN_FILE", str(state / 'product-library-read.token'))),
+        product_library_write_token_file=Path(os.environ.get('OPS_PRODUCT_LIBRARY_WRITE_TOKEN_FILE', str(state / 'product-library-write.token'))),
     )

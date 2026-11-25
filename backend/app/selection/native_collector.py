@@ -96,7 +96,8 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
     row = service.session.get(CapturedProduct, candidate.id)
     if row is None:
         raise DomainError(404, '该商品还没有采集资料')
-    return {'candidateId':candidate.id, 'capturedAt':row.captured_at, 'product':row.payload}
+    return {'candidateId':candidate.id, 'capturedAt':row.captured_at,
+            'captureVersion':row.payload_sha256, 'product':row.payload}
 
 
 def windows(service: SelectionService, principal: Principal):

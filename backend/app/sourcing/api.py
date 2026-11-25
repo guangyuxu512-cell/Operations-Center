@@ -7,6 +7,8 @@ from app.security.access import require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
 from app.sourcing import service
+from app.sourcing.ai_draft import DraftInput, read as read_ai_draft, save as save_ai_draft
+from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
 from app.sourcing.product_library import image as product_image
 from app.selection.service import DomainError
@@ -14,6 +16,24 @@ from app.selection.service import DomainError
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['sourcing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
+
+
+@router.get('/ai-draft')
+def get_ai_draft(candidate_id: UUID, svc: Service, principal: Reader):
+    if not principal.has('collection.read'):
+        raise DomainError(403, '需要采集结果读取权限')
+    return read_ai_draft(svc, principal, str(candidate_id))
+
+
+@router.put('/ai-draft')
+def put_ai_draft(candidate_id: UUID, body: DraftInput, svc: Service, principal: Writer):
+    return save_ai_draft(svc, principal, str(candidate_id), body)
+
+
+@router.post('/transfer')
+async def transfer(candidate_id: UUID, body: TransferInput, request: Request, svc: Service, principal: Writer):
+    return await transfer_product(svc, principal, str(candidate_id), body, request.app.state.settings,
+                                  getattr(request.app.state, 'product_library_transport', None))
 
 
 @router.get('')

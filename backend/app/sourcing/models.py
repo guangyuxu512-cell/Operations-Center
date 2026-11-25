@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from sqlalchemy import (Boolean, CheckConstraint, ForeignKey, ForeignKeyConstraint, Index,
+from sqlalchemy import (JSON, Boolean, CheckConstraint, ForeignKey, ForeignKeyConstraint, Index,
                         Integer, Numeric, String, UniqueConstraint, text)
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -48,4 +48,46 @@ class SourceMatch(Base):
     price_recorded_at: Mapped[int | None] = mapped_column(Integer)
     selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SourcingDraft(Base):
+    """AI decisions are separate from the immutable original collection receipt."""
+    __tablename__ = 'ops_sourcing_drafts'
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SourcingJob(Base):
+    """One image search or one supplier detail read by a local account worker."""
+    __tablename__ = 'ops_sourcing_jobs'
+    __table_args__ = (Index('uq_ops_sourcing_worker_slot', 'worker_token_id', 'worker_slot', unique=True,
+        sqlite_where=text("state = 'running'"), postgresql_where=text("state = 'running'")),)
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), nullable=False, index=True)
+    capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    operation: Mapped[str] = mapped_column(String(16), nullable=False)
+    offer_id: Mapped[str | None] = mapped_column(String(30))
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    worker_token_id: Mapped[str | None] = mapped_column(String(32))
+    worker_slot: Mapped[str | None] = mapped_column(String(36))
+    lease_id: Mapped[str | None] = mapped_column(String(36))
+    lease_until: Mapped[int | None] = mapped_column(Integer)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    result: Mapped[dict | None] = mapped_column(JSON)
+    result_sha256: Mapped[str | None] = mapped_column(String(64))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SourcingTransfer(Base):
+    __tablename__ = 'ops_sourcing_transfers'
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    draft_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    group_id: Mapped[str | None] = mapped_column(String(36))
+    product_id: Mapped[str | None] = mapped_column(String(160))
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)

@@ -35,6 +35,7 @@ PERMISSIONS = {
     "collection.read": "查看采集结果",
     "collection.submit": "提交待采集商品",
     "collection.worker": "接收采集任务并回传结果",
+    "sourcing.worker": "接收 1688 货源任务并回传结果",
     "token.read": "查看自己发放的 Token",
     "token.create": "发放不超过自身权限的 Token",
     "token.update": "修改自己发放的 Token",
