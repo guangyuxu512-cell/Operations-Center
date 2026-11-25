@@ -24,7 +24,7 @@ _TASK_STATES = {'queued', 'running', 'completed', 'attention'}
 def _read(row):
     return {'id': row.id, 'candidateId': row.candidate_id, 'taskId': row.collector_task_id,
             'state': row.state, 'itemStatus': row.item_status, 'productLibraryId': row.product_library_id,
-            'errorCode': row.error_code, 'message': row.message, 'browserId': row.browser_id,
+            'errorCode': row.error_code, 'message': row.message, 'relayMode': row.relay_mode, 'browserId': row.browser_id,
             'browserName': row.browser_name, 'updatedAt': row.updated_at}
 
 
@@ -103,6 +103,27 @@ def _apply(row: CollectionSubmission, value, product_id: str):
     row.error_code, row.updated_at = None, int(time.time())
 
 
+async def _new_task_mode(settings: Settings, browser_id, group_id, transport):
+    if not settings.collector_dispatch_token:
+        if browser_id or group_id:
+            raise DomainError(503, '采集多窗口调度尚未启用')
+        return 'legacy'
+    if browser_id or group_id or not settings.collector_submit_token:
+        return 'dispatch'
+
+    # Preserve the old single-window entry point only until a new plugin has
+    # registered a heartbeat. Once upgraded, offline windows must never cause
+    # silent fallback to a different browser or target group.
+    result = await _request(settings, 'GET', '/dispatch/workers', mode='dispatch', transport=transport)
+    if not isinstance(result, dict) or not isinstance(result.get('items'), list):
+        raise DomainError(503, '采集窗口状态无效')
+    for item in result['items']:
+        if (not isinstance(item, dict) or 'lastSeen' not in item
+                or (item['lastSeen'] is not None and type(item['lastSeen']) is not int)):
+            raise DomainError(503, '采集窗口状态无效')
+    return 'dispatch' if any(item['lastSeen'] is not None for item in result['items']) else 'legacy'
+
+
 async def submit(service: SelectionService, principal: Principal, candidate_id: str,
                  settings: Settings, *, browser_id=None, group_id=None, transport=None):
     if not settings.collector_enabled:
@@ -113,9 +134,7 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
     session = service.session
     row = session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
     if row is None:
-        mode = 'dispatch' if settings.collector_dispatch_token else 'legacy'
-        if mode == 'legacy' and (browser_id or group_id):
-            raise DomainError(503, '采集多窗口调度尚未启用')
+        mode = await _new_task_mode(settings, browser_id, group_id, transport)
         now = int(time.time())
         row = CollectionSubmission(id=str(uuid4()), candidate_id=candidate.id, state='submitting',
                                    relay_mode=mode, requested_browser_id=browser_id, requested_group_id=group_id,
