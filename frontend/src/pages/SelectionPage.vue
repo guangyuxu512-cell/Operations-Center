@@ -4,22 +4,23 @@ import {
   NButton, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
-import { useRouter } from 'vue-router'
 
 import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import { collectionLabels } from '@/features/collection/status'
+import SourcingPage from '@/features/sourcing/SourcingPage.vue'
 import StrategyDialog from './StrategyDialog.vue'
 
 const message = useMessage()
-const router = useRouter()
 const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', label: '选品策略' }, { key: 'runs', label: '获取记录' }]
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
 const groupId = ref<string | null>(null)
 const candidates = ref<Candidate[]>([])
 const selectedKeys = ref<DataTableRowKey[]>([])
+const sourcingDialog = ref(false)
+const sourcingCandidateId = ref<string | null>(null)
 const total = ref(0)
 const page = ref(1)
 const pageSize = 20
@@ -131,7 +132,7 @@ const columns: DataTableColumns<Candidate> = [
         : row.sourceStatus === 'approved' ? '已确认（旧）' : row.sourceStatus === 'rejected' ? '不符合' : '未匹配'}` },
   { title: '操作', key: 'actions', width: 230, render: row => h(NSpace, { size: 8 }, { default: () => [
     can('candidate.read') ? h(NButton, { text: true, type: 'primary',
-      onClick: () => router.push(`/selection/candidates/${encodeURIComponent(row.candidateId)}/sourcing`) },
+      onClick: () => { sourcingCandidateId.value = row.candidateId; sourcingDialog.value = true } },
       { default: () => '货源匹配' }) : null,
     can('collection.submit') && capabilities.value.collector
       && !row.collection?.taskId
@@ -446,6 +447,10 @@ async function submitMove() {
 const collectingIds = ref(new Set<string>())
 const collectionDialog = ref(false)
 const collectionResult = ref<CollectionStatus | null>(null)
+function updateSourcingCandidate(candidate: Candidate) {
+  const index = candidates.value.findIndex(row => row.candidateId === candidate.candidateId)
+  if (index >= 0) candidates.value[index] = candidate
+}
 async function collectCandidate(candidate: Candidate) {
   if (collectingIds.value.has(candidate.candidateId)) return
   collectingIds.value = new Set(collectingIds.value).add(candidate.candidateId)
@@ -601,7 +606,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
 
 <template>
   <div class="page-container selection-page">
-    <ContextSwitchBar label="选品切换" appearance="framed" :items="tabs" :active-key="activeTab" @select="activeTab = $event" />
+    <ContextSwitchBar class="selection-tabs" label="选品切换" appearance="framed" :items="tabs" :active-key="activeTab" @select="activeTab = $event" />
     <template v-if="activeTab === 'candidates'">
       <section class="toolbar">
         <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
@@ -626,7 +631,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <section class="results">
         <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
-          show-header-when-empty empty-description="今日暂无候选商品"
+          viewport="fill" show-header-when-empty empty-description="今日暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />
         <div class="pagination">
           <span>共 {{ total }} 条</span>
@@ -637,13 +642,17 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
     <section v-else-if="activeTab === 'strategies'" class="results">
       <div class="result-actions"><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
       <DataTable :columns="strategyColumns" :data="strategies" :loading="strategyLoading" :error="strategyError"
-        show-header-when-empty empty-description="暂无选品策略" @retry="loadStrategies" />
+        viewport="fill" show-header-when-empty empty-description="暂无选品策略" @retry="loadStrategies" />
     </section>
     <section v-else class="results">
       <DataTable :columns="runColumns" :data="runs" :loading="runsLoading" :error="runsError"
-        show-header-when-empty empty-description="暂无获取记录" @retry="loadRuns" />
+        viewport="fill" show-header-when-empty empty-description="暂无获取记录" @retry="loadRuns" />
     </section>
 
+    <NModal v-model:show="sourcingDialog" preset="card" title="货源匹配" class="sourcing-modal">
+      <SourcingPage v-if="sourcingDialog && sourcingCandidateId" :candidate-id="sourcingCandidateId" embedded
+        :initial-permissions="[...permissions]" :initial-capabilities="capabilities" @candidate-update="updateSourcingCandidate" />
+    </NModal>
     <NModal v-model:show="groupDialog" preset="dialog" :title="editingGroup ? '重命名' : '新建分组'">
       <NInput v-model:value="groupName" maxlength="100" placeholder="分组名称" />
       <template #action>
@@ -687,7 +696,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </div>
       <div class="detail-table">
         <DataTable :columns="itemColumns" :data="detail?.items ?? []" :row-key="row => row.productId"
-          :checked-row-keys="selectedItemKeys" :scroll-x="900" show-header-when-empty empty-description="暂无商品"
+          :checked-row-keys="selectedItemKeys" :scroll-x="900" viewport="fill" show-header-when-empty empty-description="暂无商品"
           @update:checked-row-keys="selectedItemKeys = $event" />
       </div>
     </NModal>
@@ -700,6 +709,9 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
 
 <style scoped>
 .selection-page { height: 100%; min-height: 0; }
+.selection-tabs, .toolbar { flex: 0 0 auto; }
+:global(.sourcing-modal) { display: flex; width: min(1500px, 96vw); height: min(900px, 94vh); flex-direction: column; }
+:global(.sourcing-modal > .n-card-content) { display: flex; min-height: 0; flex: 1; flex-direction: column; overflow: hidden; }
 .toolbar {
   display: flex;
   flex-wrap: wrap;
@@ -722,10 +734,11 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
   border-radius: var(--radius-card);
   background: var(--bg-surface);
 }
-.pagination { display: flex; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
-.result-actions { display: flex; justify-content: flex-end; padding-bottom: var(--space-3); }
+.pagination { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
+.result-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; padding-bottom: var(--space-3); }
 .detail-modal { width: min(900px, 95vw); }
-.detail-table { max-height: 65vh; overflow: auto; }
+.detail-table { display: flex; height: min(65vh, 560px); min-height: 0; flex-direction: column; }
 .detail-period { color: var(--text-secondary); margin-bottom: var(--space-2); }
 .detail-error { color: var(--text-secondary); margin-bottom: var(--space-2); }
+@media (max-width: 700px) { :global(.sourcing-modal > .n-card-content) { overflow: auto; } }
 </style>

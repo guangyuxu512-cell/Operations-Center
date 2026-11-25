@@ -24,9 +24,9 @@ const product = { productLibraryId: 'manual:12345678', title: '收纳盒', image
   { skuId: 'sku-1', name: '白色两只装', price: '20.00', imageUrl: 'https://example.test/a.jpg', imageIndex: null },
   { skuId: 'sku-2', name: '黑色两只装', price: null, imageUrl: null, imageIndex: null },
 ], skuImages: [{ imageUrl: 'https://example.test/a.jpg', imageIndex: null }] }
-function mountPage() {
+function mountPage(props = {}) {
   const App = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NDialogProvider, null, {
-    default: () => h(NMessageProvider, null, { default: () => h(SourcingPage) }),
+    default: () => h(NMessageProvider, null, { default: () => h(SourcingPage, props) }),
   }) }) })
   return mount(App, { attachTo: document.body })
 }
@@ -40,6 +40,19 @@ beforeEach(() => {
   calls.product.mockResolvedValue({ state: 'available', product: structuredClone(product) })
   calls.addOffer.mockResolvedValue(source)
   calls.addMatch.mockResolvedValue({})
+})
+
+it('弹窗复用父页面的权限和能力，不重复读取', async () => {
+  const wrapper = mountPage({ embedded: true, candidateId: 'candidate-1',
+    initialPermissions: ['candidate.read', 'candidate.source', 'collection.read'],
+    initialCapabilities: { selectionExecution: false, centralSchedule: false, collector: true } })
+  await flushPromises()
+  expect(calls.permissions).not.toHaveBeenCalled()
+  expect(calls.capabilities).not.toHaveBeenCalled()
+  expect(calls.workspace).toHaveBeenCalledExactlyOnceWith('candidate-1')
+  expect(calls.product).toHaveBeenCalledExactlyOnceWith('candidate-1')
+  expect(wrapper.text()).not.toContain('返回候选池')
+  wrapper.unmount()
 })
 
 it('为具体 SKU 保存货源规格，价格和数量', async () => {
