@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
 from app.selection.models import Candidate, CollectionSubmission, Group, SelectionBasicItem, SelectionItem, Strategy
+from app.selection.candidate_context import contexts_for_items, legacy_contexts
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
 
@@ -81,7 +82,7 @@ class SelectionService:
         self.session = session
         self.repo = Repository(session)
 
-    def candidate_views(self, rows: list[Candidate]) -> list[dict]:
+    def candidate_views(self, rows: list[Candidate], principal: Principal) -> list[dict]:
         """Join already-authorized candidates to existing selection results in batches."""
         if not rows:
             return []
@@ -123,10 +124,38 @@ class SelectionService:
                                                               .where(previous.c.position == 1)):
                     overviews[product_id]['basicState'] = 'success'
                     overviews[product_id]['basicData'] = basic_summary(data)
-        return [candidate_read(row, overviews.get(row.product_id)) for row in rows]
+        historical = legacy_contexts(self.session, rows)
+        collections = {}
+        if principal.has('collection.read'):
+            collections = {row.candidate_id: row for row in self.session.scalars(select(CollectionSubmission).where(
+                CollectionSubmission.candidate_id.in_([candidate.id for candidate in rows]))).all()}
+        output = []
+        for row in rows:
+            overview = dict(overviews.get(row.product_id) or {
+                'imageUrl': None, 'basicState': 'not_requested', 'basicData': None, 'basicErrorCode': None,
+            })
+            overview['selectionContext'] = row.selection_context or historical.get(row.id)
+            collection = collections.get(row.id)
+            overview['collection'] = ({'candidateId': collection.candidate_id, 'state': collection.state, 'itemStatus': collection.item_status,
+                'taskId': collection.collector_task_id, 'productLibraryId': collection.product_library_id,
+                'errorCode': collection.error_code, 'updatedAt': collection.updated_at} if collection else None)
+            output.append(candidate_read(row, overview))
+        return output
 
-    def candidate_view(self, row: Candidate) -> dict:
-        return self.candidate_views([row])[0]
+    def candidate_view(self, row: Candidate, principal: Principal) -> dict:
+        return self.candidate_views([row], principal)[0]
+
+    def selected_context(self, principal: Principal, product_id: str, run_id: str) -> dict:
+        if not principal.has('selection.read') or principal.groups is not None:
+            raise DomainError(403, '需要选品结果读取权限')
+        item = self.session.scalar(select(SelectionItem).where(
+            SelectionItem.run_id == run_id, SelectionItem.product_id == product_id))
+        if item is None:
+            raise DomainError(422, '该商品不在指定选品结果中')
+        context = contexts_for_items(self.session, [item], source='selected').get(item.id)
+        if context is None:
+            raise DomainError(422, '该选品记录的筛选条件不可用')
+        return context
 
     def commit(self):
         try:
@@ -188,17 +217,26 @@ class SelectionService:
             start = int(datetime.combine(local_today, time.min, zone).astimezone(UTC).timestamp())
             end = int(datetime.combine(local_today + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
         rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit)
-        return {"items": self.candidate_views(rows), "total": total, "offset": offset, "limit": limit}
+        return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):
         group = self.group(principal, str(body.group_id))
         now = int(clock.time())
         row = Candidate(id=str(uuid4()), platform=body.platform, product_id=body.product_id,
                         category_path=body.category_path, group_id=group.id, source_status="pending",
+                        selection_context=(self.selected_context(principal, body.product_id, str(body.selection_run_id))
+                                           if body.selection_run_id else None),
                         selected_at=now, updated_at=now)
         self.session.add(row)
         self.commit()
-        return self.candidate_view(row)
+        return self.candidate_view(row, principal)
+
+    def set_candidate_selection(self, principal: Principal, candidate_id: str, run_id: str):
+        row = self.candidate(principal, candidate_id, lock=True)
+        row.selection_context = self.selected_context(principal, row.product_id, run_id)
+        row.updated_at = int(clock.time())
+        self.commit()
+        return self.candidate_view(row, principal)
 
     def delete_candidate(self, principal: Principal, candidate_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
@@ -221,7 +259,7 @@ class SelectionService:
         row.source_note = body.note
         row.updated_at = int(clock.time())
         self.commit()
-        return self.candidate_view(row)
+        return self.candidate_view(row, principal)
 
     def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
@@ -229,7 +267,7 @@ class SelectionService:
         row.group_id = target.id
         row.updated_at = int(clock.time())
         self.commit()
-        return self.candidate_view(row)
+        return self.candidate_view(row, principal)
 
     @staticmethod
     def allow_strategies(principal: Principal):

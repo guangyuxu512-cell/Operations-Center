@@ -37,8 +37,10 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 ## 候选商品与采集
 
 - AI 可通过 `GET /api/v1/groups` 查询「待采集」分组 ID，然后用 `POST /api/v1/candidates` 指定 `productId`、`groupId` 和可选 `categoryPath` 直接保存；货源状态初始为 `pending`。
+- 从选品结果加入候选时，可在创建请求中传 `selectionRunId`；服务核对商品属于该次结果并保存该次品牌、筛选价格、周期与实际日期。此操作需要 `candidate.write` 和 `selection.read` 权限。已有候选可用 `PATCH /api/v1/candidates/{candidateId}/selection` 指定 `selectionRunId`。未显式关联的历史候选仅在存在唯一先前榜单记录时显示“历史匹配”，有歧义则不猜测。
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。
 - 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，该接口仍要求商品位于「待采集」分组并具有 `collection.submit` 权限；保存或移动商品不会自动采集。重复商品仍保持去重，可查询已有候选后移动分组。
+- 具有 `collection.read` 权限时，候选列表可显示已有的采集状态；确认入库且采集服务返回商品库 ID 后，可打开商品库详情。商品资料仍由商品库保存。
 
 ## 检查
 

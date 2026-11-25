@@ -18,6 +18,35 @@ def test_migration_revision_ids_fit_postgresql_alembic_column():
     assert all(len(revision.revision) <= 32 for revision in ScriptDirectory.from_config(config).walk_revisions())
 
 
+def test_candidate_context_migration_preserves_existing_rows_and_protects_new_context(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0007_selection_multishop')
+    engine = create_engine(url)
+    with engine.begin() as connection:
+        group_id = connection.scalar(text("SELECT id FROM ops_groups WHERE purpose='sourcing'"))
+        connection.execute(text("INSERT INTO ops_candidates "
+            "(id,platform,product_id,category_path,group_id,source_status,selected_at,updated_at) "
+            "VALUES ('candidate','douyin','12345','[]',:group_id,'pending',1,1)"), {'group_id':group_id})
+    command.upgrade(config, 'head')
+    with engine.connect() as connection:
+        assert connection.execute(text('SELECT product_id,selection_context FROM ops_candidates')).one() == ('12345', None)
+    with engine.begin() as connection:
+        connection.execute(text("UPDATE ops_candidates SET selection_context=:value"), {'value':'{"period":"7d"}'})
+    with pytest.raises(RuntimeError, match='must be preserved'):
+        command.downgrade(config, '0007_selection_multishop')
+    with engine.begin() as connection:
+        connection.execute(text('UPDATE ops_candidates SET selection_context=NULL'))
+    command.downgrade(config, '0007_selection_multishop')
+    with engine.connect() as connection:
+        assert connection.scalar(text('SELECT product_id FROM ops_candidates')) == '12345'
+    engine.dispose()
+
+
 def test_upgrade_preserves_history_and_permits_parallel_stores(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     url = f"sqlite+pysqlite:///{(tmp_path / 'operations.sqlite').as_posix()}"
@@ -104,9 +133,16 @@ def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, mon
         connection.execute(text("INSERT INTO ops_selection_dispatches "
             "(id,device_id,local_shop_id,platform_shop_id,operation,request,state,created_at,updated_at) "
             "VALUES (:id,'device','local','shop','categories','{}','success',1,1)"), {'id':str(uuid4())})
+        group_id = connection.scalar(text("SELECT id FROM ops_groups WHERE purpose='sourcing'"))
+        connection.execute(text("INSERT INTO ops_candidates "
+            "(id,platform,product_id,category_path,group_id,source_status,selected_at,updated_at) "
+            "VALUES ('legacy-candidate','douyin','12345','[]',:group_id,'pending',1,1)"), {'group_id':group_id})
     command.upgrade(config, 'head')
     with engine.begin() as connection:
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
+        assert connection.execute(text('SELECT product_id,selection_context FROM ops_candidates')).one() == ('12345', None)
+        connection.execute(text('UPDATE ops_candidates SET selection_context=CAST(:value AS JSON)'),
+                           {'value':'{"period":"7d"}'})
         direct_id = str(uuid4())
         connection.execute(text("INSERT INTO ops_selection_runs "
             "(id,submission_key,strategy_id,strategy_version,conditions,state,created_at,updated_at) "
@@ -119,6 +155,10 @@ def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, mon
         connection.execute(text("INSERT INTO ops_selection_basic_items "
             "(id,request_id,product_id,state,from_cache,created_at,updated_at) "
             "VALUES (:id,:request,'123','pending',false,1,1)"), {'id':str(uuid4()),'request':request_id})
+    with pytest.raises(RuntimeError, match='must be preserved'):
+        command.downgrade(config, '0007_selection_multishop')
+    with engine.begin() as connection:
+        connection.execute(text('UPDATE ops_candidates SET selection_context=NULL'))
     with engine.connect() as connection:
         transaction = connection.begin()
         with pytest.raises(IntegrityError):

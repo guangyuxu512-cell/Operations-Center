@@ -15,6 +15,19 @@ export interface Candidate {
   basicState?: 'not_requested' | 'pending' | 'success' | 'failed'
   basicData?: Record<string, unknown> | null
   basicErrorCode?: string | null
+  selectionContext?: SelectionContext | null
+  collection?: CollectionStatus | null
+}
+
+export interface SelectionContext {
+  selectionRunId: string
+  period: 'realtime' | '1d' | '7d' | '30d'
+  brand: 'all' | 'known' | 'unknown'
+  priceMode: 'all' | 'custom'
+  priceAbove: string | null
+  priceBelow: string | null
+  actualDateRange: { beginDate: string; endDate: string } | null
+  source: 'selected' | 'historical_match'
 }
 
 export interface CandidatePage {
@@ -110,6 +123,7 @@ export interface CollectionStatus {
   state: string
   itemStatus: string | null
   productLibraryId: string | null
+  updatedAt?: number
 }
 
 export class ApiError extends Error {

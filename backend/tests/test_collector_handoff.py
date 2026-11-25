@@ -1,4 +1,6 @@
+import asyncio
 import secrets
+import time
 from uuid import uuid4
 
 import httpx
@@ -8,7 +10,10 @@ from sqlalchemy import select
 
 from app.config import Settings
 from app.main import create_app
+from app.security.scoped_tokens import MASTER
+from app.selection.collector import status as collection_status
 from app.selection.models import CollectionSubmission
+from app.selection.service import SelectionService
 
 
 @pytest.mark.parametrize(('initial_group', 'source_status'), [
@@ -90,3 +95,44 @@ def test_group_restricted_token_cannot_submit_another_groups_candidate(tmp_path)
         result = client.post(f"/api/v1/candidates/{candidate['candidateId']}/collection",
                              headers={'Authorization': 'Bearer ' + token})
         assert result.status_code == 404
+
+
+def test_slow_status_response_cannot_overwrite_confirmed_completion(tmp_path):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+        state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
+        local_schema=True, collector_enabled=True, collector_origin='https://collector.test',
+        collector_submit_token='synthetic-token')
+    app = create_app(settings)
+    headers = {'Authorization':'Bearer '+settings.admin_token}
+    with TestClient(app) as client:
+        group_id = client.get('/api/v1/groups', headers=headers).json()['groups'][0]['groupId']
+        candidate = client.post('/api/v1/candidates', headers=headers,
+                                json={'productId':'123456789', 'groupId':group_id}).json()
+        row_id, task_id, now = str(uuid4()), uuid4().hex, int(time.time())
+        with app.state.database.sessions.begin() as session:
+            session.add(CollectionSubmission(id=row_id, candidate_id=candidate['candidateId'],
+                collector_task_id=task_id, state='running', item_status='collecting', created_at=now, updated_at=now))
+        count = 0
+
+        async def collector(_request):
+            nonlocal count
+            count += 1
+            first = count == 1
+            if first:
+                await asyncio.sleep(0.05)
+            return httpx.Response(200, json={'taskId':task_id, 'requestId':'ops-'+row_id,
+                'status':'running' if first else 'completed',
+                'items':[{'productId':'123456789', 'status':'collecting' if first else 'saved',
+                          'cloudProductId':'' if first else 'manual:12345678'}]})
+
+        async def check():
+            with app.state.database.sessions() as first, app.state.database.sessions() as second:
+                return await asyncio.gather(
+                    collection_status(SelectionService(first), MASTER, candidate['candidateId'], settings,
+                                      transport=httpx.MockTransport(collector)),
+                    collection_status(SelectionService(second), MASTER, candidate['candidateId'], settings,
+                                      transport=httpx.MockTransport(collector)))
+        results = asyncio.run(check())
+        assert all(result['state'] == 'completed' and result['itemStatus'] == 'saved' for result in results)
+        with app.state.database.sessions() as session:
+            assert session.scalar(select(CollectionSubmission)).item_status == 'saved'
