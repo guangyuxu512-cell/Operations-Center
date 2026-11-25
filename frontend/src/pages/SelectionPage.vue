@@ -47,6 +47,9 @@ const candidateBasicSubmitting = ref(false)
 let candidateBasicSubmission: { signature: string; key: string } | null = null
 let candidateRequest = 0
 let candidatePolling = false
+let collectionPolling = false
+let collectionCursor = 0
+const collectionRefreshErrors = ref(new Set<string>())
 let runTimer: number | undefined
 
 const groupOptions = computed(() => [
@@ -57,33 +60,80 @@ const selectedGroup = computed(() => groups.value.find(group => group.groupId ==
 const targetOptions = computed(() => groups.value.map(group => ({ label: group.name, value: group.groupId })))
 const can = (permission: string) => permissions.value.has(permission)
 
+function selectionFilters(row: Candidate) {
+  const context = row.selectionContext
+  if (!context) return '—'
+  const brand = { all: '品牌不限', known: '知名品牌', unknown: '非知名品牌' }[context.brand] ?? '品牌未知'
+  const price = context.priceMode === 'all' ? '价格不限'
+    : context.priceAbove != null && context.priceBelow != null ? `¥${context.priceAbove}–¥${context.priceBelow}` : '价格未知'
+  return `${brand} · ${price}`
+}
+
+function selectionDate(row: Candidate) {
+  const context = row.selectionContext
+  if (!context) return '—'
+  const period = { realtime: '实时', '1d': '近1天', '7d': '近7天', '30d': '近30天' }[context.period] ?? '未知周期'
+  const range = context.actualDateRange
+  const begin = range?.beginDate?.slice(0, 10), end = range?.endDate?.slice(0, 10)
+  const dates = begin && end ? begin === end ? begin : `${begin} 至 ${end}` : '日期未知'
+  const label = `${period} · ${dates}`
+  return context.source === 'historical_match' ? h(NTooltip, {}, {
+    trigger: () => h('span', `${label} · 匹配`),
+    default: () => '按商品和时间唯一匹配历史榜单，原始选品关联未记录',
+  }) : label
+}
+
+function productLibraryUrl(value: string | null | undefined) {
+  if (!value || !/^(?:\d{8,}|[a-z][a-z0-9_-]{1,63}:\d{8,})$/i.test(value)) return null
+  return `https://pdc.mysiyuai.top/#/products?productId=${encodeURIComponent(value)}`
+}
+
+function collectionCell(row: Candidate) {
+  if (!can('collection.read')) return null
+  const collection = row.collection
+  if (!collection) return '未提交'
+  const state = collectionRefreshErrors.value.has(row.candidateId) ? '状态待更新'
+    : collectionLabels[collection.itemStatus ?? ''] ?? collectionLabels[collection.state] ?? collection.state
+  const url = ['saved', 'exists'].includes(collection.itemStatus ?? '') ? productLibraryUrl(collection.productLibraryId) : null
+  return h('div', { style: 'display:flex;align-items:center;gap:8px;white-space:nowrap' }, [
+    h('span', state), url ? h('a', { href: url, target: '_blank', rel: 'noopener noreferrer',
+      style: 'white-space:nowrap' }, '查看商品') : null,
+  ])
+}
+
 const columns: DataTableColumns<Candidate> = [
   { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete')
       && !(can('selection.run') && can('selection.read')), width: 50 },
-  { title: '图片', key: 'imageUrl', width: 76, render: row => renderProductImage(row.imageUrl) },
-  { title: '商品 ID', key: 'productId', minWidth: 220 },
-  { title: '类目', key: 'categoryPath', minWidth: 280,
+  { title: '商品 / 采集状态', key: 'productId', width: 250, render: row => h('div', {
+    style: 'display:flex;align-items:center;gap:8px;white-space:nowrap',
+  }, [
+    renderProductImage(row.imageUrl), h('div', { style: 'display:flex;flex-direction:column;gap:2px' }, [
+      h('span', row.productId), collectionCell(row),
+    ]),
+  ]) },
+  { title: '类目', key: 'categoryPath', width: 190,
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
-  { title: '上架时间', key: 'firstOnShelf', width: 135,
-    render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time : '—' },
-  { title: '差评率', key: 'badCommentRate', width: 100, render: row => formatBadRate(row.basicData) },
-  { title: '基础信息', key: 'basicState', width: 100,
-    render: row => row.basicState === 'failed' ? h(NTooltip, {}, {
+  { title: '筛选条件', key: 'selectionFilters', width: 160, render: row => selectionFilters(row) },
+  { title: '榜单日期', key: 'selectionDate', width: 235, render: row => selectionDate(row) },
+  { title: '上架时间', key: 'firstOnShelf', width: 125,
+    render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time
+      : row.basicState === 'failed' ? h(NTooltip, {}, {
       trigger: () => h('span', '获取失败'),
       default: () => row.basicErrorCode ? errorLabels[row.basicErrorCode] ?? row.basicErrorCode : '获取失败',
-    }) : row.basicState === 'success' ? '已获取' : row.basicState === 'pending' ? '获取中' : '未获取' },
-  { title: '所属分组', key: 'groupId', minWidth: 140,
-    render: row => groups.value.find(group => group.groupId === row.groupId)?.name ?? '—' },
-  { title: '货源', key: 'sourceStatus', width: 120,
-    render: row => row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认' },
-  { title: '操作', key: 'actions', width: 270, render: row => h(NSpace, { size: 12 }, { default: () => [
+    }) : row.basicState === 'pending' ? '获取中' : row.basicState === 'not_requested' ? '未获取' : '—' },
+  { title: '差评率', key: 'badCommentRate', width: 90, render: row => formatBadRate(row.basicData) },
+  { title: '所属分组 / 货源', key: 'groupId', width: 140,
+    render: row => `${groups.value.find(group => group.groupId === row.groupId)?.name ?? '—'} · ${
+      row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认'}` },
+  { title: '操作', key: 'actions', width: 230, render: row => h(NSpace, { size: 8 }, { default: () => [
     can('candidate.source') && row.sourceStatus !== 'approved'
       ? h(NButton, { text: true, type: 'primary', onClick: () => openSource(row) }, { default: () => '确认货源' }) : null,
     can('collection.submit') && capabilities.value.collector
       && groups.value.some(group => group.groupId === row.groupId && group.purpose === 'ready')
+      && !row.collection?.taskId
       ? h(NButton, { text: true, type: 'primary', loading: collectingIds.value.has(row.candidateId),
           onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
-    can('collection.read') ? h(NButton, { text: true, type: 'primary', onClick: () => showCollection(row) },
+    can('collection.read') && row.collection ? h(NButton, { text: true, type: 'primary', onClick: () => showCollection(row) },
       { default: () => '采集状态' }) : null,
     can('candidate.delete') ? h(NPopconfirm, { positiveText: '确认', negativeText: '取消',
       onPositiveClick: () => removeCandidates([row.candidateId]) }, {
@@ -187,6 +237,9 @@ async function loadCandidates(silent = false) {
       return
     }
     candidates.value = result.items
+    const activeIds = new Set(result.items.filter(row => row.collection?.taskId
+      && ['queued', 'running'].includes(row.collection.state)).map(row => row.candidateId))
+    collectionRefreshErrors.value = new Set([...collectionRefreshErrors.value].filter(id => activeIds.has(id)))
     total.value = result.total
   } catch (failure) {
     if (current === candidateRequest) error.value = failure instanceof Error ? failure.message : '加载失败'
@@ -393,19 +446,66 @@ const savingSource = ref(false)
 const collectingIds = ref(new Set<string>())
 const collectionDialog = ref(false)
 const collectionResult = ref<CollectionStatus | null>(null)
-const collectionLabels: Record<string, string> = { submitting: '提交中', queued: '等待采集', running: '采集中',
+const collectionLabels: Record<string, string> = { submitting: '提交待确认', queued: '等待采集', running: '采集中',
+  collecting: '采集中', pending_save: '等待入库', checking: '核对中', creating: '写入商品库',
+  pending_verify: '等待核验', verifying: '核验中',
   completed: '已处理', attention: '需要处理', saved: '已入库', exists: '商品已存在', skipped: '已跳过',
   failed: '采集失败', uncertain: '结果待确认' }
 async function collectCandidate(candidate: Candidate) {
   if (collectingIds.value.has(candidate.candidateId)) return
   collectingIds.value = new Set(collectingIds.value).add(candidate.candidateId)
-  try { collectionResult.value = await api.submitCollection(candidate.candidateId); collectionDialog.value = true }
+  try {
+    collectionResult.value = await api.submitCollection(candidate.candidateId)
+    candidate.collection = collectionResult.value
+    collectionDialog.value = true
+  }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '提交失败') }
   finally { const next = new Set(collectingIds.value); next.delete(candidate.candidateId); collectingIds.value = next }
 }
 async function showCollection(candidate: Candidate) {
-  try { collectionResult.value = await api.collectionStatus(candidate.candidateId); collectionDialog.value = true }
+  try {
+    collectionResult.value = await api.collectionStatus(candidate.candidateId)
+    candidate.collection = collectionResult.value
+    const errors = new Set(collectionRefreshErrors.value)
+    errors.delete(candidate.candidateId)
+    collectionRefreshErrors.value = errors
+    collectionDialog.value = true
+  }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+
+async function refreshCandidateCollections() {
+  if (collectionPolling || !can('collection.read') || !capabilities.value.collector) return
+  const active = candidates.value.filter(candidate => candidate.collection?.taskId
+    && ['queued', 'running'].includes(candidate.collection.state))
+  if (!active.length) return
+  const start = collectionCursor % active.length
+  const batch = Array.from({ length: Math.min(active.length, 5) }, (_, index) => {
+    const candidate = active[(start + index) % active.length]!
+    return { candidateId: candidate.candidateId, taskId: candidate.collection!.taskId }
+  })
+  collectionCursor = (start + batch.length) % active.length
+  const request = candidateRequest
+  collectionPolling = true
+  try {
+    const results = await Promise.allSettled(batch.map(candidate => api.collectionStatus(candidate.candidateId)))
+    if (request !== candidateRequest) return
+    const errors = new Set(collectionRefreshErrors.value)
+    results.forEach((result, index) => {
+      const candidate = batch[index]!
+      const current = candidates.value.find(row => row.candidateId === candidate.candidateId)
+      if (!current || current.collection?.taskId !== candidate.taskId) return
+      if (result.status === 'fulfilled') {
+        const old = current.collection
+        if ((old.updatedAt ?? 0) > (result.value.updatedAt ?? 0)
+            || (old.state === 'completed' && result.value.state !== 'completed')) return
+        current.collection = result.value
+        errors.delete(candidate.candidateId)
+      }
+      else errors.add(candidate.candidateId)
+    })
+    collectionRefreshErrors.value = errors
+  } finally { collectionPolling = false }
 }
 function openSource(candidate: Candidate) {
   sourceCandidate.value = candidate
@@ -505,6 +605,7 @@ onMounted(async () => {
     await Promise.all([loadGroups(), loadCandidates(), api.capabilities().then(value => { capabilities.value = value })])
   } catch (failure) { error.value = failure instanceof Error ? failure.message : '加载失败' }
   runTimer = window.setInterval(() => {
+    if (activeTab.value === 'candidates') void refreshCandidateCollections()
     if (activeTab.value === 'candidates' && !loading.value && !candidatePolling
         && candidates.value.some(candidate => candidate.basicState === 'pending')) {
       candidatePolling = true
@@ -544,7 +645,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         </NSpace>
       </section>
       <section class="results">
-        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error"
+        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
           show-header-when-empty empty-description="今日暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />

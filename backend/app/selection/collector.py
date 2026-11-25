@@ -119,7 +119,18 @@ async def status(service: SelectionService, principal: Principal, candidate_id: 
     if row is None:
         raise DomainError(404, '该商品尚未提交采集')
     if row.collector_task_id and row.state != 'completed':
-        value = await _request(settings, 'GET', '/tasks/' + row.collector_task_id, transport=transport)
+        task_id = row.collector_task_id
+        value = await _request(settings, 'GET', '/tasks/' + task_id, transport=transport)
+        # Another browser may have confirmed completion while this request was
+        # in flight. Refresh under a row lock before applying an older reply.
+        row = service.session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id)
+            .with_for_update().execution_options(populate_existing=True))
+        if row is None:
+            raise DomainError(404, '该商品尚未提交采集')
+        if row.collector_task_id != task_id:
+            raise DomainError(409, '采集任务已变化，请刷新')
+        if row.state == 'completed':
+            return _read(row)
         _apply(row, value, candidate.product_id)
         service.session.commit()
     return _read(row)

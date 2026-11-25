@@ -12,6 +12,7 @@ const calls = vi.hoisted(() => ({
   selectionRun: vi.fn(),
   requestBasic: vi.fn(),
   submitCollection: vi.fn(),
+  collectionStatus: vi.fn(),
   candidates: vi.fn(),
   deleteCandidate: vi.fn(),
   strategies: vi.fn(),
@@ -36,6 +37,7 @@ vi.mock('@/api', () => ({
     selectionRun: calls.selectionRun,
     requestBasic: calls.requestBasic,
     submitCollection: calls.submitCollection,
+    collectionStatus: calls.collectionStatus,
   },
 }))
 
@@ -47,6 +49,7 @@ beforeEach(() => {
   calls.strategies.mockResolvedValue({ items: [] })
   calls.selectionShops.mockResolvedValue({ shops: [] })
   calls.submitCollection.mockResolvedValue({ candidateId: 'c1', state: 'queued' })
+  calls.collectionStatus.mockResolvedValue({ candidateId: 'c1', state: 'queued', taskId: 'task', itemStatus: 'queued' })
   calls.groups.mockResolvedValue({ groups: [] })
   calls.createGroup.mockResolvedValue({})
   calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-1', strategyId: 'strategy-1',
@@ -176,6 +179,68 @@ it('候选池直接显示商品所属分组', async () => {
   await flushPromises()
   expect(wrapper.text()).toContain('找货源')
   wrapper.unmount()
+})
+
+it('显示选品筛选条件、榜单日期和已入库商品入口', async () => {
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'candidate.read', canGrant: true }, { id: 'collection.read', canGrant: true },
+  ] })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
+    groupId: 'g1', sourceStatus: 'pending', selectionContext: { selectionRunId: 'run-1', period: '7d',
+      brand: 'unknown', priceMode: 'custom', priceAbove: '40', priceBelow: '60', source: 'selected',
+      actualDateRange: { beginDate: '2026/11/17 00:00:00', endDate: '2026/11/23 00:00:00' } },
+    collection: { candidateId:'c1', state:'completed', itemStatus:'saved', taskId:'t1', productLibraryId:'manual:12345678' },
+  }, { candidateId: 'c2', productId: '456', categoryPath: [], groupId: 'g1', sourceStatus: 'pending',
+    collection: { candidateId:'c2', state:'attention', itemStatus:'uncertain', taskId:'t2', productLibraryId:'manual:87654321' },
+  }], total:2 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.text()).toContain('非知名品牌 · ¥40–¥60')
+  expect(wrapper.text()).toContain('近7天 · 2026/11/17 至 2026/11/23')
+  expect(wrapper.text()).toContain('已入库')
+  expect(wrapper.text()).toContain('结果待确认')
+  const links = wrapper.findAll('a').filter(link => link.text() === '查看商品')
+  expect(links).toHaveLength(1)
+  expect(links[0]!.attributes('href')).toBe('https://pdc.mysiyuai.top/#/products?productId=manual%3A12345678')
+  wrapper.unmount()
+})
+
+it('自动更新进行中的采集状态，更新失败不冒充最新结果', async () => {
+  let tick: (() => void) | undefined
+  const interval = vi.spyOn(window, 'setInterval').mockImplementation(((callback: TimerHandler, delay?: number) => {
+    if (delay === 5000 && typeof callback === 'function') tick = callback as () => void
+    return 123
+  }) as typeof window.setInterval)
+  const clear = vi.spyOn(window, 'clearInterval').mockImplementation(() => {})
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'candidate.read', canGrant: true }, { id: 'collection.read', canGrant: true },
+  ] })
+  calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: true })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId:'c1', productId:'123', categoryPath:[], groupId:'g1',
+    sourceStatus:'pending', collection:{ candidateId:'c1', state:'running', taskId:'task', itemStatus:'collecting', productLibraryId:null },
+  }], total:1 })
+  calls.collectionStatus.mockRejectedValueOnce(new Error('temporary')).mockResolvedValueOnce({ candidateId:'c1',
+    state:'completed', taskId:'task', itemStatus:'saved', productLibraryId:'manual:12345678' })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(tick).toBeDefined()
+  tick!()
+  await flushPromises()
+  expect(wrapper.text()).toContain('状态待更新')
+  tick!()
+  await flushPromises()
+  expect(wrapper.text()).toContain('已入库')
+  expect(wrapper.findAll('a').some(link => link.text() === '查看商品')).toBe(true)
+  expect(calls.collectionStatus).toHaveBeenCalledTimes(2)
+  wrapper.unmount()
+  interval.mockRestore()
+  clear.mockRestore()
 })
 
 it('待采集分组无需先确认货源，只有显式点击才提交采集', async () => {

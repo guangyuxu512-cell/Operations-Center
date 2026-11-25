@@ -7,7 +7,7 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CategoryQueryInput, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
 from app.selection.execution import categories_result, create_categories, create_direct_run, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
@@ -79,7 +79,13 @@ def create_candidate(body: CandidateCreate, svc: Service,
 @router.get("/candidates/{candidate_id}")
 def candidate(candidate_id: UUID, svc: Service,
               principal: Annotated[Principal, Depends(require_permission("candidate.read"))]):
-    return svc.candidate_view(svc.candidate(principal, str(candidate_id)))
+    return svc.candidate_view(svc.candidate(principal, str(candidate_id)), principal)
+
+
+@router.patch("/candidates/{candidate_id}/selection")
+def set_candidate_selection(candidate_id: UUID, body: CandidateSelection, svc: Service,
+                            principal: Annotated[Principal, Depends(require_permission("candidate.write"))]):
+    return svc.set_candidate_selection(principal, str(candidate_id), str(body.selection_run_id))
 
 
 @router.delete("/candidates/{candidate_id}", status_code=204)

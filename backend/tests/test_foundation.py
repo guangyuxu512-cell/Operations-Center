@@ -12,7 +12,7 @@ from sqlalchemy import create_engine, inspect, select, text
 
 from app.config import Settings
 from app.main import create_app
-from app.selection.models import CollectionSubmission, SelectionBasicItem, SelectionBasicRequest, SelectionItem, SelectionRun
+from app.selection.models import CollectionSubmission, SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
 
 
 @pytest.fixture
@@ -165,6 +165,93 @@ def test_candidate_overview_reuses_existing_rank_and_basic_results(context):
     scoped = {'Authorization': f'Bearer {token}'}
     assert client.get('/api/v1/candidates', headers=scoped).json()['items'] == []
     assert client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=scoped).status_code == 404
+
+
+def add_rank_result(session, product_id, timestamp, *, period='7d', brand='unknown', price_mode='custom'):
+    run_id = str(uuid4())
+    conditions = {'platformShopId': '123', 'industryId': '7', 'categoryIds': ['101'],
+                  'period': period, 'brand': brand, 'priceMode': price_mode}
+    if price_mode == 'custom':
+        conditions.update({'priceAbove': '40', 'priceBelow': '60'})
+    session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), conditions=conditions, state='succeeded',
+                             created_at=timestamp-10, updated_at=timestamp))
+    session.flush()
+    session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id=product_id, rank=1,
+        rank_data={'product_info': {'id': product_id, 'price_bin': 'different-product-price'}},
+        basic_state='not_requested', created_at=timestamp))
+    session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=str(uuid4()), local_shop_id='local',
+        platform_shop_id='123', operation='rank', state='processed', created_at=timestamp-2, updated_at=timestamp,
+        request={'page_no': 1, 'begin_date': '2026/11/17 00:00:00', 'end_date': '2026/11/23 00:00:00'},
+        result={'data': {'data_result': [{'product_info': {'id': product_id}}]}}))
+    return run_id
+
+
+def test_candidate_freezes_real_selection_filters_and_actual_dates(context):
+    client, app, admin, _settings = context
+    group_id = groups(client, admin)['sourcing']
+    now = int(time.time())
+    with app.state.database.sessions.begin() as session:
+        first_run = add_rank_result(session, '12345', now-30)
+        session.add(SelectionDispatch(id=str(uuid4()), run_id=first_run, device_id=str(uuid4()), local_shop_id='local',
+            platform_shop_id='123', operation='rank', state='processed', created_at=now-35, updated_at=now-34,
+            request={'page_no':1, 'begin_date':'2026/11/18 00:00:00', 'end_date':'2026/11/24 00:00:00'},
+            result={'data': {'data_result': []}}))
+    created = client.post('/api/v1/candidates', headers=admin, json={
+        'productId': '12345', 'groupId': group_id, 'selectionRunId': first_run})
+    assert created.status_code == 201
+    candidate = created.json()
+    expected = {'selectionRunId': first_run, 'period': '7d', 'brand': 'unknown', 'priceMode': 'custom',
+        'priceAbove': '40', 'priceBelow': '60', 'source': 'selected',
+        'actualDateRange': {'beginDate':'2026/11/17 00:00:00', 'endDate':'2026/11/23 00:00:00'}}
+    assert candidate['selectionContext'] == expected
+    with app.state.database.sessions.begin() as session:
+        add_rank_result(session, '12345', now+10, period='1d', brand='all', price_mode='all')
+    assert client.get('/api/v1/candidates', headers=admin).json()['items'][0]['selectionContext'] == expected
+    wrong = client.post('/api/v1/candidates', headers=admin, json={
+        'productId': '67890', 'groupId': group_id, 'selectionRunId': first_run})
+    assert wrong.status_code == 422
+
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name':'无选品读取权限', 'permissions':['candidate.write']}).json()['token']
+    forbidden = client.post('/api/v1/candidates', headers={'Authorization':'Bearer '+token}, json={
+        'productId':'12345', 'groupId':group_id, 'selectionRunId':first_run})
+    assert forbidden.status_code == 403
+
+
+def test_historical_context_requires_a_single_prior_match_and_can_be_confirmed(context):
+    client, app, admin, _settings = context
+    group_id = groups(client, admin)['sourcing']
+    now = int(time.time())
+    with app.state.database.sessions.begin() as session:
+        unique_run = add_rank_result(session, '11111', now-40)
+        add_rank_result(session, '22222', now-35)
+        second_run = add_rank_result(session, '22222', now-30, period='1d', brand='all', price_mode='all')
+    unique = client.post('/api/v1/candidates', headers=admin, json={'productId':'11111', 'groupId':group_id}).json()
+    ambiguous = client.post('/api/v1/candidates', headers=admin, json={'productId':'22222', 'groupId':group_id}).json()
+    assert unique['selectionContext']['source'] == 'historical_match'
+    assert unique['selectionContext']['selectionRunId'] == unique_run
+    assert ambiguous['selectionContext'] is None
+    confirmed = client.patch(f"/api/v1/candidates/{ambiguous['candidateId']}/selection", headers=admin,
+                             json={'selectionRunId':second_run})
+    assert confirmed.status_code == 200 and confirmed.json()['selectionContext']['source'] == 'selected'
+    assert confirmed.json()['selectionContext']['period'] == '1d'
+
+
+def test_candidate_collection_summary_respects_collection_read_permission(context):
+    client, app, admin, _settings = context
+    group_id = groups(client, admin)['sourcing']
+    candidate = client.post('/api/v1/candidates', headers=admin, json={'productId':'11111', 'groupId':group_id}).json()
+    now = int(time.time())
+    with app.state.database.sessions.begin() as session:
+        session.add(CollectionSubmission(id=str(uuid4()), candidate_id=candidate['candidateId'], state='completed',
+            item_status='saved', product_library_id='manual:12345678', created_at=now, updated_at=now))
+    response = client.get('/api/v1/candidates', headers=admin).json()['items'][0]
+    assert response['collection']['itemStatus'] == 'saved'
+    assert response['collection']['productLibraryId'] == 'manual:12345678'
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name':'只能读取候选', 'permissions':['candidate.read'], 'groupIds':[group_id]}).json()['token']
+    scoped = client.get('/api/v1/candidates', headers={'Authorization':'Bearer '+token}).json()['items'][0]
+    assert scoped['collection'] is None
 
 
 def test_candidate_overview_preserves_existing_legacy_basic_data(context):

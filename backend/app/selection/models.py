@@ -41,6 +41,7 @@ class Candidate(Base):
     source_status: Mapped[str] = mapped_column(String(16), nullable=False, default="pending")
     source_reference: Mapped[str | None] = mapped_column(String(500))
     source_note: Mapped[str | None] = mapped_column(String(1000))
+    selection_context: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     selected_at: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
