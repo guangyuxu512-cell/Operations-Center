@@ -128,7 +128,18 @@ export interface CollectionStatus {
   browserName?: string | null
   message?: string | null
   errorCode?: string | null
+  relayMode?: string
+  captureAvailable?: boolean
   updatedAt?: number
+}
+
+export interface CapturedProduct {
+  productId: string
+  title: string | null
+  mainImages: string[]
+  detailImages: string[]
+  skus: { skuId: string; image: string | null; specs: { name: string | null; value: string | null }[];
+    price: string; stock: number; priceSource: string }[]
 }
 
 export class ApiError extends Error {
@@ -235,4 +246,5 @@ export const api = {
   categories: (id: string) => request<CategoryQuery>(`/api/v1/selection-categories/${encodeURIComponent(id)}`),
   submitCollection: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`, { method: 'POST' }),
   collectionStatus: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`),
+  collectionCapture: (id: string) => request<{ candidateId: string; capturedAt: number; product: CapturedProduct }>(`/api/v1/candidates/${encodeURIComponent(id)}/capture`),
 }

@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Candidate, CollectionSubmission, Group, SelectionBasicItem, SelectionItem, Strategy
+from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, Strategy
 from app.selection.candidate_context import contexts_for_items, legacy_contexts
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
@@ -126,10 +126,12 @@ class SelectionService:
                     overviews[product_id]['basicState'] = 'success'
                     overviews[product_id]['basicData'] = basic_summary(data)
         historical = legacy_contexts(self.session, rows)
-        collections = {}
+        collections, native_collections = {}, {}
         if principal.has('collection.read'):
             collections = {row.candidate_id: row for row in self.session.scalars(select(CollectionSubmission).where(
                 CollectionSubmission.candidate_id.in_([candidate.id for candidate in rows]))).all()}
+            native_collections = {row.candidate_id: row for row in self.session.scalars(select(NativeCollectionJob).where(
+                NativeCollectionJob.candidate_id.in_([candidate.id for candidate in rows]))).all()}
         row_ids = [row.id for row in rows]
         offer_counts = dict(self.session.execute(select(SourceOffer.candidate_id, func.count(SourceOffer.id))
                             .where(SourceOffer.candidate_id.in_(row_ids)).group_by(SourceOffer.candidate_id)).all())
@@ -148,6 +150,10 @@ class SelectionService:
                 'taskId': collection.collector_task_id, 'productLibraryId': collection.product_library_id,
                 'errorCode': collection.error_code, 'message': collection.message, 'relayMode': collection.relay_mode, 'browserId': collection.browser_id,
                 'browserName': collection.browser_name, 'updatedAt': collection.updated_at} if collection else None)
+            native = native_collections.get(row.id)
+            if native:
+                from app.selection.native_collector import read as read_native
+                overview['collection'] = read_native(native)
             output.append(candidate_read(row, overview))
         return output
 
@@ -249,6 +255,13 @@ class SelectionService:
 
     def delete_candidate(self, principal: Principal, candidate_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
+        native = self.session.scalar(select(NativeCollectionJob).where(
+            NativeCollectionJob.candidate_id == row.id).with_for_update())
+        if native is not None:
+            if native.state != 'completed' or native.item_status not in {'saved', 'skipped', 'failed'}:
+                raise DomainError(409, '采集尚未结束或结果待确认，暂不能删除')
+            self.session.delete(native)
+            self.session.flush()
         submission = self.session.scalar(select(CollectionSubmission).where(
             CollectionSubmission.candidate_id == row.id).with_for_update())
         if submission is not None:

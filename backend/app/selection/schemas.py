@@ -41,6 +41,7 @@ class CandidateMove(Input):
 class CollectionOptions(Input):
     browser_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^[a-f0-9]{32}$', alias='browserId')]
     group_id: UUID | None = Field(default=None, alias='groupId')
+    retry: bool = Field(default=False, strict=True)
 
 
 class CandidateSelection(Input):

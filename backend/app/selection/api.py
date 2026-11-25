@@ -14,6 +14,7 @@ from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
 from app.selection.collector import windows as collection_windows
+from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
 
 
@@ -34,10 +35,12 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
     return {"selectionExecution": bool(settings.selection_enabled and settings.center_origin
                                         and settings.center_token and settings.public_origin),
             "centralSchedule": bool(settings.central_schedule_enabled and settings.center_origin
-                                    and settings.center_token and settings.center_team_id), "collector": bool(settings.collector_enabled and settings.collector_origin
-                                                             and (settings.collector_submit_token or settings.collector_dispatch_token)),
-            "collectorMultiWindow": bool(settings.collector_enabled and settings.collector_origin
-                                         and settings.collector_dispatch_token)}
+                                    and settings.center_token and settings.center_team_id), "collector": bool(settings.collector_enabled and
+                                         (settings.native_collector_enabled or (settings.collector_origin and
+                                          (settings.collector_submit_token or settings.collector_dispatch_token)))),
+            "collectorMultiWindow": bool(settings.collector_enabled and (settings.native_collector_enabled or
+                                         (settings.collector_origin and settings.collector_dispatch_token))),
+            "collectorNative": bool(settings.collector_enabled and settings.native_collector_enabled)}
 
 
 @router.get("/groups")
@@ -116,6 +119,7 @@ async def collect_candidate(candidate_id: UUID, request: Request, svc: Service,
     return await submit_collection(svc, principal, str(candidate_id), request.app.state.settings,
                                    browser_id=body.browser_id if body else None,
                                    group_id=str(body.group_id) if body and body.group_id else None,
+                                   retry=body.retry if body else False,
                                    transport=getattr(request.app.state, 'collector_transport', None))
 
 
@@ -127,9 +131,25 @@ async def get_candidate_collection(candidate_id: UUID, request: Request, svc: Se
 
 
 @router.get('/collection/windows')
-async def get_collection_windows(request: Request, principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
-    return await collection_windows(principal, request.app.state.settings,
+async def get_collection_windows(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
+    return await collection_windows(principal, request.app.state.settings, service=svc,
                                     transport=getattr(request.app.state, 'collector_transport', None))
+
+
+@router.post('/collection/worker/sync')
+def sync_native_worker(body: NativeWorkerSync, request: Request, svc: Service,
+                       principal: Annotated[Principal, Depends(require_api_access)]):
+    if not request.app.state.settings.collector_enabled or not request.app.state.settings.native_collector_enabled:
+        raise DomainError(503, '运营中心采集尚未启用')
+    from app.selection.native_collector import sync
+    return sync(svc, principal, body)
+
+
+@router.get('/candidates/{candidate_id}/capture')
+def get_native_capture(candidate_id: UUID, svc: Service,
+                       principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
+    from app.selection.native_collector import capture
+    return capture(svc, principal, str(candidate_id))
 
 
 @router.get("/strategies")

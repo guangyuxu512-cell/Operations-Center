@@ -125,9 +125,14 @@ async def _new_task_mode(settings: Settings, browser_id, group_id, transport):
 
 
 async def submit(service: SelectionService, principal: Principal, candidate_id: str,
-                 settings: Settings, *, browser_id=None, group_id=None, transport=None):
+                 settings: Settings, *, browser_id=None, group_id=None, retry=False, transport=None):
     if not settings.collector_enabled:
         raise DomainError(503, '采集服务尚未接入')
+    if settings.native_collector_enabled:
+        from app.selection.native_collector import submit as native_submit
+        return native_submit(service, principal, candidate_id, browser_id=browser_id, group_id=group_id, retry=retry)
+    if retry:
+        raise DomainError(503, '当前采集模式不支持此重试方式')
     candidate = _authorized_candidate(service, principal, candidate_id)
     if not re.fullmatch(r'[0-9]{5,30}', candidate.product_id):
         raise DomainError(422, '商品 ID 不符合采集服务要求')
@@ -180,6 +185,11 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
 
 async def status(service: SelectionService, principal: Principal, candidate_id: str,
                  settings: Settings, *, transport=None):
+    if settings.native_collector_enabled:
+        from app.selection.native_collector import status as native_status
+        result = native_status(service, principal, candidate_id)
+        if result is not None:
+            return result
     candidate = service.candidate(principal, candidate_id)
     row = service.session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
     if row is None:
@@ -203,7 +213,12 @@ async def status(service: SelectionService, principal: Principal, candidate_id: 
     return _read(row)
 
 
-async def windows(principal: Principal, settings: Settings, *, transport=None):
+async def windows(principal: Principal, settings: Settings, *, service=None, transport=None):
+    if settings.native_collector_enabled:
+        from app.selection.native_collector import windows as native_windows
+        if service is None:
+            raise DomainError(503, '采集窗口服务不可用')
+        return native_windows(service, principal)
     if principal.groups is not None:
         raise DomainError(403, '查看采集窗口需要全部分组范围')
     if not settings.collector_dispatch_token:
