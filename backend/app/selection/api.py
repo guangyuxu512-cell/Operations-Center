@@ -7,12 +7,13 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, CollectionOptions, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
 from app.selection.execution import categories_result, create_categories, create_direct_run, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
+from app.selection.collector import windows as collection_windows
 from app.selection.service import DomainError, SelectionService
 
 
@@ -34,7 +35,9 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
                                         and settings.center_token and settings.public_origin),
             "centralSchedule": bool(settings.central_schedule_enabled and settings.center_origin
                                     and settings.center_token and settings.center_team_id), "collector": bool(settings.collector_enabled and settings.collector_origin
-                                                             and settings.collector_submit_token)}
+                                                             and (settings.collector_submit_token or settings.collector_dispatch_token)),
+            "collectorMultiWindow": bool(settings.collector_enabled and settings.collector_origin
+                                         and settings.collector_dispatch_token)}
 
 
 @router.get("/groups")
@@ -109,8 +112,10 @@ def move_candidate(candidate_id: UUID, body: CandidateMove, svc: Service,
 
 @router.post('/candidates/{candidate_id}/collection', status_code=202)
 async def collect_candidate(candidate_id: UUID, request: Request, svc: Service,
-        principal: Annotated[Principal, Depends(require_permission('collection.submit'))]):
+        principal: Annotated[Principal, Depends(require_permission('collection.submit'))], body: CollectionOptions | None = None):
     return await submit_collection(svc, principal, str(candidate_id), request.app.state.settings,
+                                   browser_id=body.browser_id if body else None,
+                                   group_id=str(body.group_id) if body and body.group_id else None,
                                    transport=getattr(request.app.state, 'collector_transport', None))
 
 
@@ -118,6 +123,12 @@ async def collect_candidate(candidate_id: UUID, request: Request, svc: Service,
 async def get_candidate_collection(candidate_id: UUID, request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
     return await collection_status(svc, principal, str(candidate_id), request.app.state.settings,
+                                    transport=getattr(request.app.state, 'collector_transport', None))
+
+
+@router.get('/collection/windows')
+async def get_collection_windows(request: Request, principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
+    return await collection_windows(principal, request.app.state.settings,
                                     transport=getattr(request.app.state, 'collector_transport', None))
 
 

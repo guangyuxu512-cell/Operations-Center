@@ -11,6 +11,7 @@ from app.security.api import router as token_router
 from app.selection.api import router as selection_router
 from app.selection.worker_delivery import router as worker_delivery_router
 from app.selection.orchestrator import run_forever
+from app.selection.collector_sync import run_forever as sync_collection_forever
 from app.selection.service import DomainError
 from app.sourcing.api import router as sourcing_router
 
@@ -26,12 +27,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.local_schema:
             app.state.database.initialize_local_schema()
         dispatcher = None
+        collection_sync = None
         if settings.selection_enabled:
             if not settings.center_origin or not settings.center_token or not settings.public_origin:
                 raise RuntimeError('Worker 选品连接未配置')
             if not 1 <= settings.shop_interval_seconds <= 3600:
                 raise RuntimeError('店铺请求间隔配置无效')
             dispatcher = asyncio.create_task(run_forever(app), name='operations-selection-dispatcher')
+        if settings.collector_enabled and (settings.collector_submit_token or settings.collector_dispatch_token):
+            collection_sync = asyncio.create_task(sync_collection_forever(app), name='operations-collection-sync')
         try:
             yield
         finally:
@@ -39,6 +43,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 dispatcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await dispatcher
+            if collection_sync is not None:
+                collection_sync.cancel()
+                with suppress(asyncio.CancelledError):
+                    await collection_sync
             app.state.database.engine.dispose()
 
     app = FastAPI(title="运营中心", lifespan=lifespan)

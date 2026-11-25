@@ -38,6 +38,11 @@ class CandidateMove(Input):
     group_id: UUID = Field(alias="groupId")
 
 
+class CollectionOptions(Input):
+    browser_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^[a-f0-9]{32}$', alias='browserId')]
+    group_id: UUID | None = Field(default=None, alias='groupId')
+
+
 class CandidateSelection(Input):
     selection_run_id: UUID = Field(alias="selectionRunId")
 

@@ -669,6 +669,8 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
     </NModal>
     <NModal v-model:show="collectionDialog" preset="dialog" title="采集状态">
       <p>{{ collectionLabels[collectionResult?.itemStatus ?? ''] ?? collectionLabels[collectionResult?.state ?? ''] ?? collectionResult?.state }}</p>
+      <p v-if="collectionResult?.browserName">采集窗口：{{ collectionResult.browserName }}</p>
+      <p v-if="collectionResult?.message">{{ collectionResult.message }}</p>
       <p v-if="collectionResult?.productLibraryId">商品库 ID：{{ collectionResult.productLibraryId }}</p>
       <template #action><NButton @click="collectionDialog = false">关闭</NButton></template>
     </NModal>
