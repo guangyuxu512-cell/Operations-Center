@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { api, ApiError, setCredential } from './api'
+import { api, ApiError, requestBlob, setCredential } from './api'
 
 describe('运营中心 API', () => {
   beforeEach(() => setCredential('test-only-fake-credential'))
@@ -28,5 +28,15 @@ describe('运营中心 API', () => {
       await expect(api.groups()).rejects.toThrow(ApiError)
       expect(listener).toHaveBeenCalledOnce()
     } finally { window.removeEventListener('operations:unauthorized', listener) }
+  })
+
+  it('商品 SKU 图片使用现有授权请求，不把凭据放到链接', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response('image-data', { status: 200, headers: { 'Content-Type': 'image/png' } }))
+    vi.stubGlobal('fetch', fetcher)
+    expect((await requestBlob('/api/v1/candidates/one/sourcing/product/images/7')).size).toBe(10)
+    const [url, options] = fetcher.mock.calls[0]
+    expect(url).toBe('/operations/api/v1/candidates/one/sourcing/product/images/7')
+    expect((options.headers as Headers).get('Authorization')).toMatch(/^Bearer /)
+    expect(url).not.toContain('credential')
   })
 })

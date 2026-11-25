@@ -14,6 +14,7 @@ from app.selection.models import Candidate, CollectionSubmission, Group, Selecti
 from app.selection.candidate_context import contexts_for_items, legacy_contexts
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
+from app.sourcing.models import SourceMatch, SourceOffer
 
 
 class DomainError(Exception):
@@ -129,12 +130,19 @@ class SelectionService:
         if principal.has('collection.read'):
             collections = {row.candidate_id: row for row in self.session.scalars(select(CollectionSubmission).where(
                 CollectionSubmission.candidate_id.in_([candidate.id for candidate in rows]))).all()}
+        row_ids = [row.id for row in rows]
+        offer_counts = dict(self.session.execute(select(SourceOffer.candidate_id, func.count(SourceOffer.id))
+                            .where(SourceOffer.candidate_id.in_(row_ids)).group_by(SourceOffer.candidate_id)).all())
+        chosen_counts = dict(self.session.execute(select(SourceMatch.candidate_id, func.count(SourceMatch.id))
+                             .where(SourceMatch.candidate_id.in_(row_ids), SourceMatch.selected.is_(True))
+                             .group_by(SourceMatch.candidate_id)).all())
         output = []
         for row in rows:
             overview = dict(overviews.get(row.product_id) or {
                 'imageUrl': None, 'basicState': 'not_requested', 'basicData': None, 'basicErrorCode': None,
             })
             overview['selectionContext'] = row.selection_context or historical.get(row.id)
+            overview['sourcing'] = {'offerCount': offer_counts.get(row.id, 0), 'selectedCount': chosen_counts.get(row.id, 0)}
             collection = collections.get(row.id)
             overview['collection'] = ({'candidateId': collection.candidate_id, 'state': collection.state, 'itemStatus': collection.item_status,
                 'taskId': collection.collector_task_id, 'productLibraryId': collection.product_library_id,
@@ -173,7 +181,7 @@ class SelectionService:
     def candidate(self, principal: Principal, candidate_id: str, *, lock: bool = False) -> Candidate:
         statement = select(Candidate).where(Candidate.id == candidate_id)
         if lock:
-            statement = statement.with_for_update()
+            statement = statement.with_for_update().execution_options(populate_existing=True)
         row = self.session.scalar(statement)
         if row is None or not accessible(principal, row.group_id):
             raise DomainError(404, "候选商品不存在")

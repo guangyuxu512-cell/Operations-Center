@@ -5,6 +5,7 @@ from sqlalchemy import create_engine, pool
 
 from app.config import settings_from_environment
 from app.selection.models import Base
+from app.sourcing import models as sourcing_models  # Register sourcing tables in Alembic metadata.
 
 
 config = context.config

@@ -7,7 +7,7 @@
 - 候选池和分组可保存，列表显示商品所属分组；商品可直接存入或移入「待采集」，货源可在任意阶段确认。
 - 候选池支持单条或批量删除；采集未完成或结果待确认的候选不可删除，删除不会操作商品库。
 - 策略支持保存、编辑、启停和手动发起选品。先选择 Worker 映射的店铺，类目和榜单使用该店铺的本机会话；商品补充信息仍可分配给其他可用店铺。旧策略保留，未指定店铺的策略需先编辑选择店铺才能发起新任务；已在途任务按原规则完成。
-- 「待采集」商品可显式提交采集插件，采集插件按其现有配置接入商品库；该对接默认关闭。
+- 各分组的候选商品均可显式提交采集插件，采集插件按其现有配置接入商品库；保存候选或货源不会自动采集，该对接默认关闭。
 - 策略定时交由中控现有调度器执行，默认关闭；只触发新配置的计划，旧选品计划不会自动恢复。
 - 独立 Token 接口支持权限、分组范围、撤销及授权查看可恢复的 Token。统一 Token 管理前端尚未接入。
 - 不连接生产环境，不迁移旧记录，不修改中控的旧选品功能。
@@ -39,8 +39,17 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 - AI 可通过 `GET /api/v1/groups` 查询「待采集」分组 ID，然后用 `POST /api/v1/candidates` 指定 `productId`、`groupId` 和可选 `categoryPath` 直接保存；货源状态初始为 `pending`。
 - 从选品结果加入候选时，可在创建请求中传 `selectionRunId`；服务核对商品属于该次结果并保存该次品牌、筛选价格、周期与实际日期。此操作需要 `candidate.write` 和 `selection.read` 权限。已有候选可用 `PATCH /api/v1/candidates/{candidateId}/selection` 指定 `selectionRunId`。未显式关联的历史候选仅在存在唯一先前榜单记录时显示“历史匹配”，有歧义则不猜测。
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。
-- 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，该接口仍要求商品位于「待采集」分组并具有 `collection.submit` 权限；保存或移动商品不会自动采集。重复商品仍保持去重，可查询已有候选后移动分组。
+- 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，允许在找货源等任意已授权分组中提交，需要 `collection.submit` 权限；保存或移动商品不会自动采集或确认货源。重复提交复用原任务，不移动商品分组。
 - 具有 `collection.read` 权限时，候选列表可显示已有的采集状态；确认入库且采集服务返回商品库 ID 后，可打开商品库详情。商品资料仍由商品库保存。
+
+## 货源链接与 SKU 对应
+
+- 货源匹配只保存候选商品的货源链接、规格对应及价格记录；商品和 SKU 仍由商品库管理。支持 `pinduoduo`、`1688`、`other`，链接可先保存，不自动读取货源平台，也不自动采集或选用。
+- `GET /api/v1/candidates/{candidateId}/sourcing` 读取货源、对应关系和历史货源记录，需要 `candidate.read`；`GET /api/v1/candidates/{candidateId}/sourcing/product` 只读关联商品和 SKU，还需要 `collection.read`。分组权限沿用候选商品范围。商品库未连接时仍可保存链接；SKU 对应及选用需先确认 SKU 确属该商品。
+- 添加链接：`POST /api/v1/candidates/{candidateId}/sourcing/offers`，例如 `{"platform":"pinduoduo","url":"https://example.com/item","title":"备选货源"}`，需要 `candidate.source`。`PUT` 或 `DELETE /sourcing/offers/{offerId}` 可编辑或删除；已有对应关系时不能把链接改成另一个商品。旧的 `source` 接口和记录保留。
+- 添加 SKU 对应：`POST /api/v1/candidates/{candidateId}/sourcing/offers/{offerId}/matches`，例如 `{"libraryProductId":"<商品库ID>","skuId":"<原商品SKU ID>","sourceSpec":"白色单只","unitPrice":"4.00","quantity":2,"shipping":null}`。价格、运费均可为 null；数量表示一份原商品 SKU 需要多少份该货源规格。接口返回精确的 `goodsCost`；运费未知时 `totalCost` 为 null。`PUT /sourcing/matches/{matchId}` 可更新规格、价格和数量。
+- 用 `PATCH /sourcing/matches/{matchId}/selection` 和 `{"selected":true}` 显式选用；同一商品 SKU 同时只选用一条，其余仍为备选。设为 false 可取消。`DELETE /sourcing/matches/{matchId}` 删除对应关系。匹配、选用和删除不会修改商品库，也不会提交采集。原商品或 SKU 发生变化时需重新核实，不自动沿用。
+- 商品库连接使用 `OPS_PRODUCT_LIBRARY_ORIGIN`（默认 `https://pdc.mysiyuai.top`）和仅供服务读取的 `OPS_PRODUCT_LIBRARY_TOKEN_FILE`；默认凭据文件在状态目录下的 `product-library-read.token`。使用仅有 `product.read` 的独立 Token，不能放进代码、客户端或日志。
 
 ## 检查
 

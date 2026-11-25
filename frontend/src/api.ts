@@ -17,6 +17,7 @@ export interface Candidate {
   basicErrorCode?: string | null
   selectionContext?: SelectionContext | null
   collection?: CollectionStatus | null
+  sourcing?: { offerCount: number; selectedCount: number }
 }
 
 export interface SelectionContext {
@@ -139,7 +140,7 @@ export function setCredential(value: string) {
   credential = value
 }
 
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+async function requestResponse(path: string, options: RequestInit = {}): Promise<Response> {
   if (!path.startsWith('/api/v1/') || path.startsWith('//')) throw new ApiError('请求地址无效')
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
@@ -164,9 +165,16 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
     if (response.status === 401) window.dispatchEvent(new Event('operations:unauthorized'))
     throw new ApiError(message, response.status)
   }
+  return response
+}
+
+export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const response = await requestResponse(path, options)
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
+
+export async function requestBlob(path: string): Promise<Blob> { return (await requestResponse(path)).blob() }
 
 export const api = {
   permissions: () => request<{ items: unknown[] }>('/api/v1/tokens/permissions'),
@@ -221,9 +229,6 @@ export const api = {
     method: 'POST', body: JSON.stringify({ platformShopId }),
   }),
   categories: (id: string) => request<CategoryQuery>(`/api/v1/selection-categories/${encodeURIComponent(id)}`),
-  updateSource: (id: string, reference: string) => request<Candidate>(`/api/v1/candidates/${encodeURIComponent(id)}/source`, {
-    method: 'PATCH', body: JSON.stringify({ status: 'approved', reference }),
-  }),
   submitCollection: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`, { method: 'POST' }),
   collectionStatus: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`),
 }

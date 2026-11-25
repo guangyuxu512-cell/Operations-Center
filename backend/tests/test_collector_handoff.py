@@ -19,7 +19,7 @@ from app.selection.service import SelectionService
 @pytest.mark.parametrize(('initial_group', 'source_status'), [
     ('sourcing', 'pending'), ('ready', 'pending'), ('ready', 'rejected'),
 ])
-def test_handoff_requires_ready_and_replays_same_request_after_uncertain_response(tmp_path, initial_group, source_status):
+def test_handoff_is_explicit_and_replays_same_request_after_uncertain_response(tmp_path, initial_group, source_status):
     settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
         state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         local_schema=True, collector_origin='https://collector.test', collector_submit_token='synthetic-token',
@@ -57,11 +57,6 @@ def test_handoff_requires_ready_and_replays_same_request_after_uncertain_respons
         candidate_id = candidate['candidateId']
         url = f'/api/v1/candidates/{candidate_id}/collection'
         assert requests == []
-        if initial_group == 'sourcing':
-            assert client.post(url, headers=headers).status_code == 409
-            moved = client.patch(f'/api/v1/candidates/{candidate_id}/group', headers=headers,
-                json={'groupId': groups['ready']})
-            assert moved.status_code == 200 and moved.json()['sourceStatus'] == 'pending'
         if source_status == 'rejected':
             changed = client.patch(f'/api/v1/candidates/{candidate_id}/source', headers=headers,
                 json={'status': 'rejected'})

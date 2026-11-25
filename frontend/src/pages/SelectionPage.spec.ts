@@ -20,7 +20,10 @@ const calls = vi.hoisted(() => ({
   updateStrategy: vi.fn(),
   permissions: vi.fn(),
   capabilities: vi.fn(),
+  routerPush: vi.fn(),
 }))
+
+vi.mock('vue-router', () => ({ useRouter: () => ({ push: calls.routerPush }) }))
 
 vi.mock('@/api', () => ({
   api: {
@@ -243,7 +246,7 @@ it('自动更新进行中的采集状态，更新失败不冒充最新结果', a
   clear.mockRestore()
 })
 
-it('待采集分组无需先确认货源，只有显式点击才提交采集', async () => {
+it('各分组无需先确认货源，只有显式点击才提交采集', async () => {
   calls.permissions.mockResolvedValue({ items: [
     { id: 'candidate.read', canGrant: true }, { id: 'collection.submit', canGrant: true },
   ] })
@@ -263,11 +266,11 @@ it('待采集分组无需先确认货源，只有显式点击才提交采集', a
   const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
   const actions = wrapper.findAll('button').filter(button => button.text() === '提交采集')
-  expect(actions).toHaveLength(2)
+  expect(actions).toHaveLength(3)
   expect(calls.submitCollection).not.toHaveBeenCalled()
-  await actions[0]!.trigger('click')
+  await actions[2]!.trigger('click')
   await flushPromises()
-  expect(calls.submitCollection).toHaveBeenCalledExactlyOnceWith('c1')
+  expect(calls.submitCollection).toHaveBeenCalledExactlyOnceWith('c3')
   wrapper.unmount()
 })
 

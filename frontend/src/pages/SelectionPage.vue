@@ -4,13 +4,16 @@ import {
   NButton, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
+import { useRouter } from 'vue-router'
 
 import { api, type Candidate, type Capabilities, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
+import { collectionLabels } from '@/features/collection/status'
 import StrategyDialog from './StrategyDialog.vue'
 
 const message = useMessage()
+const router = useRouter()
 const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', label: '选品策略' }, { key: 'runs', label: '获取记录' }]
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
@@ -124,12 +127,13 @@ const columns: DataTableColumns<Candidate> = [
   { title: '差评率', key: 'badCommentRate', width: 90, render: row => formatBadRate(row.basicData) },
   { title: '所属分组 / 货源', key: 'groupId', width: 140,
     render: row => `${groups.value.find(group => group.groupId === row.groupId)?.name ?? '—'} · ${
-      row.sourceStatus === 'approved' ? '已确认' : row.sourceStatus === 'rejected' ? '不符合' : '待确认'}` },
+      row.sourcing?.selectedCount ? `已选${row.sourcing.selectedCount}项` : row.sourcing?.offerCount ? '匹配中'
+        : row.sourceStatus === 'approved' ? '已确认（旧）' : row.sourceStatus === 'rejected' ? '不符合' : '未匹配'}` },
   { title: '操作', key: 'actions', width: 230, render: row => h(NSpace, { size: 8 }, { default: () => [
-    can('candidate.source') && row.sourceStatus !== 'approved'
-      ? h(NButton, { text: true, type: 'primary', onClick: () => openSource(row) }, { default: () => '确认货源' }) : null,
+    can('candidate.read') ? h(NButton, { text: true, type: 'primary',
+      onClick: () => router.push(`/selection/candidates/${encodeURIComponent(row.candidateId)}/sourcing`) },
+      { default: () => '货源匹配' }) : null,
     can('collection.submit') && capabilities.value.collector
-      && groups.value.some(group => group.groupId === row.groupId && group.purpose === 'ready')
       && !row.collection?.taskId
       ? h(NButton, { text: true, type: 'primary', loading: collectingIds.value.has(row.candidateId),
           onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
@@ -138,7 +142,7 @@ const columns: DataTableColumns<Candidate> = [
     can('candidate.delete') ? h(NPopconfirm, { positiveText: '确认', negativeText: '取消',
       onPositiveClick: () => removeCandidates([row.candidateId]) }, {
       trigger: () => h(NButton, { text: true, type: 'error', disabled: removingCandidates.value }, { default: () => '删除' }),
-      default: () => '确认删除候选商品？不影响商品库。',
+      default: () => '删除候选商品及其货源对应关系？不影响商品库。',
     }) : null,
   ] }) },
 ]
@@ -439,18 +443,9 @@ async function submitMove() {
   if (await moveSelected()) moveDialog.value = false
 }
 
-const sourceDialog = ref(false)
-const sourceCandidate = ref<Candidate | null>(null)
-const sourceReference = ref('')
-const savingSource = ref(false)
 const collectingIds = ref(new Set<string>())
 const collectionDialog = ref(false)
 const collectionResult = ref<CollectionStatus | null>(null)
-const collectionLabels: Record<string, string> = { submitting: '提交待确认', queued: '等待采集', running: '采集中',
-  collecting: '采集中', pending_save: '等待入库', checking: '核对中', creating: '写入商品库',
-  pending_verify: '等待核验', verifying: '核验中',
-  completed: '已处理', attention: '需要处理', saved: '已入库', exists: '商品已存在', skipped: '已跳过',
-  failed: '采集失败', uncertain: '结果待确认' }
 async function collectCandidate(candidate: Candidate) {
   if (collectingIds.value.has(candidate.candidateId)) return
   collectingIds.value = new Set(collectingIds.value).add(candidate.candidateId)
@@ -506,22 +501,6 @@ async function refreshCandidateCollections() {
     })
     collectionRefreshErrors.value = errors
   } finally { collectionPolling = false }
-}
-function openSource(candidate: Candidate) {
-  sourceCandidate.value = candidate
-  sourceReference.value = ''
-  sourceDialog.value = true
-}
-async function saveSource() {
-  if (!sourceCandidate.value || !sourceReference.value.trim() || savingSource.value) return
-  savingSource.value = true
-  try {
-    await api.updateSource(sourceCandidate.value.candidateId, sourceReference.value.trim())
-    sourceDialog.value = false
-    await loadCandidates()
-    message.success('已确认')
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
-  finally { savingSource.value = false }
 }
 
 const strategyDialog = ref(false)
@@ -640,7 +619,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
           <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"
             @positive-click="removeCandidates(selectedKeys.map(String))">
             <template #trigger><NButton :disabled="!selectedKeys.length || removingCandidates" type="error">删除</NButton></template>
-            确认删除选中的候选商品？不影响商品库。
+            删除选中的候选商品及其货源对应关系？不影响商品库。
           </NPopconfirm>
         </NSpace>
       </section>
@@ -678,11 +657,6 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         <NSpace><NButton @click="moveDialog = false">取消</NButton>
           <NButton type="primary" :loading="moving" @click="submitMove">确定</NButton></NSpace>
       </template>
-    </NModal>
-    <NModal v-model:show="sourceDialog" preset="dialog" title="确认货源">
-      <NInput v-model:value="sourceReference" maxlength="500" placeholder="货源标识或链接" />
-      <template #action><NSpace><NButton @click="sourceDialog = false">取消</NButton>
-        <NButton type="primary" :loading="savingSource" @click="saveSource">确认</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="collectionDialog" preset="dialog" title="采集状态">
       <p>{{ collectionLabels[collectionResult?.itemStatus ?? ''] ?? collectionLabels[collectionResult?.state ?? ''] ?? collectionResult?.state }}</p>

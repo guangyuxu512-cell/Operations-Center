@@ -1,0 +1,65 @@
+import { request, requestBlob, type Candidate } from '@/api'
+
+export type SourcePlatform = 'pinduoduo' | '1688' | 'other'
+export interface Offer {
+  offerId: string
+  candidateId: string
+  platform: SourcePlatform
+  url: string
+  title: string
+  createdAt: number
+  updatedAt: number
+}
+export interface SkuMatch {
+  matchId: string
+  offerId: string
+  libraryProductId: string
+  skuId: string
+  skuName: string
+  sourceSpec: string
+  unitPrice: string | null
+  quantity: number
+  shipping: string | null
+  goodsCost: string | null
+  totalCost: string | null
+  priceRecordedAt: number | null
+  selected: boolean
+}
+export interface SourceProduct {
+  productLibraryId: string
+  title: string
+  imageUrl: string | null
+  skus: { skuId: string; name: string; price: string | null; imageUrl: string | null; imageIndex: number | null }[]
+  skuImages: { imageUrl: string | null; imageIndex: number | null }[]
+}
+export interface Workspace {
+  candidate: Candidate
+  offers: Offer[]
+  matches: SkuMatch[]
+  previousSource: { status: string; reference: string | null; note: string | null }
+}
+export interface OfferInput { platform: SourcePlatform; url: string; title: string }
+export interface MatchInput {
+  libraryProductId: string
+  skuId: string
+  sourceSpec: string
+  unitPrice: string | null
+  quantity: number
+  shipping: string | null
+}
+export type MatchEdit = Omit<MatchInput, 'libraryProductId' | 'skuId'>
+const root = (candidateId: string) => `/api/v1/candidates/${encodeURIComponent(candidateId)}/sourcing`
+const encoded = (value: string) => encodeURIComponent(value)
+
+export const sourcingApi = {
+  workspace: (candidateId: string) => request<Workspace>(root(candidateId)),
+  product: (candidateId: string) => request<{ state: 'available' | 'not_found'; product: SourceProduct | null }>(`${root(candidateId)}/product`),
+  skuImage: (candidateId: string, position: number) => requestBlob(`${root(candidateId)}/product/images/${position}`),
+  addOffer: (candidateId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers`, { method: 'POST', body: JSON.stringify(data) }),
+  editOffer: (candidateId: string, offerId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers/${encoded(offerId)}`, { method: 'PUT', body: JSON.stringify(data) }),
+  deleteOffer: (candidateId: string, offerId: string) => request<void>(`${root(candidateId)}/offers/${encoded(offerId)}`, { method: 'DELETE' }),
+  addMatch: (candidateId: string, offerId: string, data: MatchInput) => request<SkuMatch>(`${root(candidateId)}/offers/${encoded(offerId)}/matches`, { method: 'POST', body: JSON.stringify(data) }),
+  editMatch: (candidateId: string, matchId: string, data: MatchEdit) => request<SkuMatch>(`${root(candidateId)}/matches/${encoded(matchId)}`, { method: 'PUT', body: JSON.stringify(data) }),
+  selectMatch: (candidateId: string, matchId: string, selected: boolean) => request<SkuMatch>(`${root(candidateId)}/matches/${encoded(matchId)}/selection`, { method: 'PATCH', body: JSON.stringify({ selected }) }),
+  deleteMatch: (candidateId: string, matchId: string) => request<void>(`${root(candidateId)}/matches/${encoded(matchId)}`, { method: 'DELETE' }),
+}

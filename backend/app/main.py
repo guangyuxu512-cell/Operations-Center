@@ -12,6 +12,7 @@ from app.selection.api import router as selection_router
 from app.selection.worker_delivery import router as worker_delivery_router
 from app.selection.orchestrator import run_forever
 from app.selection.service import DomainError
+from app.sourcing.api import router as sourcing_router
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -43,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app = FastAPI(title="运营中心", lifespan=lifespan)
     app.include_router(token_router)
     app.include_router(selection_router)
+    app.include_router(sourcing_router)
     app.include_router(worker_delivery_router)
 
     @app.exception_handler(DomainError)
