@@ -79,6 +79,7 @@
 必须与详情一致；`aiScore` 为 0–100 的整数，可省略。选用的 1688 SKU 还需要原商品和货源规格图。
 `status` 可为 `matched`、`uncertain` 或 `not_found`；未确认的 SKU 不得选用货源或填写售价。
 其他平台链接也可保存；AI 提供的其他平台价格标记为 `ai_supplied`，不冒充已验证的 1688 代发价。
+手工修改货源规格、单价、数量或运费后，来源标记为 `manual`；如需确认当前代发价，请重新读取详情。
 售价按用户提供的规则填写。旧版单货源 `offerUrl` 输入继续可用。
 
 `GET /api/v1/candidates/{candidateId}/sourcing/ai-draft` 和
