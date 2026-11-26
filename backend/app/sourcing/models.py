@@ -83,6 +83,17 @@ class SourcingJob(Base):
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class SourcingAgentPresence(Base):
+    """Non-sensitive account status reported by one independent local installation."""
+    __tablename__ = 'ops_sourcing_agent_presence'
+    worker_token_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    installation_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    device_name: Mapped[str] = mapped_column(String(100), nullable=False)
+    app_version: Mapped[str] = mapped_column(String(32), nullable=False)
+    accounts: Mapped[list] = mapped_column(JSON, nullable=False)
+    last_seen_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class SourcingTransfer(Base):
     __tablename__ = 'ops_sourcing_transfers'
     candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)

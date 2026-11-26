@@ -1,5 +1,9 @@
 # 运营中心
 
+1688 采集程序使用既有 `sourcing.worker` Token 通过 `PUT /api/v1/sourcing/worker/presence` 上报本机账号别名、会话状态、工作状态和验证时间。状态不包含账号密码或 Session；超过 90 秒未上报显示离线，上次会话结果保留。跨设备状态读取由管理员使用 `GET /api/v1/sourcing/worker/overview`，不与抖店设备绑定。
+
+`GET /api/v1/sourcing/worker/releases/manifest` 和 `/blobs/{sha256}` 使用同一独立 Worker Token 分发预先签名的 1688 更新包。服务只读取状态目录 `sourcing-releases/` 内的签名清单和内容寻址包，不持有签名私钥。
+
 AI 找货源调用方式见 [AI 找货源接口](docs/ai-sourcing-api.md)。新采集的商品和 SKU 从运营中心读取；AI 选择货源并填价后，才调用转入商品库接口。
 
 独立的选品与运营业务服务。调度由中控负责，店铺 Session 留在 Worker 所在电脑。
