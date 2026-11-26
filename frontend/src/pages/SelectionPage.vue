@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  NButton, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
+  NButton, NDatePicker, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
@@ -17,6 +17,12 @@ const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', la
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
 const groupId = ref<string | null>(null)
+function beijingDate(value = Date.now()) {
+  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value)
+  const get = (type: string) => parts.find(part => part.type === type)?.value ?? ''
+  return `${get('year')}-${get('month')}-${get('day')}`
+}
+const selectedDate = ref<string | null>(beijingDate())
 const candidates = ref<Candidate[]>([])
 const selectedKeys = ref<DataTableRowKey[]>([])
 const sourcingDialog = ref(false)
@@ -125,6 +131,8 @@ const columns: DataTableColumns<Candidate> = [
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
   { title: '筛选条件', key: 'selectionFilters', width: 160, render: row => selectionFilters(row) },
   { title: '榜单日期', key: 'selectionDate', width: 235, render: row => selectionDate(row) },
+  { title: '入池日期', key: 'selectedAt', width: 115,
+    render: row => typeof row.selectedAt === 'number' ? beijingDate(row.selectedAt * 1000) : '—' },
   { title: '上架时间', key: 'firstOnShelf', width: 125,
     render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time
       : row.basicState === 'failed' ? h(NTooltip, {}, {
@@ -241,7 +249,7 @@ async function loadCandidates(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
   try {
-    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize)
+    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, selectedDate.value)
     if (current !== candidateRequest) return
     if (page.value > 1 && result.items.length === 0) {
       page.value = Math.max(1, Math.ceil(result.total / pageSize))
@@ -364,6 +372,15 @@ async function fetchCandidateBasic() {
 
 function selectGroup(value: string) {
   groupId.value = value || null
+  selectedKeys.value = []
+  page.value = 1
+  void loadCandidates()
+}
+
+function selectCandidateDate(value: string | [string, string] | null) {
+  const next = typeof value === 'string' ? value : null
+  if (next === selectedDate.value) return
+  selectedDate.value = next
   selectedKeys.value = []
   page.value = 1
   void loadCandidates()
@@ -621,7 +638,12 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
     <ContextSwitchBar class="selection-tabs" label="选品切换" appearance="framed" :items="tabs" :active-key="activeTab" @select="activeTab = $event" />
     <template v-if="activeTab === 'candidates'">
       <section class="toolbar">
-        <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
+        <NSpace align="center">
+          <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
+          <span>入池日期</span>
+          <NDatePicker :formatted-value="selectedDate" value-format="yyyy-MM-dd" type="date" clearable
+            placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
+        </NSpace>
         <NSpace>
           <NButton v-if="can('group.create')" @click="openGroup(null)">新建分组</NButton>
           <NButton v-if="selectedGroup && can('group.update')" @click="openGroup(selectedGroup)">重命名</NButton>
@@ -641,9 +663,9 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         </NSpace>
       </section>
       <section class="results">
-        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
+        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1585"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
-          viewport="fill" show-header-when-empty empty-description="今日暂无候选商品"
+          viewport="fill" show-header-when-empty empty-description="暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />
         <div class="pagination">
           <span>共 {{ total }} 条</span>
@@ -754,6 +776,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
   background: var(--bg-surface);
 }
 .group-select { width: var(--field-width-md); }
+.date-select { width: var(--field-width-md); }
 .results {
   display: flex;
   min-height: 0;
