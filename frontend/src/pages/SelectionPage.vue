@@ -17,12 +17,7 @@ const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', la
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
 const groupId = ref<string | null>(null)
-function beijingDate(value = Date.now()) {
-  const parts = new Intl.DateTimeFormat('en-US', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(value)
-  const get = (type: string) => parts.find(part => part.type === type)?.value ?? ''
-  return `${get('year')}-${get('month')}-${get('day')}`
-}
-const selectedDate = ref<string | null>(beijingDate())
+const rankingDate = ref<string | null>(null)
 const candidates = ref<Candidate[]>([])
 const selectedKeys = ref<DataTableRowKey[]>([])
 const sourcingDialog = ref(false)
@@ -131,8 +126,6 @@ const columns: DataTableColumns<Candidate> = [
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
   { title: '筛选条件', key: 'selectionFilters', width: 160, render: row => selectionFilters(row) },
   { title: '榜单日期', key: 'selectionDate', width: 235, render: row => selectionDate(row) },
-  { title: '入池日期', key: 'selectedAt', width: 115,
-    render: row => typeof row.selectedAt === 'number' ? beijingDate(row.selectedAt * 1000) : '—' },
   { title: '上架时间', key: 'firstOnShelf', width: 125,
     render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time
       : row.basicState === 'failed' ? h(NTooltip, {}, {
@@ -249,7 +242,7 @@ async function loadCandidates(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
   try {
-    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, selectedDate.value)
+    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, rankingDate.value)
     if (current !== candidateRequest) return
     if (page.value > 1 && result.items.length === 0) {
       page.value = Math.max(1, Math.ceil(result.total / pageSize))
@@ -379,8 +372,8 @@ function selectGroup(value: string) {
 
 function selectCandidateDate(value: string | [string, string] | null) {
   const next = typeof value === 'string' ? value : null
-  if (next === selectedDate.value) return
-  selectedDate.value = next
+  if (next === rankingDate.value) return
+  rankingDate.value = next
   selectedKeys.value = []
   page.value = 1
   void loadCandidates()
@@ -640,8 +633,8 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <section class="toolbar">
         <NSpace align="center">
           <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
-          <span>入池日期</span>
-          <NDatePicker :formatted-value="selectedDate" value-format="yyyy-MM-dd" type="date" clearable
+          <span>榜单日期</span>
+          <NDatePicker :formatted-value="rankingDate" value-format="yyyy-MM-dd" type="date" clearable
             placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
         </NSpace>
         <NSpace>
@@ -663,7 +656,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         </NSpace>
       </section>
       <section class="results">
-        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1585"
+        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
           viewport="fill" show-header-when-empty empty-description="暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />
