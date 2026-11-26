@@ -63,6 +63,27 @@ def test_missing_source_sku_ids_use_unique_specifications_without_changing_recei
         with_merchant_codes(item, {'skus':[payload['skus'][0], payload['skus'][0]]})
 
 
+def test_manual_price_change_does_not_claim_to_be_platform_verified(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, admin, legacy=False)
+        seed_capture(client, candidate_id)
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        assert client.put(prefix+'/ai-draft', headers=admin, json=body()).status_code == 200
+        match = next(item for item in client.get(prefix, headers=admin).json()['matches']
+                     if item['skuId'] == 'sku-0' and item['selected'])
+        assert match['priceSource'] == 'dropship_selector'
+        unchanged = {'sourceSpec':match['sourceSpec'], 'unitPrice':match['unitPrice'],
+                     'quantity':match['quantity'], 'shipping':match['shipping'], 'aiScore':90}
+        response = client.put(prefix+'/matches/'+match['matchId'], headers=admin, json=unchanged)
+        assert response.status_code == 200 and response.json()['priceSource'] == 'dropship_selector'
+        response = client.put(prefix+'/matches/'+match['matchId'], headers=admin,
+                              json={**unchanged, 'unitPrice':'9.99'})
+        assert response.status_code == 200 and response.json()['priceSource'] == 'manual'
+        code = response.json()['merchantCode']
+        assert client.get('/api/v1/sourcing/sku/'+code, headers=admin).json()['selected']['priceSource'] == 'manual'
+
+
 def test_migration_preserves_existing_links_and_refuses_to_drop_ai_metadata(tmp_path, monkeypatch):
     root = Path(__file__).resolve().parents[1]
     url = f"sqlite+pysqlite:///{(tmp_path/'migration.db').as_posix()}"

@@ -162,11 +162,17 @@ def edit_match(svc, principal, candidate_id, match_id, body: MatchEdit):
     now = int(time.time())
     if row.source_spec != body.source_spec and row.selected:
         raise DomainError(409, '请先取消选用，再修改货源规格')
+    info = dict(row.ai_info or {})
+    supplier_changed = ('supplier_sku_id' in body.model_fields_set
+                        and info.get('supplierSkuId') != body.supplier_sku_id)
+    if (row.source_spec != body.source_spec or row.unit_price != body.unit_price
+            or row.quantity != body.quantity or row.shipping != body.shipping or supplier_changed):
+        # A manually changed value is no longer the exact platform reading.
+        info['priceSource'] = 'manual'
     if row.unit_price != body.unit_price or row.shipping != body.shipping:
         row.price_recorded_at = now if body.unit_price is not None or body.shipping is not None else None
     row.source_spec, row.unit_price, row.quantity, row.shipping, row.updated_at = (
         body.source_spec, body.unit_price, body.quantity, body.shipping, now)
-    info = dict(row.ai_info or {})
     for field, key in (('supplier_sku_id','supplierSkuId'), ('ai_score','aiScore'), ('reason','reason')):
         if field in body.model_fields_set: info[key] = getattr(body, field)
     row.ai_info = info or None
