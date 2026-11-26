@@ -1,4 +1,5 @@
 import secrets
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -7,7 +8,8 @@ from sqlalchemy.exc import IntegrityError
 
 from app.config import Settings
 from app.main import create_app
-from app.sourcing.models import SourceMatch
+from app.sourcing.models import SourceMatch, SourcingJob
+from app.selection.models import CapturedProduct, CollectionSubmission, NativeCollectionJob
 
 
 def setup_app(tmp_path):
@@ -40,11 +42,17 @@ def setup_app(tmp_path):
     return app, {'Authorization': 'Bearer ' + settings.admin_token}, calls
 
 
-def candidate(client, headers):
+def candidate(client, headers, legacy=True):
     source = next(row['groupId'] for row in client.get('/api/v1/groups', headers=headers).json()['groups'] if row['purpose'] == 'sourcing')
     response = client.post('/api/v1/candidates', headers=headers, json={'productId': '123456789', 'groupId': source})
     assert response.status_code == 201
-    return response.json()['candidateId'], source
+    candidate_id = response.json()['candidateId']
+    if legacy:
+        with client.app.state.database.sessions.begin() as session:
+            session.add(CollectionSubmission(id=str(uuid4()), candidate_id=candidate_id, collector_task_id=uuid4().hex,
+                state='completed', item_status='saved', product_library_id='manual:11111111', relay_mode='legacy',
+                created_at=1, updated_at=1))
+    return candidate_id, source
 
 
 def test_offers_skus_selection_and_legacy_data_remain_separate(tmp_path):
@@ -136,3 +144,69 @@ def test_link_only_works_when_product_library_is_unavailable(tmp_path):
             json={'platform':'pinduoduo','url':'https://pdd.example.test/item'}).status_code == 201
         assert client.get(prefix+'/product', headers=headers).status_code == 503
         assert len(client.get(prefix, headers=headers).json()['offers']) == 1
+
+
+def test_native_capture_drives_sourcing_without_reading_product_library(tmp_path):
+    app, headers, calls = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, headers)
+        job_id = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=job_id, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate_id, submission_id=job_id,
+                payload_sha256='a' * 64, captured_at=1, payload={
+                    'productId':'123456789', 'title':'采集商品',
+                    'mainImages':['https://images.example.test/main.jpg'], 'detailImages':[],
+                    'skus':[{'skuId':'sku-white', 'image':None, 'price':'10.00', 'priceSource':'preset',
+                        'specs':[{'valueId':'1','name':'颜色','value':'白色',
+                                  'image':'https://images.example.test/white.jpg'}]}]}))
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        product = client.get(prefix+'/product', headers=headers).json()['product']
+        assert product['origin'] == 'operations'
+        assert product['productRecordId'] == 'operations:' + candidate_id
+        assert product['skus'][0]['imageUrl'] == 'https://images.example.test/white.jpg'
+        assert product['skus'][0]['price'] is None
+        offer = client.post(prefix+'/offers', headers=headers,
+            json={'platform':'1688','url':'https://detail.1688.com/offer/123456789.html'}).json()
+        match = client.post(prefix+'/offers/'+offer['offerId']+'/matches', headers=headers, json={
+            'libraryProductId':product['productRecordId'], 'skuId':'sku-white', 'sourceSpec':'白色'})
+        assert match.status_code == 201
+        assert client.patch(prefix+'/matches/'+match.json()['matchId']+'/selection', headers=headers,
+                            json={'selected':True}).status_code == 200
+        with app.state.database.sessions.begin() as session:
+            session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
+                operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
+                result={'offerId':'123456789','priceSource':'dropship_selector',
+                        'skus':[{'skuId':'sku-1688','spec':'白色','unitPrice':'8.50','imageUrl':'https://img.alicdn.com/white.jpg'}]}))
+        draft = {'captureVersion':'a'*64, 'offerUrl':'https://detail.1688.com/offer/123456789.html',
+                 'skus':[{'skuId':'sku-white', 'status':'matched', 'supplierSkuId':'sku-1688',
+                          'supplierSpec':'白色', 'unitPrice':'8.50', 'shipping':None, 'salePrice':'20.00'}]}
+        saved = client.put(prefix+'/ai-draft', headers=headers, json=draft)
+        assert saved.status_code == 200 and saved.json()['ready'] is True
+        assert saved.json()['skus'][0]['salePrice'] == '20.00'
+        bad_sku = {**draft, 'skus':[{**draft['skus'][0], 'supplierSkuId':'wrong'}]}
+        assert client.put(prefix+'/ai-draft', headers=headers, json=bad_sku).status_code == 409
+        bad_price = {**draft, 'skus':[{**draft['skus'][0], 'unitPrice':'8.51'}]}
+        assert client.put(prefix+'/ai-draft', headers=headers, json=bad_price).status_code == 409
+        assert client.put(prefix+'/ai-draft', headers=headers, json={**draft, 'captureVersion':'b'*64}).status_code == 409
+        assert client.put(prefix+'/ai-draft', headers=headers, json={**draft,
+            'skus':[{'skuId':'missing','status':'uncertain'}]}).status_code == 409
+        assert client.put(prefix+'/ai-draft', headers=headers, json={**draft,
+            'offerUrl':'https://detail.1688.com/offer/123456789.html?cookie=invalid'}).status_code == 422
+        pending = {**draft, 'skus':[{'skuId':'sku-white', 'status':'uncertain', 'reason':'图片不足'}]}
+        assert client.put(prefix+'/ai-draft', headers=headers, json=pending).json()['ready'] is False
+        with app.state.database.sessions() as session:
+            original = session.get(CapturedProduct, candidate_id)
+            assert original.payload_sha256 == 'a'*64 and original.payload['skus'][0]['price'] == '10.00'
+        assert not calls
+
+
+def test_candidate_without_operations_capture_does_not_query_product_library(tmp_path):
+    app, headers, calls = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, headers, legacy=False)
+        response = client.get(f'/api/v1/candidates/{candidate_id}/sourcing/product', headers=headers)
+        assert response.status_code == 200 and response.json() == {'state':'not_found','product':None}
+        assert not calls

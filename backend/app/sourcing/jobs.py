@@ -1,0 +1,281 @@
+"""Small task bridge between AI and local 1688 account workers."""
+import hashlib
+import json
+import re
+import time
+from decimal import Decimal
+from typing import Annotated, Literal
+from urllib.parse import urlsplit
+from uuid import UUID, uuid4
+
+from fastapi import APIRouter, Depends
+from pydantic import Field, StrictStr, ValidationError, field_validator, model_validator
+from sqlalchemy import and_, or_, select
+from sqlalchemy.exc import IntegrityError
+
+from app.security.access import require_api_access, require_permission
+from app.security.scoped_tokens import Principal
+from app.selection.api import Service
+from app.selection.models import Candidate, CapturedProduct
+from app.selection.schemas import Input
+from app.selection.service import DomainError
+from app.sourcing.models import SourcingJob
+
+router = APIRouter(prefix='/api/v1', tags=['sourcing-worker'])
+LEASE_SECONDS = 600
+MAX_ATTEMPTS = 3
+
+
+class JobInput(Input):
+    operation: Literal['search', 'detail']
+    offer_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^\d{5,30}$', alias='offerId')]
+    offer_url: Annotated[StrictStr | None, Field(default=None, max_length=4096, alias='offerUrl')]
+
+    @model_validator(mode='after')
+    def operation_matches_offer(self):
+        url_id = None
+        if self.offer_url is not None:
+            try:
+                parsed = urlsplit(self.offer_url)
+                match = re.fullmatch(r'/offer/(\d{5,30})\.html', parsed.path)
+                if (parsed.scheme != 'https' or parsed.hostname != 'detail.1688.com'
+                        or parsed.username or parsed.password or parsed.port not in (None, 443) or not match):
+                    raise ValueError('invalid offer URL')
+                url_id = match.group(1)
+            except (ValueError, TypeError):
+                raise ValueError('1688 货源链接无效') from None
+        if self.offer_id is not None and url_id is not None and self.offer_id != url_id:
+            raise ValueError('货源 ID 与链接不一致')
+        self.offer_id = self.offer_id or url_id
+        if (self.operation == 'detail') != (self.offer_id is not None):
+            raise ValueError('货源详情需要商品 ID 或链接')
+        return self
+
+
+def _image(value):
+    if value is None:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host = parsed.hostname or ''
+        if (not isinstance(value, str) or len(value) > 2048 or parsed.scheme != 'https'
+                or parsed.username or parsed.password or parsed.fragment or parsed.port not in (None, 443)
+                or not (host == 'alicdn.com' or host.endswith('.alicdn.com')
+                        or host == '1688.com' or host.endswith('.1688.com'))):
+            raise ValueError('invalid image')
+        if re.search(r'(?i)(?:token|cookie|password|session|sign)=', parsed.query):
+            raise ValueError('invalid image')
+    except (ValueError, TypeError):
+        raise ValueError('图片地址无效') from None
+    return value
+
+
+class SearchOffer(Input):
+    offer_id: Annotated[StrictStr, Field(pattern=r'^\d{5,30}$', alias='offerId')]
+    title: Annotated[StrictStr, Field(default='', max_length=500)]
+    image_url: str | None = Field(default=None, alias='imageUrl')
+    _valid_image = field_validator('image_url')(_image)
+
+
+class SearchResult(Input):
+    offers: list[SearchOffer] = Field(max_length=10)
+
+    @model_validator(mode='after')
+    def unique_offers(self):
+        ids = [item.offer_id for item in self.offers]
+        if len(ids) != len(set(ids)):
+            raise ValueError('货源商品重复')
+        return self
+
+
+class SupplierSku(Input):
+    sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='skuId')]
+    spec: Annotated[StrictStr, Field(min_length=1, max_length=300)]
+    image_url: str | None = Field(default=None, alias='imageUrl')
+    stock: Annotated[int | None, Field(default=None, ge=0, strict=True)]
+    unit_price: Annotated[Decimal | None, Field(default=None, ge=0, le=9999999999, decimal_places=2, alias='unitPrice')]
+    _valid_image = field_validator('image_url')(_image)
+
+
+class DetailResult(Input):
+    offer_id: Annotated[StrictStr, Field(pattern=r'^\d{5,30}$', alias='offerId')]
+    title: Annotated[StrictStr, Field(default='', max_length=500)]
+    image_urls: list[str] = Field(default_factory=list, max_length=30, alias='imageUrls')
+    skus: list[SupplierSku] = Field(max_length=2000)
+    one_piece: bool | None = Field(default=None, alias='onePiece')
+    douyin_waybill: bool | None = Field(default=None, alias='douyinWaybill')
+    price_source: Literal['dropship_selector', 'unavailable'] = Field(alias='priceSource')
+
+    @field_validator('image_urls')
+    @classmethod
+    def valid_images(cls, values):
+        return [_image(value) for value in values]
+
+    @model_validator(mode='after')
+    def valid_skus(self):
+        ids = [sku.sku_id for sku in self.skus]
+        if len(ids) != len(set(ids)):
+            raise ValueError('货源规格重复')
+        if self.price_source == 'unavailable' and any(sku.unit_price is not None for sku in self.skus):
+            raise ValueError('未确认的代发价不能作为代发价返回')
+        return self
+
+
+class ClaimInput(Input):
+    slot_id: UUID = Field(alias='slotId')
+
+
+class ResultInput(Input):
+    slot_id: UUID = Field(alias='slotId')
+    lease_id: UUID = Field(alias='leaseId')
+    status: Literal['success', 'failed']
+    result: dict | None = None
+    error_code: Annotated[StrictStr | None, Field(default=None, pattern=r'^[A-Z][A-Z0-9_]{2,63}$', alias='errorCode')]
+
+    @model_validator(mode='after')
+    def valid_status(self):
+        if self.status == 'success' and (self.result is None or self.error_code is not None):
+            raise ValueError('成功结果格式无效')
+        if self.status == 'failed' and (self.result is not None or self.error_code is None):
+            raise ValueError('失败结果格式无效')
+        return self
+
+
+def _worker(principal):
+    if principal.master or not principal.token_id or not principal.has('sourcing.worker'):
+        raise DomainError(403, '请使用独立的 1688 Worker Token')
+
+
+def _view(job):
+    return {'jobId':job.id, 'candidateId':job.candidate_id, 'captureVersion':job.capture_sha256,
+            'operation':job.operation, 'offerId':job.offer_id, 'state':job.state,
+            'result':job.result, 'errorCode':job.error_code, 'attempts':job.attempts}
+
+
+@router.post('/candidates/{candidate_id}/sourcing/jobs', status_code=202)
+def create_job(candidate_id: UUID, body: JobInput, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('candidate.source'))]):
+    if not principal.has('collection.read'):
+        raise DomainError(403, '需要采集结果读取权限')
+    candidate = svc.candidate(principal, str(candidate_id), lock=True)
+    capture = svc.session.get(CapturedProduct, candidate.id)
+    if capture is None:
+        raise DomainError(409, '请先采集商品到运营中心')
+    images = capture.payload.get('mainImages') if isinstance(capture.payload, dict) else None
+    if not isinstance(images, list) or not images or not isinstance(images[0], str):
+        raise DomainError(409, '采集商品缺少主图')
+    existing = svc.session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
+        SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
+        SourcingJob.offer_id == body.offer_id, SourcingJob.state.in_(['queued', 'running']))
+        .order_by(SourcingJob.created_at.desc()))
+    if existing:
+        return _view(existing)
+    now = int(time.time())
+    job = SourcingJob(id=str(uuid4()), candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
+        operation=body.operation, offer_id=body.offer_id, state='queued', attempts=0, created_at=now, updated_at=now)
+    svc.session.add(job)
+    svc.commit()
+    return _view(job)
+
+
+@router.get('/candidates/{candidate_id}/sourcing/jobs/{job_id}')
+def get_job(candidate_id: UUID, job_id: UUID, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('candidate.read'))]):
+    if not principal.has('collection.read'):
+        raise DomainError(403, '需要采集结果读取权限')
+    svc.candidate(principal, str(candidate_id))
+    job = svc.session.get(SourcingJob, str(job_id))
+    if job is None or job.candidate_id != str(candidate_id):
+        raise DomainError(404, '货源任务不存在')
+    return _view(job)
+
+
+@router.post('/sourcing/worker/claim')
+def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
+    _worker(principal)
+    now, slot = int(time.time()), str(body.slot_id)
+    query = (select(SourcingJob, Candidate).join(Candidate, Candidate.id == SourcingJob.candidate_id)
+        .where(or_(SourcingJob.state == 'queued', and_(SourcingJob.state == 'running',
+            or_(SourcingJob.lease_until < now, and_(SourcingJob.worker_token_id == principal.token_id,
+                SourcingJob.worker_slot == slot))))))
+    if principal.groups is not None:
+        query = query.where(Candidate.group_id.in_(principal.groups))
+    # Existing lease for this account must be returned before another job is claimed.
+    own_query = select(SourcingJob).join(Candidate, Candidate.id == SourcingJob.candidate_id).where(SourcingJob.state == 'running',
+        SourcingJob.worker_token_id == principal.token_id, SourcingJob.worker_slot == slot,
+        SourcingJob.lease_until >= now)
+    if principal.groups is not None:
+        own_query = own_query.where(Candidate.group_id.in_(principal.groups))
+    own = svc.session.scalar(own_query.with_for_update(of=SourcingJob))
+    if own is not None:
+        job = own
+    else:
+        expired_own = svc.session.scalar(select(SourcingJob).where(SourcingJob.state == 'running',
+            SourcingJob.worker_token_id == principal.token_id, SourcingJob.worker_slot == slot,
+            SourcingJob.lease_until < now).with_for_update())
+        if expired_own is not None:
+            expired_own.state = 'failed' if expired_own.attempts >= MAX_ATTEMPTS else 'queued'
+            expired_own.error_code = 'WORKER_LEASE_EXPIRED' if expired_own.state == 'failed' else None
+            expired_own.worker_token_id = expired_own.worker_slot = expired_own.lease_id = None
+            expired_own.lease_until, expired_own.updated_at = None, now
+            svc.session.flush()
+        row = svc.session.execute(query.order_by(SourcingJob.created_at, SourcingJob.id)
+                                  .with_for_update(skip_locked=True, of=SourcingJob).limit(1)).first()
+        if row is None:
+            if expired_own is not None:
+                svc.commit()
+            return {'job':None}
+        job = row.SourcingJob
+        capture = svc.session.get(CapturedProduct, job.candidate_id)
+        if capture is None or capture.payload_sha256 != job.capture_sha256 or job.attempts >= MAX_ATTEMPTS:
+            job.state, job.error_code, job.updated_at = 'failed', 'CAPTURE_CHANGED' if capture is None or capture.payload_sha256 != job.capture_sha256 else 'WORKER_LEASE_EXPIRED', now
+            svc.commit()
+            return {'job':None}
+        job.state, job.worker_token_id, job.worker_slot = 'running', principal.token_id, slot
+        job.lease_id, job.lease_until, job.attempts, job.updated_at = str(uuid4()), now + LEASE_SECONDS, job.attempts + 1, now
+        try:
+            svc.session.commit()
+        except IntegrityError:
+            svc.session.rollback()
+            raise DomainError(409, '该账号正在领取任务，请重试') from None
+    capture = svc.session.get(CapturedProduct, job.candidate_id)
+    if capture is None or capture.payload_sha256 != job.capture_sha256:
+        job.state, job.error_code, job.updated_at = 'failed', 'CAPTURE_CHANGED', now
+        svc.commit()
+        return {'job':None}
+    data = _view(job)
+    data.update({'leaseId':job.lease_id, 'leaseUntil':job.lease_until,
+                 'imageUrl':capture.payload['mainImages'][0] if job.operation == 'search' else None})
+    return {'job':data}
+
+
+@router.post('/sourcing/worker/jobs/{job_id}/result')
+def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
+    _worker(principal)
+    job = svc.session.scalar(select(SourcingJob).where(SourcingJob.id == str(job_id)).with_for_update())
+    now = int(time.time())
+    if (job is None or job.worker_token_id != principal.token_id or job.worker_slot != str(body.slot_id)
+            or job.lease_id != str(body.lease_id)):
+        raise DomainError(404, '货源任务不存在或不属于该 Worker')
+    candidate = svc.candidate(principal, job.candidate_id)
+    capture = svc.session.get(CapturedProduct, candidate.id)
+    if capture is None or capture.payload_sha256 != job.capture_sha256:
+        raise DomainError(409, '采集资料已变化')
+    try:
+        result = ((SearchResult if job.operation == 'search' else DetailResult).model_validate(body.result)
+                  .model_dump(mode='json', by_alias=True)) if body.status == 'success' else None
+    except (ValidationError, TypeError, ValueError):
+        raise DomainError(422, '货源结果格式无效') from None
+    if job.operation == 'detail' and result is not None and result.get('offerId') != job.offer_id:
+        raise DomainError(409, '货源结果与任务不一致')
+    digest = hashlib.sha256(json.dumps({'status':body.status, 'result':result, 'errorCode':body.error_code},
+        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    if job.state in ('success', 'failed'):
+        if job.result_sha256 != digest:
+            raise DomainError(409, '重复回传结果不一致')
+        return {'acknowledged':True}
+    if job.state != 'running' or job.lease_until is None or job.lease_until < now:
+        raise DomainError(409, '货源任务租约已过期')
+    job.state, job.result, job.error_code, job.result_sha256, job.updated_at = body.status, result, body.error_code, digest, now
+    svc.commit()
+    return {'acknowledged':True}

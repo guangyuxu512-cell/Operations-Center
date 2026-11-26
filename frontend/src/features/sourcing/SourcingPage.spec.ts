@@ -1,17 +1,17 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { NConfigProvider, NDialogProvider, NMessageProvider } from 'naive-ui'
-import { defineComponent, h } from 'vue'
+import { defineComponent, h, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import SourcingPage from './SourcingPage.vue'
 
-const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
+const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), aiDraft: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
   deleteOffer: vi.fn(), addMatch: vi.fn(), editMatch: vi.fn(), selectMatch: vi.fn(), deleteMatch: vi.fn(), skuImage: vi.fn(),
   permissions: vi.fn(), capabilities: vi.fn(), submitCollection: vi.fn(), collectionStatus: vi.fn(), push: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { candidateId: 'candidate-1' } }),
   useRouter: () => ({ push: calls.push }) }))
 vi.mock('@/api', () => ({ api: { permissions: calls.permissions, capabilities: calls.capabilities,
   submitCollection: calls.submitCollection, collectionStatus: calls.collectionStatus } }))
-vi.mock('./api', () => ({ sourcingApi: { workspace: calls.workspace, product: calls.product, addOffer: calls.addOffer,
+vi.mock('./api', () => ({ sourcingApi: { workspace: calls.workspace, product: calls.product, aiDraft: calls.aiDraft, addOffer: calls.addOffer,
   editOffer: calls.editOffer, deleteOffer: calls.deleteOffer, addMatch: calls.addMatch, editMatch: calls.editMatch,
   selectMatch: calls.selectMatch, deleteMatch: calls.deleteMatch, skuImage: calls.skuImage } }))
 
@@ -38,6 +38,7 @@ beforeEach(() => {
   calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: true })
   calls.workspace.mockResolvedValue(structuredClone(view))
   calls.product.mockResolvedValue({ state: 'available', product: structuredClone(product) })
+  calls.aiDraft.mockResolvedValue(null)
   calls.addOffer.mockResolvedValue(source)
   calls.addMatch.mockResolvedValue({})
 })
@@ -51,7 +52,74 @@ it('弹窗复用父页面的权限和能力，不重复读取', async () => {
   expect(calls.capabilities).not.toHaveBeenCalled()
   expect(calls.workspace).toHaveBeenCalledExactlyOnceWith('candidate-1')
   expect(calls.product).toHaveBeenCalledExactlyOnceWith('candidate-1')
+  expect(calls.aiDraft).toHaveBeenCalledExactlyOnceWith('candidate-1')
   expect(wrapper.text()).not.toContain('返回候选池')
+  wrapper.unmount()
+})
+
+it('在原 SKU 表中显示 AI 草稿的匹配状态和代发价格', async () => {
+  calls.aiDraft.mockResolvedValue({ captureVersion: 'a'.repeat(64), stale: false, updatedAt: 1,
+    offerUrl: 'https://detail.1688.com/offer/123456789.html', ready: false, skus: [
+      { skuId: 'sku-1', status: 'matched', supplierSkuId: 'source-1', supplierSpec: '白×2', unitPrice: '8.50', salePrice: '20.00', shipping: null, reason: '' },
+      { skuId: 'sku-2', status: 'not_found', supplierSkuId: null, supplierSpec: null, unitPrice: null, salePrice: null, shipping: null, reason: '没有对应规格' },
+    ] })
+  const wrapper = mountPage()
+  await flushPromises()
+  expect(wrapper.text()).toContain('AI 匹配')
+  expect(wrapper.text()).toContain('已匹配')
+  expect(wrapper.text()).toContain('白×2')
+  expect(wrapper.text()).toContain('代发 ¥8.50')
+  expect(wrapper.text()).toContain('售价 ¥20.00')
+  expect(wrapper.text()).toContain('未找到')
+  expect(wrapper.text()).toContain('没有对应规格')
+  expect(wrapper.find('a[href="https://detail.1688.com/offer/123456789.html"]').exists()).toBe(true)
+  expect(calls.submitCollection).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('采集资料变化时不把旧草稿显示成已匹配', async () => {
+  calls.aiDraft.mockResolvedValue({ captureVersion: 'a'.repeat(64), stale: true, updatedAt: 1,
+    offerUrl: 'https://detail.1688.com/offer/123456789.html', ready: true, skus: [
+      { skuId: 'sku-1', status: 'matched', supplierSkuId: 'source-1', supplierSpec: '白×2', unitPrice: '8.50', salePrice: '20.00', shipping: null, reason: '' },
+    ] })
+  const wrapper = mountPage()
+  await flushPromises()
+  expect(wrapper.text()).toContain('采集资料已变化')
+  expect(wrapper.text()).not.toContain('已匹配')
+  wrapper.unmount()
+})
+
+it('切换商品后旧请求不能覆盖当前 AI 匹配', async () => {
+  let finishOld: (value: unknown) => void = () => {}
+  const oldRequest = new Promise(resolve => { finishOld = resolve })
+  const draft = (reason: string) => ({ captureVersion: 'a'.repeat(64), stale: false, updatedAt: 1,
+    offerUrl: 'https://detail.1688.com/offer/123456789.html', ready: false, skus: [
+      { skuId: 'sku-1', status: 'not_found', supplierSkuId: null, supplierSpec: null,
+        unitPrice: null, salePrice: null, shipping: null, reason },
+    ] })
+  calls.aiDraft.mockImplementation((id: string) => id === 'candidate-1' ? oldRequest : Promise.resolve(draft('当前商品')))
+  const selected = ref('candidate-1')
+  const App = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NDialogProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SourcingPage, { candidateId: selected.value }) }),
+  }) }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  selected.value = 'candidate-2'
+  await flushPromises()
+  expect(wrapper.text()).toContain('当前商品')
+  finishOld(draft('旧商品'))
+  await flushPromises()
+  expect(wrapper.text()).toContain('当前商品')
+  expect(wrapper.text()).not.toContain('旧商品')
+  wrapper.unmount()
+})
+
+it('没有采集读取权限时不请求 AI 草稿', async () => {
+  const wrapper = mountPage({ candidateId: 'candidate-1', initialPermissions: ['candidate.read'],
+    initialCapabilities: { selectionExecution: false, centralSchedule: false, collector: false } })
+  await flushPromises()
+  expect(calls.aiDraft).not.toHaveBeenCalled()
+  expect(wrapper.text()).not.toContain('AI 匹配')
   wrapper.unmount()
 })
 

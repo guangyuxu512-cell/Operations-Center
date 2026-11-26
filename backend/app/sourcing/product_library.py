@@ -8,7 +8,7 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from app.config import Settings
-from app.selection.models import Candidate, CollectionSubmission
+from app.selection.models import Candidate, CollectionSubmission, NativeCollectionJob
 from app.selection.service import DomainError, SelectionService
 from app.selection.worker_delivery import _safe_origin
 
@@ -42,36 +42,33 @@ def _token(settings: Settings) -> str:
 
 
 async def product(service: SelectionService, candidate: Candidate, settings: Settings, *, transport=None):
+    # The new collector stores its product in operations; never fetch the library
+    # when that capture exists. Historical library-only candidates still work.
+    from app.sourcing.captured_product import project
+    captured = project(service.session, candidate)
+    if captured is not None:
+        return captured
+    native = service.session.scalar(select(NativeCollectionJob.id).where(
+        NativeCollectionJob.candidate_id == candidate.id))
+    if native is not None:
+        return {'state': 'not_found', 'product': None}
+    # A candidate that has never been collected to the library must not be
+    # matched against a coincidental product there. Only explicit legacy
+    # submissions already completed in the library can use the old path.
+    submission = service.session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
+    if (submission is None or submission.relay_mode != 'legacy' or submission.state != 'completed'
+            or submission.item_status not in ('saved', 'exists') or not submission.product_library_id):
+        return {'state': 'not_found', 'product': None}
     try:
         origin = _safe_origin(settings.product_library_origin)
     except HTTPException:
         raise DomainError(503, '商品库地址未配置') from None
     token = _token(settings)
-    submission = service.session.scalar(select(CollectionSubmission).where(CollectionSubmission.candidate_id == candidate.id))
-    saved_id = (submission.product_library_id if submission and submission.state == 'completed'
-                and submission.item_status in ('saved', 'exists') else None)
+    saved_id = submission.product_library_id
     headers = {'Authorization': 'Bearer ' + token, 'User-Agent': 'Operations-Center/1.0'}
     try:
         async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False,
                                      headers=headers, transport=transport) as client:
-            if not saved_id:
-                if not _PRODUCT_ID.fullmatch(candidate.product_id):
-                    return {'state': 'not_found', 'product': None}
-                response = await client.get(origin + '/api/v1/products', params={
-                    'productId': candidate.product_id, 'platform': candidate.platform, 'limit': '2', 'includeTotal': 'false'})
-                _check(response)
-                listing = response.json()
-                items = listing.get('items') if isinstance(listing, dict) else None
-                if not isinstance(items, list):
-                    raise ValueError('invalid list')
-                matching = [row for row in items if isinstance(row, dict)
-                            and row.get('source_platform') == candidate.platform
-                            and candidate.product_id in (row.get('source_product_id'), row.get('product_id'))]
-                if not matching:
-                    return {'state': 'not_found', 'product': None}
-                if len(matching) != 1 or len(items) != 1:
-                    raise DomainError(409, '商品库中存在多个对应商品，请先核实')
-                saved_id = matching[0].get('product_id')
             if not isinstance(saved_id, str) or not _PRODUCT_ID.fullmatch(saved_id):
                 raise ValueError('invalid product id')
             response = await client.get(origin + '/api/v1/products/' + quote(saved_id, safe=''))

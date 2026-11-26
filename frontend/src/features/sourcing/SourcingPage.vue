@@ -7,7 +7,7 @@ import type { DataTableColumns } from 'naive-ui'
 import { api, type Candidate, type Capabilities } from '@/api'
 import DataTable from '@/shared/components/DataTable.vue'
 import { collectionLabels } from '@/features/collection/status'
-import { sourcingApi, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
+import { sourcingApi, type AiSourcingDraft, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
 import SkuImage from './SkuImage.vue'
 
 type Sku = SourceProduct['skus'][number]
@@ -18,8 +18,10 @@ const candidateId = computed(() => props.candidateId || String(route.params.cand
 const permissions = ref(new Set<string>())
 const capabilities = ref<Capabilities>({ selectionExecution: false, centralSchedule: false, collector: false })
 const workspace = ref<Workspace | null>(null), product = ref<SourceProduct | null>(null)
+const aiDraft = ref<AiSourcingDraft | null>(null)
 const loading = ref(false), productLoading = ref(false), collecting = ref(false)
 const error = ref(''), productError = ref(''), productState = ref<'unknown' | 'available' | 'not_found'>('unknown')
+const aiDraftError = ref('')
 let generation = 0
 const can = (permission: string) => permissions.value.has(permission)
 const offerOptions = computed(() => (workspace.value?.offers ?? []).map(offer => ({
@@ -27,6 +29,7 @@ const offerOptions = computed(() => (workspace.value?.offers ?? []).map(offer =>
 })))
 const offerById = computed(() => new Map((workspace.value?.offers ?? []).map(offer => [offer.offerId, offer])))
 const skuIds = computed(() => new Set((product.value?.skus ?? []).map(sku => sku.skuId)))
+const aiSkuById = computed(() => new Map((aiDraft.value?.skus ?? []).map(sku => [sku.skuId, sku])))
 
 function platformLabel(value: SourcePlatform) {
   return value === 'pinduoduo' ? '拼多多' : value === '1688' ? '1688' : '其他'
@@ -67,9 +70,18 @@ async function loadProduct(id = candidateId.value, current = generation) {
     if (current === generation) { product.value = null; productState.value = 'unknown'; productError.value = failure instanceof Error ? failure.message : '商品库暂不可用' }
   } finally { if (current === generation) productLoading.value = false }
 }
+async function loadAiDraft(id = candidateId.value, current = generation) {
+  if (!can('collection.read')) return
+  try {
+    const result = await sourcingApi.aiDraft(id)
+    if (current === generation) { aiDraft.value = result; aiDraftError.value = '' }
+  } catch (failure) {
+    if (current === generation) { aiDraft.value = null; aiDraftError.value = failure instanceof Error ? failure.message : 'AI 匹配读取失败' }
+  }
+}
 async function initialize(id: string) {
   const current = ++generation
-  workspace.value = null; product.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''
+  workspace.value = null; product.value = null; aiDraft.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''; aiDraftError.value = ''
   loading.value = true
   try {
     if (props.initialPermissions && props.initialCapabilities) {
@@ -79,7 +91,7 @@ async function initialize(id: string) {
       if (current !== generation) return
       permissions.value = new Set(info.items.filter(item => item.canGrant).map(item => item.id)); capabilities.value = caps
     }
-    await Promise.all([loadWorkspace(id, current), loadProduct(id, current)])
+    await Promise.all([loadWorkspace(id, current), loadProduct(id, current), loadAiDraft(id, current)])
   } catch (failure) {
     if (current === generation) error.value = failure instanceof Error ? failure.message : '加载失败'
   } finally { if (current === generation) loading.value = false }
@@ -169,9 +181,10 @@ async function collect() {
   finally { collecting.value = false }
 }
 async function refreshCollection() {
-  try { await api.collectionStatus(candidateId.value); await Promise.all([loadWorkspace(), loadProduct()]) }
+  try { await api.collectionStatus(candidateId.value); await Promise.all([loadWorkspace(), loadProduct(), loadAiDraft()]) }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '状态读取失败') }
 }
+async function refreshProduct() { await Promise.all([loadProduct(), loadAiDraft()]) }
 
 const skuColumns = computed<DataTableColumns<Sku>>(() => [
   { title: '商品规格', key: 'name', minWidth: 150, render: row => h('div', { class: 'sku-cell' }, [
@@ -183,6 +196,17 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     const match = workspace.value?.matches.find(item => item.selected && item.libraryProductId === product.value?.productLibraryId && item.skuId === row.skuId)
     return match ? `${platformLabel(offerById.value.get(match.offerId)?.platform ?? 'other')} · ${match.sourceSpec}` : '待匹配'
   } },
+  ...(aiDraft.value ? [{ title: 'AI 匹配', key: 'ai-match', minWidth: 180, render: (row: Sku) => {
+    const match = aiSkuById.value.get(row.skuId)
+    if (!match) return '—'
+    if (aiDraft.value?.stale) return '采集资料已变化，待核对'
+    const status = match.status === 'matched' ? '已匹配' : match.status === 'not_found' ? '未找到' : '待确认'
+    return h('div', [h('div', status),
+      ...(match.supplierSpec ? [h('div', { class: 'muted' }, match.supplierSpec)] : []),
+      ...(match.unitPrice != null ? [h('div', { class: 'muted' }, `代发 ¥${match.unitPrice}`)] : []),
+      ...(match.salePrice != null ? [h('div', { class: 'muted' }, `售价 ¥${match.salePrice}`)] : []),
+      ...(match.reason ? [h('div', { class: 'muted' }, match.reason)] : [])])
+  } }] : []),
   { title: '操作', key: 'actions', width: 100, render: row => can('candidate.source')
     ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length, onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null },
 ])
@@ -235,15 +259,16 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
         <NSpace class="overview__actions">
           <NButton v-if="can('collection.submit') && capabilities.collector && !workspace.candidate.collection?.taskId" size="small" :loading="collecting" @click="collect">采集商品</NButton>
           <NButton v-if="can('collection.read') && workspace.candidate.collection?.taskId" size="small" @click="refreshCollection">刷新采集状态</NButton>
-          <NButton v-if="can('collection.read')" size="small" :loading="productLoading" @click="loadProduct()">刷新商品</NButton>
+          <NButton v-if="can('collection.read')" size="small" :loading="productLoading" @click="refreshProduct()">刷新商品</NButton>
         </NSpace>
       </div>
       <div class="sourcing-grid">
         <section class="panel list-panel">
-          <div class="panel-title"><strong>商品 SKU</strong><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></div>
+          <div class="panel-title"><strong>商品 SKU</strong><NSpace align="center"><a v-if="safeLink(aiDraft?.offerUrl)" :href="safeLink(aiDraft?.offerUrl) || ''" target="_blank" rel="noopener noreferrer">AI 货源</a><NTag v-if="aiDraft?.stale" size="small" type="warning">采集资料已变化</NTag><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></NSpace></div>
+          <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
           <div v-if="productError" class="muted">{{ productError }}</div>
           <div v-else-if="productState === 'not_found'" class="muted">商品库暂无该商品</div>
-          <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="500" viewport="fill" empty-description="暂无 SKU" />
+          <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="aiDraft ? 680 : 500" viewport="fill" empty-description="暂无 SKU" />
           <div v-if="product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
             <SkuImage v-for="(image, index) in product.skuImages" :key="index" :candidate-id="candidateId" :url="image.imageUrl" :position="image.imageIndex" />
           </div></div>
