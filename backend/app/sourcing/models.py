@@ -20,6 +20,7 @@ class SourceOffer(Base):
     url: Mapped[str] = mapped_column(String(2048), nullable=False)
     url_hash: Mapped[str] = mapped_column(String(64), nullable=False)
     title: Mapped[str] = mapped_column(String(200), nullable=False, default='')
+    ai_info: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -40,6 +41,7 @@ class SourceMatch(Base):
     candidate_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     library_product_id: Mapped[str] = mapped_column(String(160), nullable=False)
     sku_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    merchant_code: Mapped[str | None] = mapped_column(String(200), index=True)
     sku_name: Mapped[str] = mapped_column(String(500), nullable=False)
     source_spec: Mapped[str] = mapped_column(String(300), nullable=False)
     unit_price: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
@@ -47,6 +49,7 @@ class SourceMatch(Base):
     shipping: Mapped[Decimal | None] = mapped_column(Numeric(12, 2))
     price_recorded_at: Mapped[int | None] = mapped_column(Integer)
     selected: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    ai_info: Mapped[dict | None] = mapped_column(JSON)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 

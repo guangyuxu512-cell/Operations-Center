@@ -6,6 +6,7 @@ import SourcingPage from './SourcingPage.vue'
 
 const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), aiDraft: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
   deleteOffer: vi.fn(), addMatch: vi.fn(), editMatch: vi.fn(), selectMatch: vi.fn(), deleteMatch: vi.fn(), skuImage: vi.fn(),
+  salePrice: vi.fn(), transfer: vi.fn(),
   permissions: vi.fn(), capabilities: vi.fn(), submitCollection: vi.fn(), collectionStatus: vi.fn(), push: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { candidateId: 'candidate-1' } }),
   useRouter: () => ({ push: calls.push }) }))
@@ -13,7 +14,8 @@ vi.mock('@/api', () => ({ api: { permissions: calls.permissions, capabilities: c
   submitCollection: calls.submitCollection, collectionStatus: calls.collectionStatus } }))
 vi.mock('./api', () => ({ sourcingApi: { workspace: calls.workspace, product: calls.product, aiDraft: calls.aiDraft, addOffer: calls.addOffer,
   editOffer: calls.editOffer, deleteOffer: calls.deleteOffer, addMatch: calls.addMatch, editMatch: calls.editMatch,
-  selectMatch: calls.selectMatch, deleteMatch: calls.deleteMatch, skuImage: calls.skuImage } }))
+  selectMatch: calls.selectMatch, deleteMatch: calls.deleteMatch, skuImage: calls.skuImage,
+  salePrice: calls.salePrice, transfer: calls.transfer } }))
 
 const source = { offerId: 'offer-1', candidateId: 'candidate-1', platform: 'pinduoduo',
   url: 'https://pdd.example.test/item', title: '拼多多货源', createdAt: 1, updatedAt: 1 }
@@ -57,7 +59,7 @@ it('弹窗复用父页面的权限和能力，不重复读取', async () => {
   wrapper.unmount()
 })
 
-it('在原 SKU 表中显示 AI 草稿的匹配状态和代发价格', async () => {
+it('在原 SKU 表中显示 AI 草稿的匹配状态和未核实价格', async () => {
   calls.aiDraft.mockResolvedValue({ captureVersion: 'a'.repeat(64), stale: false, updatedAt: 1,
     offerUrl: 'https://detail.1688.com/offer/123456789.html', ready: false, skus: [
       { skuId: 'sku-1', status: 'matched', supplierSkuId: 'source-1', supplierSpec: '白×2', unitPrice: '8.50', salePrice: '20.00', shipping: null, reason: '' },
@@ -68,12 +70,45 @@ it('在原 SKU 表中显示 AI 草稿的匹配状态和代发价格', async () =
   expect(wrapper.text()).toContain('AI 匹配')
   expect(wrapper.text()).toContain('已匹配')
   expect(wrapper.text()).toContain('白×2')
-  expect(wrapper.text()).toContain('代发 ¥8.50')
+  expect(wrapper.text()).toContain('参考 ¥8.50')
   expect(wrapper.text()).toContain('售价 ¥20.00')
   expect(wrapper.text()).toContain('未找到')
   expect(wrapper.text()).toContain('没有对应规格')
   expect(wrapper.find('a[href="https://detail.1688.com/offer/123456789.html"]').exists()).toBe(true)
   expect(calls.submitCollection).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async () => {
+  const second = { ...source, offerId: 'offer-2', title: '1688 货源', platform: '1688', aiScore: 94 }
+  const first = { ...source, aiScore: 98 }
+  const match = { matchId:'match-1', offerId:'offer-1', libraryProductId:'manual:12345678', skuId:'sku-1',
+    skuName:'白色两只装', sourceSpec:'白色', unitPrice:'8.50', quantity:1, shipping:null, goodsCost:'8.50',
+    totalCost:null, priceRecordedAt:1, selected:true, supplierSkuId:'source-1', aiScore:98, priceSource:'dropship_selector' }
+  calls.workspace.mockResolvedValue({ ...view, offers:[first, second], matches:[
+    match, { ...match, matchId:'match-2', offerId:'offer-2', selected:false, sourceSpec:'白色两件', aiScore:91 },
+  ] })
+  calls.product.mockResolvedValue({ state:'available', product:{ ...product, skus:[
+    { ...product.skus[0], merchantCode:'SY123' }, product.skus[1],
+  ] } })
+  calls.aiDraft.mockResolvedValue({ captureVersion:'a'.repeat(64), stale:false, updatedAt:1, offerUrl:null,
+    ready:true, skus:[{ skuId:'sku-1', status:'matched', supplierSkuId:'source-1', supplierSpec:'白色',
+      unitPrice:'8.50', salePrice:'20.00', shipping:null, reason:'' }] })
+  calls.selectMatch.mockResolvedValue({})
+  const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
+  await flushPromises()
+  expect(wrapper.text()).toContain('SY123')
+  expect(wrapper.text()).toContain('AI 98 分')
+  expect(wrapper.text()).toContain('AI 94 分')
+  expect(wrapper.text()).toContain('代发 ¥8.50')
+  await wrapper.findAll('button').find(button => button.text() === '备选 1')!.trigger('click')
+  await flushPromises()
+  expect(document.body.textContent).toContain('白色两件')
+  expect(document.body.textContent).toContain('91 分')
+  ;[...document.querySelectorAll<HTMLButtonElement>('.alternatives-modal button')]
+    .find(button => button.textContent?.trim() === '选用')!.click()
+  await flushPromises()
+  expect(calls.selectMatch).toHaveBeenCalledWith('candidate-1', 'match-2', true)
   wrapper.unmount()
 })
 

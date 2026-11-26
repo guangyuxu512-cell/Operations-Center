@@ -30,6 +30,13 @@ const offerOptions = computed(() => (workspace.value?.offers ?? []).map(offer =>
 const offerById = computed(() => new Map((workspace.value?.offers ?? []).map(offer => [offer.offerId, offer])))
 const skuIds = computed(() => new Set((product.value?.skus ?? []).map(sku => sku.skuId)))
 const aiSkuById = computed(() => new Map((aiDraft.value?.skus ?? []).map(sku => [sku.skuId, sku])))
+const alternativesModal = ref(false), activeSku = ref<Sku | null>(null)
+const alternatives = computed(() => (workspace.value?.matches ?? []).filter(match =>
+  match.libraryProductId === product.value?.productLibraryId && match.skuId === activeSku.value?.skuId))
+const skuMatches = (sku: Sku) => (workspace.value?.matches ?? []).filter(match =>
+  match.libraryProductId === product.value?.productLibraryId && match.skuId === sku.skuId)
+const selectedMatch = (sku: Sku) => skuMatches(sku).find(match => match.selected)
+function showAlternatives(sku: Sku) { activeSku.value = sku; alternativesModal.value = true }
 
 function platformLabel(value: SourcePlatform) {
   return value === 'pinduoduo' ? '拼多多' : value === '1688' ? '1688' : '其他'
@@ -46,6 +53,7 @@ function sourceStatus(match: SkuMatch) {
   if (productState.value === 'unknown') return match.selected ? '已选用（未核验）' : '未核验'
   if (productState.value === 'available' && product.value
       && (product.value.productLibraryId !== match.libraryProductId || !skuIds.value.has(match.skuId))) return '原 SKU 已变化'
+  if (match.captureVersion && product.value?.captureVersion && match.captureVersion !== product.value.captureVersion) return '原 SKU 已变化'
   return match.selected ? '已选用' : '备选'
 }
 function formatTime(value: number | null) {
@@ -122,25 +130,27 @@ async function saveOffer() {
     const data = { ...offerForm.value, url: offerForm.value.url.trim(), title: offerForm.value.title.trim() }
     if (editingOffer.value) await sourcingApi.editOffer(candidateId.value, editingOffer.value.offerId, data)
     else await sourcingApi.addOffer(candidateId.value, data)
-    offerModal.value = false; await loadWorkspace(); message.success('已保存')
+    offerModal.value = false; await Promise.all([loadWorkspace(), loadAiDraft()]); message.success('已保存')
   } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
   finally { offerSaving.value = false }
 }
 async function removeOffer(offer: Offer) {
-  try { await sourcingApi.deleteOffer(candidateId.value, offer.offerId); await loadWorkspace(); message.success('已删除') }
+  try { await sourcingApi.deleteOffer(candidateId.value, offer.offerId); await Promise.all([loadWorkspace(), loadAiDraft()]); message.success('已删除') }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '删除失败') }
 }
 
 const matchModal = ref(false), editingMatch = ref<SkuMatch | null>(null), matchSku = ref<Sku | null>(null), matchSaving = ref(false)
 const matchOfferId = ref<string | null>(null)
-const matchForm = ref({ sourceSpec: '', unitPrice: '', quantity: 1, shipping: '' })
+const matchForm = ref<{ sourceSpec: string; unitPrice: string; quantity: number; shipping: string; supplierSkuId: string; aiScore: number | null; reason: string }>(
+  { sourceSpec: '', unitPrice: '', quantity: 1, shipping: '', supplierSkuId: '', aiScore: null, reason: '' })
 function openMatch(sku: Sku) {
   editingMatch.value = null; matchSku.value = sku; matchOfferId.value = workspace.value?.offers[0]?.offerId ?? null
-  matchForm.value = { sourceSpec: '', unitPrice: '', quantity: 1, shipping: '' }; matchModal.value = true
+  matchForm.value = { sourceSpec: '', unitPrice: '', quantity: 1, shipping: '', supplierSkuId: '', aiScore: null, reason: '' }; matchModal.value = true
 }
 function editMatch(row: SkuMatch) {
   editingMatch.value = row; matchSku.value = null; matchOfferId.value = row.offerId
-  matchForm.value = { sourceSpec: row.sourceSpec, unitPrice: row.unitPrice ?? '', quantity: row.quantity, shipping: row.shipping ?? '' }
+  matchForm.value = { sourceSpec: row.sourceSpec, unitPrice: row.unitPrice ?? '', quantity: row.quantity,
+    shipping: row.shipping ?? '', supplierSkuId: row.supplierSkuId ?? '', aiScore: row.aiScore ?? null, reason: row.reason ?? '' }
   matchModal.value = true
 }
 function money(value: string) {
@@ -157,20 +167,24 @@ async function saveMatch() {
       throw new Error('货源份数必须是 1 到 100000 的整数')
     const data: MatchEdit = { sourceSpec: matchForm.value.sourceSpec.trim(), unitPrice: money(matchForm.value.unitPrice),
       quantity: matchForm.value.quantity, shipping: money(matchForm.value.shipping) }
+    if (matchForm.value.supplierSkuId.trim() || editingMatch.value?.supplierSkuId)
+      data.supplierSkuId = matchForm.value.supplierSkuId.trim() || null
+    if (matchForm.value.aiScore !== null || editingMatch.value?.aiScore != null) data.aiScore = matchForm.value.aiScore
+    if (matchForm.value.reason.trim() || editingMatch.value?.reason) data.reason = matchForm.value.reason.trim()
     if (editingMatch.value) await sourcingApi.editMatch(candidateId.value, editingMatch.value.matchId, data)
     else if (product.value && matchSku.value) await sourcingApi.addMatch(candidateId.value, matchOfferId.value,
       { ...data, libraryProductId: product.value.productLibraryId, skuId: matchSku.value.skuId })
     else throw new Error('请先读取商品 SKU')
-    matchModal.value = false; await loadWorkspace(); message.success('已保存')
+    matchModal.value = false; await Promise.all([loadWorkspace(), loadAiDraft()]); message.success('已保存')
   } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
   finally { matchSaving.value = false }
 }
 async function toggleMatch(row: SkuMatch) {
-  try { await sourcingApi.selectMatch(candidateId.value, row.matchId, !row.selected); await loadWorkspace() }
+  try { await sourcingApi.selectMatch(candidateId.value, row.matchId, !row.selected); await Promise.all([loadWorkspace(), loadAiDraft()]) }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '操作失败') }
 }
 async function removeMatch(row: SkuMatch) {
-  try { await sourcingApi.deleteMatch(candidateId.value, row.matchId); await loadWorkspace(); message.success('已删除') }
+  try { await sourcingApi.deleteMatch(candidateId.value, row.matchId); await Promise.all([loadWorkspace(), loadAiDraft()]); message.success('已删除') }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '删除失败') }
 }
 async function collect() {
@@ -186,41 +200,69 @@ async function refreshCollection() {
 }
 async function refreshProduct() { await Promise.all([loadProduct(), loadAiDraft()]) }
 
+const priceModal = ref(false), priceSku = ref<Sku | null>(null), priceValue = ref(''), priceSaving = ref(false)
+function openPrice(sku: Sku) {
+  priceSku.value = sku; priceValue.value = aiSkuById.value.get(sku.skuId)?.salePrice ?? ''; priceModal.value = true
+}
+async function savePrice() {
+  if (!priceSku.value || !aiDraft.value || priceSaving.value) return
+  priceSaving.value = true
+  try {
+    aiDraft.value = await sourcingApi.salePrice(candidateId.value, priceSku.value.skuId, aiDraft.value.captureVersion, money(priceValue.value))
+    priceModal.value = false; message.success('已保存')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
+  finally { priceSaving.value = false }
+}
+const transferModal = ref(false), transferring = ref(false)
+async function transferProduct() {
+  if (transferring.value) return
+  transferring.value = true
+  try {
+    await sourcingApi.transfer(candidateId.value)
+    transferModal.value = false; message.success('已转入商品库')
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '转入失败') }
+  finally { transferring.value = false }
+}
+
 const skuColumns = computed<DataTableColumns<Sku>>(() => [
-  { title: '商品规格', key: 'name', minWidth: 150, render: row => h('div', { class: 'sku-cell' }, [
+  { title: '商品 SKU', key: 'name', minWidth: 200, render: row => h('div', { class: 'sku-cell' }, [
     h(SkuImage, { candidateId: candidateId.value, url: row.imageUrl, position: row.imageIndex }),
-    h('span', row.name || row.skuId),
+    h('div', [h('div', row.name || row.skuId), h('div', { class: 'muted' }, row.merchantCode || '')]),
   ]) },
-  { title: '商品价格', key: 'price', width: 110, render: row => row.price == null ? '—' : `¥${row.price}` },
-  { title: '货源', key: 'selected', width: 150, render: row => {
-    const match = workspace.value?.matches.find(item => item.selected && item.libraryProductId === product.value?.productLibraryId && item.skuId === row.skuId)
-    return match ? `${platformLabel(offerById.value.get(match.offerId)?.platform ?? 'other')} · ${match.sourceSpec}` : '待匹配'
+  { title: '当前选用', key: 'selected', minWidth: 150, render: row => {
+    const match = selectedMatch(row), offer = match && offerById.value.get(match.offerId)
+    const legacy = aiSkuById.value.get(row.skuId)
+    const link = safeLink(offer?.url || (legacy?.status === 'matched' ? aiDraft.value?.offerUrl : null))
+    return link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, offer?.title || platformLabel(offer?.platform ?? '1688')) : '待匹配'
   } },
-  ...(aiDraft.value ? [{ title: 'AI 匹配', key: 'ai-match', minWidth: 180, render: (row: Sku) => {
-    const match = aiSkuById.value.get(row.skuId)
-    if (!match) return '—'
-    if (aiDraft.value?.stale) return '采集资料已变化，待核对'
-    const status = match.status === 'matched' ? '已匹配' : match.status === 'not_found' ? '未找到' : '待确认'
-    return h('div', [h('div', status),
-      ...(match.supplierSpec ? [h('div', { class: 'muted' }, match.supplierSpec)] : []),
-      ...(match.unitPrice != null ? [h('div', { class: 'muted' }, `代发 ¥${match.unitPrice}`)] : []),
-      ...(match.salePrice != null ? [h('div', { class: 'muted' }, `售价 ¥${match.salePrice}`)] : []),
-      ...(match.reason ? [h('div', { class: 'muted' }, match.reason)] : [])])
-  } }] : []),
-  { title: '操作', key: 'actions', width: 100, render: row => can('candidate.source')
-    ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length, onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null },
-])
-const offerColumns = computed<DataTableColumns<Offer>>(() => [
-  { title: '平台', key: 'platform', width: 90, render: row => platformLabel(row.platform) },
-  { title: '货源', key: 'title', minWidth: 180, render: row => {
-    const link = safeLink(row.url)
-    return link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, row.title || '打开链接') : '链接无效'
+  { title: 'AI 匹配', key: 'ai-match', minWidth: 110, render: row => {
+    const match = selectedMatch(row), ai = aiSkuById.value.get(row.skuId)
+    if (aiDraft.value?.stale || (match && sourceStatus(match) === '原 SKU 已变化')) return '采集资料已变化，待核对'
+    const status = ai?.status === 'matched' || match ? '已匹配' : ai?.status === 'not_found' ? '未找到' : '待匹配'
+    return h('div', [h('div', status), ...(match?.aiScore != null ? [h('div', { class: 'muted' }, match.aiScore + ' 分')] : []),
+      ...(ai?.reason ? [h('div', { class: 'muted' }, ai.reason)] : [])])
   } },
-  { title: '对应', key: 'count', width: 80, render: row => `${workspace.value?.matches.filter(match => match.offerId === row.offerId).length ?? 0} 项` },
-  { title: '操作', key: 'actions', width: 125, render: row => can('candidate.source') ? h(NSpace, { size: 10 }, { default: () => [
-    h(NButton, { text: true, type: 'primary', onClick: () => openOffer(row) }, { default: () => '编辑' }),
-    h(NPopconfirm, { onPositiveClick: () => removeOffer(row) }, { trigger: () => h(NButton, { text: true, type: 'error' }, { default: () => '删除' }), default: () => '删除该链接及其 SKU 对应关系？' }),
-  ] }) : null },
+  { title: '货源规格', key: 'spec', minWidth: 130, render: row => selectedMatch(row)?.sourceSpec || aiSkuById.value.get(row.skuId)?.supplierSpec || '—' },
+  { title: '货源价', key: 'unitPrice', width: 105, render: row => {
+    const match = selectedMatch(row), price = match?.unitPrice ?? aiSkuById.value.get(row.skuId)?.unitPrice
+    return price == null ? '—' : (match?.priceSource === 'dropship_selector' ? '代发 ¥' : '参考 ¥') + price
+  } },
+  { title: '运费', key: 'shipping', width: 90, render: row => {
+    const shipping = selectedMatch(row)?.shipping ?? aiSkuById.value.get(row.skuId)?.shipping
+    return shipping == null ? '待确认' : '¥' + shipping
+  } },
+  { title: '销售价', key: 'salePrice', width: 120, render: row => {
+    const price = aiSkuById.value.get(row.skuId)?.salePrice
+    return price == null ? '—' : '售价 ¥' + price
+  } },
+  { title: '操作', key: 'actions', width: 215, render: row => h(NSpace, { size: 8 }, { default: () => [
+    h(NButton, { text: true, type: 'primary', disabled: !skuMatches(row).length, onClick: () => showAlternatives(row) },
+      { default: () => '备选 ' + skuMatches(row).filter(match => !match.selected).length }),
+    can('candidate.source') ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length,
+      onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
+    can('candidate.source') && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
+      disabled: !!aiDraft.value?.stale, onClick: () => openPrice(row) }, { default: () => '售价' }) : null,
+  ] }) },
 ])
 const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
   { title: '商品 SKU', key: 'skuName', minWidth: 140, render: row => row.skuName || row.skuId },
@@ -229,6 +271,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     return offer && link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, offer.title || platformLabel(offer.platform)) : '—'
   } },
   { title: '货源规格', key: 'sourceSpec', minWidth: 130 },
+  { title: 'AI 评分', key: 'aiScore', width: 90, render: row => row.aiScore == null ? '—' : row.aiScore + ' 分' },
   { title: '采购费用', key: 'price', width: 190, render: row => h('div', [
     h('div', row.unitPrice == null ? '单价未知' : `¥${row.unitPrice} × ${row.quantity} = ¥${row.goodsCost}`),
     h('div', { class: 'muted' }, row.shipping == null ? '运费未知' : `运费 ¥${row.shipping} · 合计 ${row.totalCost == null ? '未知' : `¥${row.totalCost}`}`),
@@ -262,29 +305,42 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
           <NButton v-if="can('collection.read')" size="small" :loading="productLoading" @click="refreshProduct()">刷新商品</NButton>
         </NSpace>
       </div>
-      <div class="sourcing-grid">
-        <section class="panel list-panel">
-          <div class="panel-title"><strong>商品 SKU</strong><NSpace align="center"><a v-if="safeLink(aiDraft?.offerUrl)" :href="safeLink(aiDraft?.offerUrl) || ''" target="_blank" rel="noopener noreferrer">AI 货源</a><NTag v-if="aiDraft?.stale" size="small" type="warning">采集资料已变化</NTag><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></NSpace></div>
-          <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
-          <div v-if="productError" class="muted">{{ productError }}</div>
-          <div v-else-if="productState === 'not_found'" class="muted">商品库暂无该商品</div>
-          <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="aiDraft ? 680 : 500" viewport="fill" empty-description="暂无 SKU" />
-          <div v-if="product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
-            <SkuImage v-for="(image, index) in product.skuImages" :key="index" :candidate-id="candidateId" :url="image.imageUrl" :position="image.imageIndex" />
-          </div></div>
-        </section>
-        <section class="panel list-panel">
-          <div class="panel-title"><strong>货源链接</strong><NButton v-if="can('candidate.source')" size="small" type="primary" @click="openOffer()">添加货源</NButton></div>
-          <DataTable :columns="offerColumns" :data="workspace.offers" :row-key="row => (row as Offer).offerId" :scroll-x="500" viewport="fill" show-header-when-empty empty-description="暂无货源" />
-          <div v-if="workspace.previousSource.reference" class="legacy muted">原有货源：<a v-if="safeLink(workspace.previousSource.reference)" :href="safeLink(workspace.previousSource.reference) || ''" target="_blank" rel="noopener noreferrer">{{ workspace.previousSource.reference }}</a><span v-else>{{ workspace.previousSource.reference }}</span>
-            <NButton v-if="can('candidate.source') && safeLink(workspace.previousSource.reference)" text type="primary" @click="importPreviousSource">加入货源</NButton>
+      <section class="panel offers-panel">
+        <div class="panel-title"><strong>候选货源</strong><NButton v-if="can('candidate.source')" size="small" type="primary" @click="openOffer()">添加货源</NButton></div>
+        <div class="offer-list">
+          <div v-for="offer in workspace.offers" :key="offer.offerId" class="offer-card">
+            <NImage v-if="offer.imageUrl" :src="offer.imageUrl" :width="42" :height="42" object-fit="cover" />
+            <div class="offer-card__body">
+              <a v-if="safeLink(offer.url)" :href="safeLink(offer.url) || ''" target="_blank" rel="noopener noreferrer">{{ offer.title || platformLabel(offer.platform) + '货源' }}</a>
+              <span v-else>链接无效</span>
+              <div class="muted">{{ platformLabel(offer.platform) }} · {{ new Set(workspace.matches.filter(match => match.offerId === offer.offerId).map(match => match.skuId)).size }} 个 SKU</div>
+            </div>
+            <span v-if="offer.aiScore != null" class="offer-score">AI {{ offer.aiScore }} 分</span>
+            <NSpace v-if="can('candidate.source')" size="small">
+              <NButton text type="primary" @click="openOffer(offer)">编辑</NButton>
+              <NPopconfirm @positive-click="removeOffer(offer)"><template #trigger><NButton text type="error">删除</NButton></template>删除该链接及其 SKU 对应关系？</NPopconfirm>
+            </NSpace>
           </div>
-        </section>
-      </div>
-      <section class="panel list-panel matches-panel">
-        <div class="panel-title"><strong>SKU 对应</strong><span class="muted">{{ workspace.matches.length }} 项</span></div>
-        <DataTable :columns="matchColumns" :data="workspace.matches" :scroll-x="1000" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
+          <span v-if="!workspace.offers.length" class="muted">暂无货源</span>
+        </div>
+        <div v-if="workspace.previousSource.reference" class="legacy muted">原有货源：<a v-if="safeLink(workspace.previousSource.reference)" :href="safeLink(workspace.previousSource.reference) || ''" target="_blank" rel="noopener noreferrer">{{ workspace.previousSource.reference }}</a><span v-else>{{ workspace.previousSource.reference }}</span>
+          <NButton v-if="can('candidate.source') && safeLink(workspace.previousSource.reference)" text type="primary" @click="importPreviousSource">加入货源</NButton>
+        </div>
       </section>
+      <section class="panel list-panel sku-panel">
+        <div class="panel-title"><strong>SKU 对应明细</strong><NSpace align="center"><a v-if="safeLink(aiDraft?.offerUrl)" :href="safeLink(aiDraft?.offerUrl) || ''" target="_blank" rel="noopener noreferrer">AI 货源</a><NTag v-if="aiDraft?.stale" size="small" type="warning">采集资料已变化</NTag><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></NSpace></div>
+        <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
+        <div v-if="productError" class="muted">{{ productError }}</div>
+        <div v-else-if="productState === 'not_found'" class="muted">暂无采集商品</div>
+        <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="1220" viewport="fill" empty-description="暂无 SKU" />
+        <div v-if="product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
+          <SkuImage v-for="(image, index) in product.skuImages" :key="index" :candidate-id="candidateId" :url="image.imageUrl" :position="image.imageIndex" />
+        </div></div>
+      </section>
+      <div class="sourcing-footer">
+        <span class="muted">{{ workspace.offers.length }} 个货源 · {{ product?.skus.length ?? 0 }} 个 SKU</span>
+        <NButton v-if="can('candidate.source') && can('collection.read')" type="primary" :disabled="!aiDraft?.ready || !!aiDraft?.stale" @click="transferModal = true">确认并转入商品库</NButton>
+      </div>
     </template>
     <div v-else-if="loading" class="panel muted">加载中</div>
 
@@ -298,10 +354,24 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
       <NFormItem label="商品 SKU"><span>{{ editingMatch?.skuName || matchSku?.name }}</span></NFormItem>
       <NFormItem label="货源"><NSelect v-model:value="matchOfferId" :disabled="!!editingMatch" :options="offerOptions" /></NFormItem>
       <NFormItem label="货源规格"><NInput v-model:value="matchForm.sourceSpec" :disabled="editingMatch?.selected" maxlength="300" /></NFormItem>
+      <NFormItem label="货源 SKU 编码"><NInput v-model:value="matchForm.supplierSkuId" maxlength="200" /></NFormItem>
+      <NFormItem label="AI 评分"><NInputNumber v-model:value="matchForm.aiScore" :min="0" :max="100" :precision="0" clearable /></NFormItem>
+      <NFormItem label="匹配备注"><NInput v-model:value="matchForm.reason" maxlength="500" /></NFormItem>
       <NFormItem label="货源单价（元／份）"><NInput v-model:value="matchForm.unitPrice" placeholder="未知可留空" /></NFormItem>
       <NFormItem label="所需货源份数"><NInputNumber v-model:value="matchForm.quantity" :min="1" :max="100000" :precision="0" /></NFormItem>
       <NFormItem label="运费（元）"><NInput v-model:value="matchForm.shipping" placeholder="未知可留空" /></NFormItem>
       <template #action><NSpace><NButton @click="matchModal = false">取消</NButton><NButton type="primary" :loading="matchSaving" :disabled="!matchForm.sourceSpec.trim() || !matchOfferId" @click="saveMatch">保存</NButton></NSpace></template>
+    </NModal>
+    <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal">
+      <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="1050" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
+    </NModal>
+    <NModal v-model:show="priceModal" preset="dialog" title="修改销售价">
+      <NFormItem :label="priceSku?.name || '商品 SKU'"><NInput v-model:value="priceValue" placeholder="销售价（元）" /></NFormItem>
+      <template #action><NSpace><NButton @click="priceModal = false">取消</NButton><NButton type="primary" :loading="priceSaving" @click="savePrice">保存</NButton></NSpace></template>
+    </NModal>
+    <NModal v-model:show="transferModal" preset="dialog" title="转入商品库">
+      <p>商品将转入商品库未分组。</p>
+      <template #action><NSpace><NButton @click="transferModal = false">取消</NButton><NButton type="primary" :loading="transferring" @click="transferProduct">确认转入</NButton></NSpace></template>
     </NModal>
   </div>
 </template>
@@ -312,10 +382,17 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 .page-heading, .panel-title, .overview { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); }
 .panel { background: var(--bg-surface); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); padding: var(--space-4); min-width: 0; }
 .list-panel { display: flex; min-height: 0; flex-direction: column; }
-.matches-panel { flex: 2 1 40%; }
+.sku-panel { flex: 1 1 auto; }
 .overview { justify-content: flex-start; }
 .overview__actions { margin-left: auto; }
-.sourcing-grid { display: grid; min-height: 0; flex: 3 1 60%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: var(--space-4); }
+.offers-panel { flex-shrink: 0; }
+.offer-list { display: flex; gap: var(--space-3); overflow-x: auto; padding-bottom: var(--space-1); }
+.offer-card { display: flex; min-width: 260px; align-items: center; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); }
+.offer-card__body { min-width: 0; flex: 1; overflow-wrap: anywhere; }
+.offer-score { white-space: nowrap; color: var(--color-primary); }
+.sourcing-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-shrink: 0; }
+:global(.alternatives-modal) { display: flex; width: min(1100px, 94vw); height: min(540px, 82vh); flex-direction: column; }
+:global(.alternatives-modal > .n-card-content) { display: flex; min-height: 0; flex: 1; flex-direction: column; }
 .page-heading, .overview, .panel-title { flex-shrink: 0; }
 .panel-title { margin-bottom: var(--space-3); }
 .muted { color: var(--text-secondary); font-size: var(--font-size-secondary); }
@@ -327,7 +404,6 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 @media (max-width: 1000px) { .overview { flex-wrap: wrap; } }
 @media (max-width: 700px) {
   .sourcing-page { height: auto; min-height: 100%; }
-  .sourcing-grid { flex: none; grid-template-columns: 1fr; grid-template-rows: repeat(2, minmax(260px, 1fr)); }
-  .matches-panel { height: 280px; flex: none; }
+  .sku-panel { height: 480px; flex: none; }
 }
 </style>

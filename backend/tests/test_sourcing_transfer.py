@@ -9,7 +9,7 @@ from app.sourcing.models import SourcingJob
 from test_sourcing import candidate, setup_app
 
 
-def test_priced_capture_moves_once_and_preserves_supplier_link(tmp_path):
+def test_priced_capture_moves_once_without_exporting_supplier_data(tmp_path):
     app, admin, _ = setup_app(tmp_path)
     write_token = tmp_path / 'pdc-write.token'
     write_token.write_text('synthetic-write-token', encoding='utf-8')
@@ -26,9 +26,11 @@ def test_priced_capture_moves_once_and_preserves_supplier_link(tmp_path):
             import json
             product = json.loads(request.content)
             assert product['sourceProductId'] == '123456789'
-            assert product['sourcing']['offerUrl'] == 'https://detail.1688.com/offer/123456789.html'
-            assert product['sourcing']['skus'][0]['supplierSkuId'] == 'supplier-1'
+            assert 'sourcing' not in product
+            assert set(product['transferRef']) == {'candidateId', 'captureVersion', 'draftHash'}
             assert product['edit']['specStructure']['skus'][0]['price'] == '20.00'
+            assert product['edit']['specStructure']['skus'][0]['merchantCode'].startswith('SY')
+            assert 'detail.1688.com' not in json.dumps(product)
             assert product['edit']['specStructure']['groups'][0]['values'][0]['url'].endswith('white.jpg')
             if not rejected:
                 rejected = True

@@ -2,13 +2,14 @@
 
 from app.selection.models import CapturedProduct
 from app.selection.service import DomainError
+from app.sourcing.sku_codes import with_merchant_codes
 
 
 def project(session, candidate):
     captured = session.get(CapturedProduct, candidate.id)
     if captured is None:
         return None
-    payload = captured.payload
+    payload = with_merchant_codes(candidate, captured.payload)
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     skus = payload.get('skus')
@@ -35,7 +36,7 @@ def project(session, candidate):
             gallery.append({'imageUrl': picture, 'imageIndex': None})
         # The collector's 10.00 preset is not a supplier price or an AI price.
         price = sku.get('price') if sku.get('priceSource') != 'preset' else None
-        rows.append({'skuId': sku_id, 'name': name, 'price': price,
+        rows.append({'skuId': sku_id, 'merchantCode': sku.get('merchantCode'), 'name': name, 'price': price,
                      'priceSource': sku.get('priceSource'), 'specs': specs,
                      'imageUrl': picture, 'imageIndex': None})
     images = payload.get('mainImages') or []
