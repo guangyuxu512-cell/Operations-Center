@@ -1,5 +1,5 @@
 import { mount, flushPromises } from '@vue/test-utils'
-import { NConfigProvider, NMessageProvider, NModal } from 'naive-ui'
+import { NConfigProvider, NDatePicker, NMessageProvider, NModal, NPagination } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DataTable from '@/shared/components/DataTable.vue'
@@ -159,6 +159,58 @@ afterEach(() => {
   document.body.innerHTML = ''
   vi.clearAllMocks()
   vi.unstubAllGlobals()
+})
+
+it('可按入池日期查看历史商品，切换时回到首页并清除选中项', async () => {
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.read', canGrant: true }, { id: 'candidate.move', canGrant: true }] })
+  calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
+    groupId: 'g1', sourceStatus: 'pending', selectedAt: 1795449600 }], total: 41 })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const table = wrapper.findComponent(DataTable)
+  table.vm.$emit('update:checkedRowKeys', ['c1'])
+  wrapper.findComponent(NPagination).vm.$emit('update:page', 2)
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 20, 20, expect.any(String))
+  wrapper.findComponent(NDatePicker).vm.$emit('update:formattedValue', '2026-11-24')
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, '2026-11-24')
+  expect(table.props('checkedRowKeys')).toEqual([])
+  wrapper.findComponent(NDatePicker).vm.$emit('update:formattedValue', null)
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, null)
+  expect(wrapper.text()).toContain('入池日期')
+  wrapper.unmount()
+})
+
+it('快速切换日期时，较早的请求不能覆盖当前日期的结果', async () => {
+  let finishOld!: (value: unknown) => void
+  calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.read', canGrant: true }] })
+  calls.candidates.mockImplementation((_group, _offset, _limit, date) => {
+    if (date === '2026-11-23') return new Promise(resolve => { finishOld = resolve })
+    if (date === '2026-11-24') return Promise.resolve({ items: [
+      { candidateId:'new', productId:'123456789', categoryPath:[], groupId:'g1', sourceStatus:'pending' },
+    ], total:1 })
+    return Promise.resolve({ items: [], total: 0 })
+  })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const picker = wrapper.findComponent(NDatePicker)
+  picker.vm.$emit('update:formattedValue', '2026-11-23')
+  await flushPromises()
+  picker.vm.$emit('update:formattedValue', '2026-11-24')
+  await flushPromises()
+  finishOld({ items: [{ candidateId:'old', productId:'999999999', categoryPath:[], groupId:'g1', sourceStatus:'pending' }], total:1 })
+  await flushPromises()
+  expect(wrapper.text()).toContain('123456789')
+  expect(wrapper.text()).not.toContain('999999999')
+  wrapper.unmount()
 })
 
 it('新建分组弹窗保存时调用接口并关闭', async () => {

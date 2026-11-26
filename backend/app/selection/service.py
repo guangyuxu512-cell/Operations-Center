@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import time as clock
 import unicodedata
 from urllib.parse import parse_qsl, urlsplit
@@ -222,15 +222,19 @@ class SelectionService:
         self.session.delete(row)
         self.commit()
 
-    def candidates(self, principal: Principal, group_id: str | None, today: bool, offset: int, limit: int):
+    def candidates(self, principal: Principal, group_id: str | None, today: bool, offset: int, limit: int,
+                   selected_date: date | None = None):
         if group_id is not None:
             self.group(principal, group_id)
         start = end = None
-        if today:
-            zone = ZoneInfo("Asia/Shanghai")
-            local_today = datetime.now(zone).date()
-            start = int(datetime.combine(local_today, time.min, zone).astimezone(UTC).timestamp())
-            end = int(datetime.combine(local_today + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
+        zone = ZoneInfo("Asia/Shanghai")
+        day = selected_date or (datetime.now(zone).date() if today else None)
+        if day is not None:
+            try:
+                start = int(datetime.combine(day, time.min, zone).astimezone(UTC).timestamp())
+                end = int(datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
+            except (OverflowError, ValueError):
+                raise DomainError(422, "日期超出范围") from None
         rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit)
         return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}
 

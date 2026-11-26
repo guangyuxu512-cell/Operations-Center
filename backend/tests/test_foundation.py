@@ -4,7 +4,9 @@ import secrets
 import subprocess
 import sys
 import time
+from datetime import datetime
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,7 +14,7 @@ from sqlalchemy import create_engine, inspect, select, text
 
 from app.config import Settings
 from app.main import create_app
-from app.selection.models import CollectionSubmission, SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
+from app.selection.models import Candidate, CollectionSubmission, SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
 
 
 @pytest.fixture
@@ -118,6 +120,43 @@ def test_group_scope_is_enforced_on_reads_and_moves(context):
     assert client.get(f"/api/v1/candidates/{candidate['candidateId']}", headers=scoped).status_code == 404
     assert client.patch(f"/api/v1/candidates/{candidate['candidateId']}/group", headers=scoped,
                         json={"groupId": ids["ready"]}).status_code == 404
+
+
+def test_candidates_filter_by_beijing_selected_date_before_pagination(context):
+    client, app, admin, _settings = context
+    ids = groups(client, admin)
+    zone = ZoneInfo('Asia/Shanghai')
+    cases = [
+        ('10001', 'sourcing', datetime(2026, 11, 23, 23, 59, 59, tzinfo=zone)),
+        ('10002', 'sourcing', datetime(2026, 11, 24, 0, 0, 0, tzinfo=zone)),
+        ('10003', 'sourcing', datetime(2026, 11, 24, 23, 59, 59, tzinfo=zone)),
+        ('10004', 'ready', datetime(2026, 11, 24, 12, 0, 0, tzinfo=zone)),
+        ('10005', 'sourcing', datetime(2026, 11, 25, 0, 0, 0, tzinfo=zone)),
+    ]
+    for product_id, group, selected_at in cases:
+        created = client.post('/api/v1/candidates', headers=admin,
+            json={'productId': product_id, 'groupId': ids[group]}).json()
+        with app.state.database.sessions.begin() as session:
+            session.get(Candidate, created['candidateId']).selected_at = int(selected_at.timestamp())
+
+    params = {'selectedDate':'2026-11-24', 'groupId':ids['sourcing'], 'limit':1, 'offset':0}
+    first = client.get('/api/v1/candidates', headers=admin, params=params).json()
+    second = client.get('/api/v1/candidates', headers=admin, params={**params, 'offset':1}).json()
+    assert first['total'] == second['total'] == 2
+    assert [item['productId'] for item in first['items']] == ['10003']
+    assert [item['productId'] for item in second['items']] == ['10002']
+    assert client.get('/api/v1/candidates', headers=admin, params={'today':'false'}).json()['total'] == 5
+    assert client.get('/api/v1/candidates', headers=admin,
+        params={'today':'true', 'selectedDate':'2026-11-24'}).json()['total'] == 3
+
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name':'限定分组', 'permissions':['candidate.read'], 'groupIds':[ids['ready']],
+    }).json()['token']
+    scoped = {'Authorization':'Bearer ' + token}
+    visible = client.get('/api/v1/candidates', headers=scoped, params={'selectedDate':'2026-11-24'}).json()
+    assert visible['total'] == 1 and visible['items'][0]['productId'] == '10004'
+    assert client.get('/api/v1/candidates', headers=admin, params={'selectedDate':'2026-11-31'}).status_code == 422
+    assert client.get('/api/v1/candidates', headers=admin, params={'selectedDate':'9999-12-31'}).status_code == 422
 
 
 def test_candidate_overview_reuses_existing_rank_and_basic_results(context):
