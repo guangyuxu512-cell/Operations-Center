@@ -6,7 +6,7 @@
 
 `GET /api/v1/candidates/{candidateId}/capture`
 
-取 `captureVersion`、`product.mainImages`、`product.skus` 和各 SKU 的图片、规格。`priceSource: preset` 的价格是采集默认值，不是货源价。没有采集结果或 SKU 标识不完整时先处理采集问题。
+取 `product.mainImages`、`product.skus` 和各 SKU 的图片、规格。`captureVersion` 从图搜或详情任务的响应中获取，写回草稿时使用该版本。`priceSource: preset` 的价格是采集默认值，不是货源价。没有采集结果或 SKU 标识不完整时先处理采集问题。
 
 ## 2. 图搜与货源详情
 
@@ -23,6 +23,8 @@
 ```json
 {"operation":"detail","offerId":"123456789"}
 ```
+
+也可以用 `offerUrl` 提供标准 1688 详情链接，无需先图搜。查询参数会被忽略；写入草稿时使用不带查询参数的标准链接。
 
 以相同方式轮询。详情返回 `imageUrls`、`skus[].skuId`、`spec`、`imageUrl`、`stock`、`unitPrice`。仅 `priceSource: dropship_selector` 时，非空 `unitPrice` 才是从代发规格接口读取的价格；运费单独核实。未知图片、库存或价格不要猜测。
 

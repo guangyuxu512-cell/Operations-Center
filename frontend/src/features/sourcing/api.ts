@@ -38,6 +38,24 @@ export interface Workspace {
   matches: SkuMatch[]
   previousSource: { status: string; reference: string | null; note: string | null }
 }
+export interface AiSkuDecision {
+  skuId: string
+  status: 'matched' | 'uncertain' | 'not_found'
+  supplierSkuId: string | null
+  supplierSpec: string | null
+  unitPrice: string | null
+  shipping: string | null
+  salePrice: string | null
+  reason: string
+}
+export interface AiSourcingDraft {
+  captureVersion: string
+  stale: boolean
+  updatedAt: number
+  offerUrl: string
+  ready: boolean
+  skus: AiSkuDecision[]
+}
 export interface OfferInput { platform: SourcePlatform; url: string; title: string }
 export interface MatchInput {
   libraryProductId: string
@@ -54,6 +72,7 @@ const encoded = (value: string) => encodeURIComponent(value)
 export const sourcingApi = {
   workspace: (candidateId: string) => request<Workspace>(root(candidateId)),
   product: (candidateId: string) => request<{ state: 'available' | 'not_found'; product: SourceProduct | null }>(`${root(candidateId)}/product`),
+  aiDraft: (candidateId: string) => request<AiSourcingDraft | null>(`${root(candidateId)}/ai-draft`),
   skuImage: (candidateId: string, position: number) => requestBlob(`${root(candidateId)}/product/images/${position}`),
   addOffer: (candidateId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers`, { method: 'POST', body: JSON.stringify(data) }),
   editOffer: (candidateId: string, offerId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers/${encoded(offerId)}`, { method: 'PUT', body: JSON.stringify(data) }),
