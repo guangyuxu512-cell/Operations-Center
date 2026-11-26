@@ -276,6 +276,59 @@ def test_historical_context_requires_a_single_prior_match_and_can_be_confirmed(c
     assert confirmed.json()['selectionContext']['period'] == '1d'
 
 
+def test_candidates_filter_by_actual_ranking_range_before_pagination(context):
+    client, app, admin, _settings = context
+    ids = groups(client, admin)
+    now = int(datetime(2026, 11, 24, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
+    with app.state.database.sessions.begin() as session:
+        add_rank_result(session, '60006', now-40)
+        add_rank_result(session, '60007', now-40)
+        add_rank_result(session, '60007', now-30)  # Ambiguous history is not inferred.
+
+    cases = [
+        ('60001', 'sourcing', ('2026/11/23 00:00:00', '2026/11/23 00:00:00')),
+        ('60002', 'sourcing', ('2026/11/17 00:00:00', '2026/11/23 00:00:00')),
+        ('60003', 'sourcing', ('2026-11-24 00:00:00', '2026-11-24 00:00:00')),
+        ('60004', 'sourcing', None),
+        ('60005', 'ready', ('2026/11/23 00:00:00', '2026/11/23 00:00:00')),
+        ('60006', 'sourcing', None),  # One historical match, 17th through 23rd.
+        ('60007', 'sourcing', None),
+        ('60008', 'sourcing', (None, None)),
+    ]
+    for product_id, group, actual in cases:
+        created = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':product_id, 'groupId':ids[group]}).json()
+        with app.state.database.sessions.begin() as session:
+            row = session.get(Candidate, created['candidateId'])
+            row.selected_at = int(datetime(2026, 11, 25, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
+            if product_id in ('60006', '60007'):
+                row.selected_at = int(datetime(2026, 11, 26, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
+            if actual is not None:
+                row.selection_context = {'actualDateRange': {'beginDate':actual[0], 'endDate':actual[1]}}
+
+    all_items = client.get('/api/v1/candidates', headers=admin, params={'today':'false'}).json()
+    assert all_items['total'] == 8
+    params = {'rankingDate':'2026-11-23', 'groupId':ids['sourcing'], 'limit':1}
+    pages = [client.get('/api/v1/candidates', headers=admin, params={**params, 'offset':offset}).json()
+             for offset in range(3)]
+    assert all(page['total'] == 3 for page in pages)
+    assert {page['items'][0]['productId'] for page in pages} == {'60001', '60002', '60006'}
+    interval = client.get('/api/v1/candidates', headers=admin, params={'rankingDate':'2026-11-17'}).json()
+    assert {item['productId'] for item in interval['items']} == {'60002', '60006'}
+    next_day = client.get('/api/v1/candidates', headers=admin, params={'rankingDate':'2026-11-24'}).json()
+    assert [item['productId'] for item in next_day['items']] == ['60003']
+    combined = client.get('/api/v1/candidates', headers=admin,
+        params={'rankingDate':'2026-11-23', 'selectedDate':'2026-11-25'}).json()
+    assert {item['productId'] for item in combined['items']} == {'60001', '60002', '60005'}
+    token = client.post('/api/v1/tokens', headers=admin, json={
+        'name':'限定分组榜单', 'permissions':['candidate.read'], 'groupIds':[ids['ready']],
+    }).json()['token']
+    scoped = client.get('/api/v1/candidates', headers={'Authorization':'Bearer '+token},
+                        params={'rankingDate':'2026-11-23'}).json()
+    assert scoped['total'] == 1 and scoped['items'][0]['productId'] == '60005'
+    assert client.get('/api/v1/candidates', headers=admin, params={'rankingDate':'2026-11-31'}).status_code == 422
+
+
 def test_candidate_collection_summary_respects_collection_read_permission(context):
     client, app, admin, _settings = context
     group_id = groups(client, admin)['sourcing']

@@ -161,7 +161,7 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-it('可按入池日期查看历史商品，切换时回到首页并清除选中项', async () => {
+it('默认显示全部，按榜单日期筛选时回到首页并清除选中项', async () => {
   calls.permissions.mockResolvedValue({ items: [{ id: 'candidate.read', canGrant: true }, { id: 'candidate.move', canGrant: true }] })
   calls.candidates.mockResolvedValue({ items: [{ candidateId: 'c1', productId: '123', categoryPath: [],
     groupId: 'g1', sourceStatus: 'pending', selectedAt: 1795449600 }], total: 41 })
@@ -170,11 +170,12 @@ it('可按入池日期查看历史商品，切换时回到首页并清除选中�
   }) })
   const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, null)
   const table = wrapper.findComponent(DataTable)
   table.vm.$emit('update:checkedRowKeys', ['c1'])
   wrapper.findComponent(NPagination).vm.$emit('update:page', 2)
   await flushPromises()
-  expect(calls.candidates).toHaveBeenLastCalledWith(null, 20, 20, expect.any(String))
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 20, 20, null)
   wrapper.findComponent(NDatePicker).vm.$emit('update:formattedValue', '2026-11-24')
   await flushPromises()
   expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, '2026-11-24')
@@ -182,7 +183,8 @@ it('可按入池日期查看历史商品，切换时回到首页并清除选中�
   wrapper.findComponent(NDatePicker).vm.$emit('update:formattedValue', null)
   await flushPromises()
   expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, null)
-  expect(wrapper.text()).toContain('入池日期')
+  expect(wrapper.text()).toContain('榜单日期')
+  expect(wrapper.text()).not.toContain('入池日期')
   wrapper.unmount()
 })
 

@@ -1,4 +1,4 @@
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, or_, select
 from sqlalchemy.orm import Session
 
 from app.selection.models import Candidate, Group, Strategy
@@ -22,8 +22,8 @@ class Repository:
     def candidate(self, candidate_id: str) -> Candidate | None:
         return self.session.get(Candidate, candidate_id)
 
-    def candidates(self, allowed: frozenset[str] | None, group_id: str | None, start: int | None,
-                   end: int | None, offset: int, limit: int):
+    def candidate_scope(self, allowed: frozenset[str] | None, group_id: str | None,
+                        start: int | None, end: int | None):
         statement = select(Candidate)
         if allowed is not None:
             statement = statement.where(Candidate.group_id.in_(allowed))
@@ -31,6 +31,20 @@ class Repository:
             statement = statement.where(Candidate.group_id == group_id)
         if start is not None and end is not None:
             statement = statement.where(Candidate.selected_at >= start, Candidate.selected_at < end)
+        return statement
+
+    def candidates(self, allowed: frozenset[str] | None, group_id: str | None, start: int | None,
+                   end: int | None, offset: int, limit: int, ranking_date: str | None = None,
+                   legacy_ids: list[str] | None = None):
+        statement = self.candidate_scope(allowed, group_id, start, end)
+        if ranking_date is not None:
+            actual = Candidate.selection_context['actualDateRange']
+            begin = func.replace(func.substr(actual['beginDate'].as_string(), 1, 10), '/', '-')
+            end_date = func.replace(func.substr(actual['endDate'].as_string(), 1, 10), '/', '-')
+            matches = and_(begin <= ranking_date, end_date >= ranking_date)
+            if legacy_ids:
+                matches = or_(matches, Candidate.id.in_(legacy_ids))
+            statement = statement.where(matches)
         total = self.session.scalar(select(func.count()).select_from(statement.subquery())) or 0
         rows = list(self.session.scalars(
             statement.order_by(Candidate.selected_at.desc(), Candidate.id).offset(offset).limit(limit)

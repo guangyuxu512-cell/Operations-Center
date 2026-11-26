@@ -73,9 +73,11 @@ def delete_group(group_id: UUID, svc: Service,
 def candidates(svc: Service, principal: Annotated[Principal, Depends(require_permission("candidate.read"))],
                group_id: Annotated[UUID | None, Query(alias="groupId")] = None,
                today: bool = False, selected_date: Annotated[date | None, Query(alias="selectedDate")] = None,
+               ranking_date: Annotated[date | None, Query(alias="rankingDate")] = None,
                offset: Annotated[int, Query(ge=0)] = 0,
                limit: Annotated[int, Query(ge=1, le=200)] = 20):
-    return svc.candidates(principal, str(group_id) if group_id else None, today, offset, limit, selected_date)
+    return svc.candidates(principal, str(group_id) if group_id else None, today, offset, limit, selected_date,
+                          ranking_date)
 
 
 @router.post("/candidates", status_code=201)
