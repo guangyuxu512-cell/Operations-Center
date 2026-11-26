@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import {
-  NButton, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
+  NButton, NDatePicker, NImage, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NSwitch, NTag, NTooltip, useMessage,
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
@@ -17,6 +17,7 @@ const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', la
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
 const groupId = ref<string | null>(null)
+const rankingDate = ref<string | null>(null)
 const candidates = ref<Candidate[]>([])
 const selectedKeys = ref<DataTableRowKey[]>([])
 const sourcingDialog = ref(false)
@@ -241,7 +242,7 @@ async function loadCandidates(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
   try {
-    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize)
+    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, rankingDate.value)
     if (current !== candidateRequest) return
     if (page.value > 1 && result.items.length === 0) {
       page.value = Math.max(1, Math.ceil(result.total / pageSize))
@@ -364,6 +365,15 @@ async function fetchCandidateBasic() {
 
 function selectGroup(value: string) {
   groupId.value = value || null
+  selectedKeys.value = []
+  page.value = 1
+  void loadCandidates()
+}
+
+function selectCandidateDate(value: string | [string, string] | null) {
+  const next = typeof value === 'string' ? value : null
+  if (next === rankingDate.value) return
+  rankingDate.value = next
   selectedKeys.value = []
   page.value = 1
   void loadCandidates()
@@ -621,7 +631,12 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
     <ContextSwitchBar class="selection-tabs" label="选品切换" appearance="framed" :items="tabs" :active-key="activeTab" @select="activeTab = $event" />
     <template v-if="activeTab === 'candidates'">
       <section class="toolbar">
-        <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
+        <NSpace align="center">
+          <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
+          <span>榜单日期</span>
+          <NDatePicker :formatted-value="rankingDate" value-format="yyyy-MM-dd" type="date" clearable
+            placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
+        </NSpace>
         <NSpace>
           <NButton v-if="can('group.create')" @click="openGroup(null)">新建分组</NButton>
           <NButton v-if="selectedGroup && can('group.update')" @click="openGroup(selectedGroup)">重命名</NButton>
@@ -643,7 +658,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <section class="results">
         <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
-          viewport="fill" show-header-when-empty empty-description="今日暂无候选商品"
+          viewport="fill" show-header-when-empty empty-description="暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />
         <div class="pagination">
           <span>共 {{ total }} 条</span>
@@ -754,6 +769,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
   background: var(--bg-surface);
 }
 .group-select { width: var(--field-width-md); }
+.date-select { width: var(--field-width-md); }
 .results {
   display: flex;
   min-height: 0;

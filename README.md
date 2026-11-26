@@ -38,6 +38,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 
 ## 候选商品与采集
 
+- `GET /api/v1/candidates` 可用 `rankingDate=YYYY-MM-DD` 按实际榜单日期范围（含起止日）筛选，并继续使用 `groupId`、`offset`、`limit`；没有可确认榜单日期的记录不匹配日期筛选。不传日期时返回全部。原有入池日期参数 `selectedDate` 和 `today=true` 保持兼容，可与 `rankingDate` 同时使用。
 - AI 可通过 `GET /api/v1/groups` 查询「待采集」分组 ID，然后用 `POST /api/v1/candidates` 指定 `productId`、`groupId` 和可选 `categoryPath` 直接保存；货源状态初始为 `pending`。
 - 从选品结果加入候选时，可在创建请求中传 `selectionRunId`；服务核对商品属于该次结果并保存该次品牌、筛选价格、周期与实际日期。此操作需要 `candidate.write` 和 `selection.read` 权限。已有候选可用 `PATCH /api/v1/candidates/{candidateId}/selection` 指定 `selectionRunId`。未显式关联的历史候选仅在存在唯一先前榜单记录时显示“历史匹配”，有歧义则不猜测。
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。

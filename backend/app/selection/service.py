@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 import time as clock
 import unicodedata
 from urllib.parse import parse_qsl, urlsplit
@@ -222,16 +222,36 @@ class SelectionService:
         self.session.delete(row)
         self.commit()
 
-    def candidates(self, principal: Principal, group_id: str | None, today: bool, offset: int, limit: int):
+    def candidates(self, principal: Principal, group_id: str | None, today: bool, offset: int, limit: int,
+                   selected_date: date | None = None, ranking_date: date | None = None):
         if group_id is not None:
             self.group(principal, group_id)
         start = end = None
-        if today:
-            zone = ZoneInfo("Asia/Shanghai")
-            local_today = datetime.now(zone).date()
-            start = int(datetime.combine(local_today, time.min, zone).astimezone(UTC).timestamp())
-            end = int(datetime.combine(local_today + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
-        rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit)
+        zone = ZoneInfo("Asia/Shanghai")
+        day = selected_date or (datetime.now(zone).date() if today else None)
+        if day is not None:
+            try:
+                start = int(datetime.combine(day, time.min, zone).astimezone(UTC).timestamp())
+                end = int(datetime.combine(day + timedelta(days=1), time.min, zone).astimezone(UTC).timestamp())
+            except (OverflowError, ValueError):
+                raise DomainError(422, "日期超出范围") from None
+        legacy_ids = []
+        if ranking_date is not None:
+            # Use the same authorized scope and historical projection as the displayed rows.
+            unlinked = list(self.session.scalars(self.repo.candidate_scope(principal.groups, group_id, start, end)
+                                                .where(Candidate.selection_context.is_(None))))
+            for index in range(0, len(unlinked), 500):
+                for candidate_id, context in legacy_contexts(self.session, unlinked[index:index + 500]).items():
+                    actual = context.get('actualDateRange') or {}
+                    try:
+                        begin = date.fromisoformat(actual['beginDate'][:10].replace('/', '-'))
+                        end_date = date.fromisoformat(actual['endDate'][:10].replace('/', '-'))
+                    except (KeyError, TypeError, ValueError):
+                        continue
+                    if begin <= ranking_date <= end_date:
+                        legacy_ids.append(candidate_id)
+        rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit,
+                                           ranking_date.isoformat() if ranking_date else None, legacy_ids)
         return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):

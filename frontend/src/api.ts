@@ -16,6 +16,7 @@ export interface Candidate {
   basicData?: Record<string, unknown> | null
   basicErrorCode?: string | null
   selectionContext?: SelectionContext | null
+  selectedAt?: number
   collection?: CollectionStatus | null
   sourcing?: { offerCount: number; selectedCount: number }
 }
@@ -201,9 +202,10 @@ export const api = {
     method: 'PATCH', body: JSON.stringify({ name }),
   }),
   deleteGroup: (id: string) => request<void>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  candidates: (groupId: string | null, offset: number, limit: number) => {
-    const query = new URLSearchParams({ today: 'true', offset: String(offset), limit: String(limit) })
+  candidates: (groupId: string | null, offset: number, limit: number, rankingDate: string | null) => {
+    const query = new URLSearchParams({ today: 'false', offset: String(offset), limit: String(limit) })
     if (groupId) query.set('groupId', groupId)
+    if (rankingDate) query.set('rankingDate', rankingDate)
     return request<CandidatePage>(`/api/v1/candidates?${query}`)
   },
   deleteCandidate: (id: string) => request<void>(`/api/v1/candidates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
