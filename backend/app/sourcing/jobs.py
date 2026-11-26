@@ -29,11 +29,26 @@ MAX_ATTEMPTS = 3
 class JobInput(Input):
     operation: Literal['search', 'detail']
     offer_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^\d{5,30}$', alias='offerId')]
+    offer_url: Annotated[StrictStr | None, Field(default=None, max_length=4096, alias='offerUrl')]
 
     @model_validator(mode='after')
     def operation_matches_offer(self):
+        url_id = None
+        if self.offer_url is not None:
+            try:
+                parsed = urlsplit(self.offer_url)
+                match = re.fullmatch(r'/offer/(\d{5,30})\.html', parsed.path)
+                if (parsed.scheme != 'https' or parsed.hostname != 'detail.1688.com'
+                        or parsed.username or parsed.password or parsed.port not in (None, 443) or not match):
+                    raise ValueError('invalid offer URL')
+                url_id = match.group(1)
+            except (ValueError, TypeError):
+                raise ValueError('1688 货源链接无效') from None
+        if self.offer_id is not None and url_id is not None and self.offer_id != url_id:
+            raise ValueError('货源 ID 与链接不一致')
+        self.offer_id = self.offer_id or url_id
         if (self.operation == 'detail') != (self.offer_id is not None):
-            raise ValueError('货源详情需要商品 ID')
+            raise ValueError('货源详情需要商品 ID 或链接')
         return self
 
 
@@ -149,13 +164,6 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
     images = capture.payload.get('mainImages') if isinstance(capture.payload, dict) else None
     if not isinstance(images, list) or not images or not isinstance(images[0], str):
         raise DomainError(409, '采集商品缺少主图')
-    if body.operation == 'detail':
-        searches = svc.session.scalars(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
-            SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == 'search',
-            SourcingJob.state == 'success')).all()
-        if not any(any(item.get('offerId') == body.offer_id for item in (row.result or {}).get('offers', []))
-                   for row in searches):
-            raise DomainError(409, '货源不在当前商品的图搜结果中')
     existing = svc.session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
         SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
         SourcingJob.offer_id == body.offer_id, SourcingJob.state.in_(['queued', 'running']))
