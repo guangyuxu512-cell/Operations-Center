@@ -7,6 +7,8 @@ export interface Offer {
   platform: SourcePlatform
   url: string
   title: string
+  aiScore?: number | null
+  imageUrl?: string | null
   createdAt: number
   updatedAt: number
 }
@@ -15,6 +17,7 @@ export interface SkuMatch {
   offerId: string
   libraryProductId: string
   skuId: string
+  merchantCode?: string | null
   skuName: string
   sourceSpec: string
   unitPrice: string | null
@@ -24,13 +27,19 @@ export interface SkuMatch {
   totalCost: string | null
   priceRecordedAt: number | null
   selected: boolean
+  supplierSkuId?: string | null
+  aiScore?: number | null
+  reason?: string
+  captureVersion?: string | null
+  priceSource?: string | null
 }
 export interface SourceProduct {
   productLibraryId: string
   title: string
   imageUrl: string | null
-  skus: { skuId: string; name: string; price: string | null; imageUrl: string | null; imageIndex: number | null }[]
+  skus: { skuId: string; merchantCode?: string | null; name: string; price: string | null; imageUrl: string | null; imageIndex: number | null }[]
   skuImages: { imageUrl: string | null; imageIndex: number | null }[]
+  captureVersion?: string
 }
 export interface Workspace {
   candidate: Candidate
@@ -40,6 +49,7 @@ export interface Workspace {
 }
 export interface AiSkuDecision {
   skuId: string
+  merchantCode?: string | null
   status: 'matched' | 'uncertain' | 'not_found'
   supplierSkuId: string | null
   supplierSpec: string | null
@@ -52,7 +62,7 @@ export interface AiSourcingDraft {
   captureVersion: string
   stale: boolean
   updatedAt: number
-  offerUrl: string
+  offerUrl: string | null
   ready: boolean
   skus: AiSkuDecision[]
 }
@@ -64,6 +74,9 @@ export interface MatchInput {
   unitPrice: string | null
   quantity: number
   shipping: string | null
+  supplierSkuId?: string | null
+  aiScore?: number | null
+  reason?: string
 }
 export type MatchEdit = Omit<MatchInput, 'libraryProductId' | 'skuId'>
 const root = (candidateId: string) => `/api/v1/candidates/${encodeURIComponent(candidateId)}/sourcing`
@@ -73,6 +86,12 @@ export const sourcingApi = {
   workspace: (candidateId: string) => request<Workspace>(root(candidateId)),
   product: (candidateId: string) => request<{ state: 'available' | 'not_found'; product: SourceProduct | null }>(`${root(candidateId)}/product`),
   aiDraft: (candidateId: string) => request<AiSourcingDraft | null>(`${root(candidateId)}/ai-draft`),
+  salePrice: (candidateId: string, skuId: string, captureVersion: string, salePrice: string | null) =>
+    request<AiSourcingDraft>(`${root(candidateId)}/skus/${encoded(skuId)}/sale-price`,
+      { method: 'PATCH', body: JSON.stringify({ captureVersion, salePrice }) }),
+  transfer: (candidateId: string, groupId: string | null = null) =>
+    request<{ status: string; productId: string }>(`${root(candidateId)}/transfer`,
+      { method: 'POST', body: JSON.stringify({ groupId }) }),
   skuImage: (candidateId: string, position: number) => requestBlob(`${root(candidateId)}/product/images/${position}`),
   addOffer: (candidateId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers`, { method: 'POST', body: JSON.stringify(data) }),
   editOffer: (candidateId: string, offerId: string, data: OfferInput) => request<Offer>(`${root(candidateId)}/offers/${encoded(offerId)}`, { method: 'PUT', body: JSON.stringify(data) }),

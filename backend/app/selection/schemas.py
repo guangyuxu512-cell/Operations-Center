@@ -23,7 +23,7 @@ class CandidateCreate(Input):
     platform: Literal["douyin"] = "douyin"
     product_id: Annotated[StrictStr, Field(pattern=r"^[0-9]{1,32}$", alias="productId")]
     category_path: list[str] = Field(default_factory=list, max_length=12, alias="categoryPath")
-    group_id: UUID = Field(alias="groupId")
+    group_id: UUID | None = Field(default=None, alias="groupId")
     selection_run_id: UUID | None = Field(default=None, alias="selectionRunId")
 
     @field_validator("category_path")

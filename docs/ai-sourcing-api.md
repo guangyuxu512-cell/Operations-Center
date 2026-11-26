@@ -1,64 +1,111 @@
 # AI 找货源接口
 
-使用运营中心现有 Base 和 Token。AI Token 需要 `candidate.read`、`candidate.source`、`collection.read`，并覆盖候选商品所在分组。1688 账号 Worker 使用独立的 `sourcing.worker` Token；账号、Cookie 和浏览器资料只留在执行电脑。
+正式 Base：`https://center.mysiyuai.top/operations`。使用运营中心的 AI Token；完整流程需要
+`candidate.write`、`candidate.read`、`candidate.source`、`collection.submit`、`collection.read`
+以及相应分组范围。1688 采集程序使用独立的 `sourcing.worker` Token，账号和 Session 只保存在执行电脑。
 
-## 1. 读取运营中心采集商品
+## 1. 选品写入找货源组
 
-`GET /api/v1/candidates/{candidateId}/capture`
+`POST /api/v1/candidates`
 
-取 `product.mainImages`、`product.skus` 和各 SKU 的图片、规格。`captureVersion` 从图搜或详情任务的响应中获取，写回草稿时使用该版本。`priceSource: preset` 的价格是采集默认值，不是货源价。没有采集结果或 SKU 标识不完整时先处理采集问题。
+```json
+{"productId":"123456789","categoryPath":["家居","厨房"]}
+```
 
-## 2. 图搜与货源详情
+不传 `groupId` 默认写入“找货源”；需要其他组时可显式传入其 UUID。可选 `selectionRunId` 保留实际榜单筛选条件。
+保留返回的 `candidateId`。不要因为重复写入失败就自动删除或移动已有候选。
 
-`POST /api/v1/candidates/{candidateId}/sourcing/jobs`
+## 2. 采集并读取商品 SKU
+
+`POST /api/v1/candidates/{candidateId}/collection` 提交采集；
+`GET /api/v1/candidates/{candidateId}/collection` 查询状态。
+采集完成后 `GET /api/v1/candidates/{candidateId}/capture` 读取 `captureVersion`、
+`product.mainImages` 和 `product.skus`。每个可识别 SKU 的 `merchantCode` 由系统稳定生成，
+已有有效编码优先保留。不要重新编造或更换这些编码；无法唯一识别的规格要先核对。
+采集的 `priceSource: preset` 是默认售价，不是货源价。
+
+## 3. 图搜和读取货源详情
+
+`POST /api/v1/candidates/{candidateId}/sourcing/jobs`：
 
 ```json
 {"operation":"search"}
 ```
 
-使用返回的 `jobId` 轮询 `GET /api/v1/candidates/{candidateId}/sourcing/jobs/{jobId}`。`state` 为 `success` 时读取 `result.offers`，最多十个；`failed` 时查看 `errorCode`。不要把失败或空结果当作找到同款。
-
-由 AI 实际读取原商品和候选货源的图片内容，结合标题判断候选；不能只比较图片 URL。需要详情时对搜索结果中的 `offerId` 发起：
+使用返回的 `jobId` 轮询 `GET /api/v1/candidates/{candidateId}/sourcing/jobs/{jobId}`。
+一次图搜最多返回 10 条；这个数字不是候选货源总数的限制。AI 查看原商品和候选图片、
+标题后，可以对多个链接分别读取详情：
 
 ```json
 {"operation":"detail","offerId":"123456789"}
 ```
 
-也可以用 `offerUrl` 提供标准 1688 详情链接，无需先图搜。查询参数会被忽略；写入草稿时使用不带查询参数的标准链接。
+也可以使用 `offerUrl` 提供标准 1688 详情链接。详情返回 SKU 标识、规格、图片、
+库存和价格；仅 `priceSource: dropship_selector` 的非空 `unitPrice` 是实际读取的代发规格价。
+运费未知时保持 `null`，不要当作包邮。AI 需要比较实际图片及规格、颜色和数量，
+不应只比较图片地址或标题。
 
-以相同方式轮询。详情返回 `imageUrls`、`skus[].skuId`、`spec`、`imageUrl`、`stock`、`unitPrice`。仅 `priceSource: dropship_selector` 时，非空 `unitPrice` 才是从代发规格接口读取的价格；运费单独核实。未知图片、库存或价格不要猜测。
-
-## 3. AI 逐个 SKU 判断并填写价格
+## 4. 写入多个货源和逐 SKU 对应
 
 `PUT /api/v1/candidates/{candidateId}/sourcing/ai-draft`
 
+以下只演示一个原商品 SKU。实际请求必须包含采集结果的全部 SKU；
+`offers` 可以包含更多参考链接；每个 SKU 的 `candidates` 可有多条备选，
+匹配成功时恰好一条 `selected: true`。
+
 ```json
 {
-  "captureVersion": "<采集版本>",
-  "offerUrl": "https://detail.1688.com/offer/123456789.html",
-  "skus": [{
-    "skuId": "<运营中心采集的 SKU ID>",
-    "status": "matched",
-    "supplierSkuId": "<1688 详情中的 SKU ID>",
-    "supplierSpec": "<1688 详情中的规格原文>",
-    "unitPrice": "8.50",
-    "shipping": null,
-    "salePrice": "20.00",
-    "reason": "图片与规格一致"
+  "captureVersion":"<采集版本>",
+  "offers":[
+    {"platform":"1688","url":"https://detail.1688.com/offer/123456789.html","title":"供应商 A","aiScore":96},
+    {"platform":"1688","url":"https://detail.1688.com/offer/987654321.html","title":"供应商 B","aiScore":91}
+  ],
+  "skus":[{
+    "skuId":"<采集商品的 SKU ID>",
+    "status":"matched",
+    "salePrice":"20.00",
+    "reason":"图片、颜色和数量一致",
+    "candidates":[
+      {"offerUrl":"https://detail.1688.com/offer/123456789.html","supplierSkuId":"<A 的 SKU ID>",
+       "supplierSpec":"白色两只装","unitPrice":"8.50","shipping":null,"quantity":1,"aiScore":96,"selected":true},
+      {"offerUrl":"https://detail.1688.com/offer/987654321.html","supplierSkuId":"<B 的 SKU ID>",
+       "supplierSpec":"白色两只装","unitPrice":"9.00","shipping":null,"quantity":1,"aiScore":91,"selected":false}
+    ]
   }]
 }
 ```
 
-以上金额仅为接口示例。必须列出采集商品的全部 SKU；无法确认的 SKU 用 `uncertain` 或 `not_found`，不填写货源 SKU 和销售价。`unitPrice` 必须与刚读取的代发 SKU 价格一致；`salePrice` 由 AI 根据用户指定规则计算并填写，接口不预设加价。`shipping: null` 表示未知，不等于包邮。可通过 `GET .../sourcing/ai-draft` 读取结果。
+金额及分数只是示例。1688 的每个候选需要先完成对应详情任务，货源 SKU、规格和已填写的代发价
+必须与详情一致；`aiScore` 为 0–100 的整数，可省略。选用的 1688 SKU 还需要原商品和货源规格图。
+`status` 可为 `matched`、`uncertain` 或 `not_found`；未确认的 SKU 不得选用货源或填写售价。
+其他平台链接也可保存；AI 提供的其他平台价格标记为 `ai_supplied`，不冒充已验证的 1688 代发价。
+售价按用户提供的规则填写。旧版单货源 `offerUrl` 输入继续可用。
 
-## 4. 转入商品库
+`GET /api/v1/candidates/{candidateId}/sourcing/ai-draft` 和
+`GET /api/v1/candidates/{candidateId}/sourcing` 读取同一套链接与对应关系。
+可用已有 `PATCH .../sourcing/matches/{matchId}/selection` 切换选用货源；
+`PATCH .../sourcing/skus/{skuId}/sale-price` 用
+`{"captureVersion":"<采集版本>","salePrice":"20.00"}` 修改转库前售价。
+按编码读取：`GET /api/v1/sourcing/sku/{merchantCode}`，返回选用及备选，
+需要 `candidate.read`、`collection.read` 与候选所在分组权限；`stale: true` 的关系不能当成当前有效匹配。
 
-所有 SKU 已匹配且 AI 已填写价格时，草稿返回 `ready: true`。调用：
+## 5. 转入商品库
 
-`POST /api/v1/candidates/{candidateId}/sourcing/transfer`
+全部 SKU 已匹配并填写售价时，草稿返回 `ready: true`。调用：
 
-```json
-{"groupId":"<商品库目标分组 UUID>"}
+```http
+POST /api/v1/candidates/{candidateId}/sourcing/transfer
+Content-Type: application/json
+
+{"groupId":null}
 ```
 
-无需分组时可传 `null`。完成后返回 `productId`；重复提交相同结果会复用同一商品。若采集数据或匹配结果已变化、商品库已有其他同源商品、资料不完整或授权不可用，接口返回错误，不覆盖商品。商品库接收采集到的标题、图片、SKU、AI 填写的价格及货源链接和对应关系；采集端没有提供的类目 ID、平台属性等字段不能凭空补造。
+指定商品库分组时传目标分组 UUID。商品库接收商品资料、每个 SKU 的商家编码和售价；
+货源链接、供应商 SKU、AI 评分和成本留在运营中心。成功后返回 `productId`，
+同一转入重复提交会复用结果；连接中断可安全重试。采集版本变化、SKU 未匹配或价格不全时，
+先处理实际错误，不覆盖已有商品。
+
+## 6. 使用边界
+
+找货源、读取详情和转库必须由用户授权的 AI 显式发起，不因查看页面自动执行。
+商家编码能否在各店铺上架和订单里原样返回，需要分别验证；本接口不代表拍单对接已经完成。

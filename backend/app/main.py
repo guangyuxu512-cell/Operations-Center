@@ -14,6 +14,7 @@ from app.selection.orchestrator import run_forever
 from app.selection.collector_sync import run_forever as sync_collection_forever
 from app.selection.service import DomainError
 from app.sourcing.api import router as sourcing_router
+from app.sourcing.api import lookup_router as sourcing_lookup_router
 from app.sourcing.jobs import router as sourcing_jobs_router
 from app.sourcing.presence import router as sourcing_presence_router
 from app.sourcing.releases import router as sourcing_releases_router
@@ -56,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(token_router)
     app.include_router(selection_router)
     app.include_router(sourcing_router)
+    app.include_router(sourcing_lookup_router)
     app.include_router(sourcing_jobs_router)
     app.include_router(sourcing_presence_router)
     app.include_router(sourcing_releases_router)

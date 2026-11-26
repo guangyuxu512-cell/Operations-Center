@@ -5,6 +5,7 @@ import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from threading import Event
 from uuid import uuid4
 
 import httpx
@@ -137,3 +138,130 @@ def test_concurrent_transfers_write_one_product(tmp_path, sourcing_database_url)
         assert all(response.status_code == 200 for response in results)
         assert all(response.json()['productId'] == 'manual:123456789' for response in results)
         assert calls == ['GET', 'POST']
+
+
+def test_transfer_in_progress_blocks_deleting_selected_supplier(tmp_path, sourcing_database_url):
+    import asyncio
+    from test_sourcing_multi import body, seed_capture
+    token_file = tmp_path / 'product-write.token'
+    token_file.write_text('synthetic-test-token', encoding='utf-8')
+    token_file.chmod(0o600)
+    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
+        recovery_key=secrets.token_urlsafe(40), product_library_origin='https://pdc.example.test',
+        product_library_write_token_file=token_file)
+    app = create_app(settings)
+    submitted, finish = Event(), Event()
+    async def pdc(request):
+        if request.method == 'GET':
+            return httpx.Response(200, json={'items':[]})
+        submitted.set()
+        for _ in range(1500):
+            if finish.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert finish.is_set()
+        return httpx.Response(200, json={'productId':'manual:123456789'})
+    app.state.product_library_transport = httpx.MockTransport(pdc)
+    admin = {'Authorization':'Bearer '+settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        candidate_id = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':'123456789','groupId':group}).json()['candidateId']
+        seed_capture(client, candidate_id)
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        assert client.put(prefix+'/ai-draft', headers=admin, json=body()).status_code == 200
+        offer = client.get(prefix, headers=admin).json()['offers'][0]['offerId']
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            future = pool.submit(client.post, prefix+'/transfer', headers=admin, json={})
+            assert submitted.wait(timeout=15)
+            try:
+                assert client.delete(prefix+'/offers/'+offer, headers=admin).status_code == 409
+            finally:
+                finish.set()
+            assert future.result(timeout=15).status_code == 200
+        assert any(item['offerId'] == offer for item in client.get(prefix, headers=admin).json()['offers'])
+
+
+def test_concurrent_sourcing_reads_writes_and_selection_complete(tmp_path, sourcing_database_url):
+    from test_sourcing_multi import body, seed_capture
+    url = make_url(sourcing_database_url)
+    url = url.update_query_dict({'options':url.query['options'] + ' -clock_timeout=5000'})
+    settings = Settings(database_url=url.render_as_string(hide_password=False), state_dir=tmp_path,
+        admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40))
+    app = create_app(settings)
+    admin = {'Authorization':'Bearer '+settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        candidate_id = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':'123456789','groupId':group}).json()['candidateId']
+        seed_capture(client, candidate_id)
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        initial = client.put(prefix+'/ai-draft', headers=admin, json=body())
+        assert initial.status_code == 200
+        code = initial.json()['skus'][0]['merchantCode']
+        workspace = client.get(prefix, headers=admin).json()
+        match_id = next(item['matchId'] for item in workspace['matches']
+                        if item['skuId'] == 'sku-0' and not item['selected'])
+        gate = Barrier(8)
+        def operation(index):
+            gate.wait(timeout=10)
+            if index % 4 == 0:
+                return client.put(prefix+'/ai-draft', headers=admin, json=body())
+            if index % 4 == 1:
+                return client.patch(prefix+'/matches/'+match_id+'/selection', headers=admin, json={'selected':True})
+            if index % 4 == 2:
+                return client.get(prefix, headers=admin)
+            return client.get('/api/v1/sourcing/sku/'+code, headers=admin)
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            responses = list(pool.map(operation, range(8)))
+        assert all(response.status_code == 200 for response in responses), [
+            (response.status_code, response.text[:200]) for response in responses if response.status_code != 200]
+        final = client.get('/api/v1/sourcing/sku/'+code, headers=admin).json()
+        assert final['selected'] is not None and sum(item['selected'] for item in final['candidates']) == 1
+
+
+def test_postgres_migration_preserves_old_supplier_rows(tmp_path, monkeypatch):
+    from pathlib import Path
+    from alembic import command
+    from alembic.config import Config
+    database_url = os.environ.get('OPS_TEST_POSTGRES_URL')
+    if not database_url:
+        pytest.skip('需要显式的隔离 PostgreSQL 测试库')
+    parsed = make_url(database_url)
+    assert parsed.get_backend_name() == 'postgresql' and parsed.host in {'127.0.0.1', 'localhost'}
+    assert parsed.database in {'operations_sourcing_test', 'ops_ci_selection'}
+    schema = 'migration_test_' + uuid4().hex
+    assert re.fullmatch(r'migration_test_[0-9a-f]{32}', schema)
+    admin_engine = create_engine(database_url)
+    with admin_engine.begin() as conn:
+        conn.execute(text(f'CREATE SCHEMA "{schema}"'))
+    scoped = parsed.update_query_dict({'options':'-csearch_path=' + schema})
+    engine = create_engine(scoped)
+    monkeypatch.setenv('OPS_DATABASE_URL', scoped.render_as_string(hide_password=False))
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    root = Path(__file__).resolve().parents[1]
+    config = Config(str(root/'alembic.ini'))
+    config.set_main_option('script_location', str(root/'migrations'))
+    try:
+        command.upgrade(config, '0013_sourcing_presence')
+        with engine.begin() as conn:
+            group = conn.scalar(text("SELECT id FROM ops_groups WHERE purpose='sourcing'"))
+            conn.execute(text("INSERT INTO ops_candidates(id,platform,product_id,category_path,group_id,source_status,selected_at,updated_at) "
+                              "VALUES('candidate','douyin','123456789','[]',:group_id,'pending',1,1)"), {'group_id':group})
+            conn.execute(text("INSERT INTO ops_source_offers(id,candidate_id,platform,url,url_hash,title,created_at,updated_at) "
+                              "VALUES('offer','candidate','pinduoduo','https://pdd.example.test/item',:hash,'原链接',1,1)"), {'hash':'a'*64})
+            conn.execute(text("INSERT INTO ops_source_matches(id,offer_id,candidate_id,library_product_id,sku_id,sku_name,"
+                              "source_spec,unit_price,quantity,selected,created_at,updated_at) "
+                              "VALUES('match','offer','candidate','operations:candidate','sku-1','白色','白色',8.5,1,true,1,1)"))
+        command.upgrade(config, 'head')
+        with engine.begin() as conn:
+            assert conn.execute(text("SELECT title,ai_info FROM ops_source_offers WHERE id='offer'")).one() == ('原链接', None)
+            assert conn.execute(text("SELECT sku_id,selected,merchant_code,ai_info FROM ops_source_matches WHERE id='match'")).one() == ('sku-1', True, None, None)
+            conn.execute(text("UPDATE ops_source_matches SET merchant_code='SY123' WHERE id='match'"))
+        with pytest.raises(RuntimeError, match='SKU 编码记录不为空'):
+            command.downgrade(config, '0013_sourcing_presence')
+    finally:
+        engine.dispose()
+        with admin_engine.begin() as conn:
+            conn.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin_engine.dispose()

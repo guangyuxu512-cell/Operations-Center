@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, Strategy
+from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, Strategy, SOURCE_GROUP_ID
 from app.selection.candidate_context import contexts_for_items, legacy_contexts
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
@@ -185,10 +185,12 @@ class SelectionService:
             raise DomainError(404, "分组不存在")
         return row
 
-    def candidate(self, principal: Principal, candidate_id: str, *, lock: bool = False) -> Candidate:
+    def candidate(self, principal: Principal, candidate_id: str, *, lock: bool = False, shared: bool = False) -> Candidate:
         statement = select(Candidate).where(Candidate.id == candidate_id)
         if lock:
             statement = statement.with_for_update().execution_options(populate_existing=True)
+        elif shared:
+            statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
         row = self.session.scalar(statement)
         if row is None or not accessible(principal, row.group_id):
             raise DomainError(404, "候选商品不存在")
@@ -255,7 +257,7 @@ class SelectionService:
         return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):
-        group = self.group(principal, str(body.group_id))
+        group = self.group(principal, str(body.group_id) if body.group_id else SOURCE_GROUP_ID)
         now = int(clock.time())
         row = Candidate(id=str(uuid4()), platform=body.platform, product_id=body.product_id,
                         category_path=body.category_path, group_id=group.id, source_status="pending",

@@ -1,21 +1,57 @@
+import asyncio
 from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
+from sqlalchemy import select
+from starlette.concurrency import run_in_threadpool
 
 from app.security.access import require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
+from app.selection.models import Candidate, CapturedProduct
 from app.sourcing import service
-from app.sourcing.ai_draft import DraftInput, read as read_ai_draft, save as save_ai_draft
+from app.sourcing.ai_draft import DraftInput, SalePriceInput, read as read_ai_draft, save as save_ai_draft, set_sale_price
 from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
+from app.sourcing.models import SourceMatch, SourceOffer
 from app.sourcing.product_library import image as product_image
 from app.selection.service import DomainError
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['sourcing'])
+lookup_router = APIRouter(prefix='/api/v1/sourcing', tags=['sourcing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
+
+
+@lookup_router.get('/sku/{merchant_code}')
+def sku_sourcing(merchant_code: str, svc: Service, principal: Reader):
+    if not principal.has('collection.read'):
+        raise DomainError(403, '需要采集结果读取权限')
+    if not merchant_code or len(merchant_code) > 200 or any(ord(char) < 32 for char in merchant_code):
+        raise DomainError(404, 'SKU 货源不存在')
+    query = (select(SourceMatch, Candidate, SourceOffer, CapturedProduct.payload_sha256)
+             .join(Candidate, Candidate.id == SourceMatch.candidate_id)
+             .join(SourceOffer, SourceOffer.id == SourceMatch.offer_id)
+             .outerjoin(CapturedProduct, CapturedProduct.candidate_id == Candidate.id)
+             .where(SourceMatch.merchant_code == merchant_code))
+    if principal.groups is not None:
+        query = query.where(Candidate.group_id.in_(principal.groups))
+    rows = svc.session.execute(query.order_by(SourceMatch.created_at, SourceMatch.id)).all()
+    keys = {(row.SourceMatch.candidate_id, row.SourceMatch.sku_id) for row in rows}
+    if not keys:
+        raise DomainError(404, 'SKU 货源不存在')
+    if len(keys) != 1:
+        raise DomainError(409, 'SKU 编码存在重复，请先核对')
+    candidate_id, sku_id = next(iter(keys))
+    matches = []
+    for entry in rows:
+        match = entry.SourceMatch
+        stale = (entry.payload_sha256 is None or (match.ai_info or {}).get('captureVersion') != entry.payload_sha256)
+        matches.append({**service.match_read(match), 'offer':service.offer_read(entry.SourceOffer), 'stale':stale})
+    selected = next((item for item in matches if item['selected'] and not item['stale']), None)
+    return {'candidateId':candidate_id, 'skuId':sku_id, 'merchantCode':merchant_code,
+            'selected':selected, 'candidates':matches}
 
 
 @router.get('/ai-draft')
@@ -30,10 +66,19 @@ def put_ai_draft(candidate_id: UUID, body: DraftInput, svc: Service, principal: 
     return save_ai_draft(svc, principal, str(candidate_id), body)
 
 
+@router.patch('/skus/{sku_id}/sale-price')
+def update_sale_price(candidate_id: UUID, sku_id: str, body: SalePriceInput, svc: Service, principal: Writer):
+    return set_sale_price(svc, principal, str(candidate_id), sku_id, body)
+
+
 @router.post('/transfer')
 async def transfer(candidate_id: UUID, body: TransferInput, request: Request, svc: Service, principal: Writer):
-    return await transfer_product(svc, principal, str(candidate_id), body, request.app.state.settings,
-                                  getattr(request.app.state, 'product_library_transport', None))
+    # The service uses synchronous database row locks as well as async HTTP.
+    # Keep the whole operation off the ASGI event loop so a contending lock
+    # cannot prevent another request from releasing its transaction.
+    return await run_in_threadpool(lambda: asyncio.run(transfer_product(
+        svc, principal, str(candidate_id), body, request.app.state.settings,
+        getattr(request.app.state, 'product_library_transport', None))))
 
 
 @router.get('')
@@ -78,8 +123,9 @@ def delete_offer(candidate_id: UUID, offer_id: UUID, svc: Service, principal: Wr
 
 @router.post('/offers/{offer_id}/matches', status_code=201)
 async def add_match(candidate_id: UUID, offer_id: UUID, body: MatchInput, request: Request, svc: Service, principal: Writer):
-    return await service.add_match(svc, principal, str(candidate_id), str(offer_id), body, request.app.state.settings,
-                                   getattr(request.app.state, 'product_library_transport', None))
+    return await run_in_threadpool(lambda: asyncio.run(service.add_match(
+        svc, principal, str(candidate_id), str(offer_id), body, request.app.state.settings,
+        getattr(request.app.state, 'product_library_transport', None))))
 
 
 @router.put('/matches/{match_id}')
@@ -89,8 +135,9 @@ def edit_match(candidate_id: UUID, match_id: UUID, body: MatchEdit, svc: Service
 
 @router.patch('/matches/{match_id}/selection')
 async def select_match(candidate_id: UUID, match_id: UUID, body: MatchSelection, request: Request, svc: Service, principal: Writer):
-    return await service.select_match(svc, principal, str(candidate_id), str(match_id), body.selected,
-                                      request.app.state.settings, getattr(request.app.state, 'product_library_transport', None))
+    return await run_in_threadpool(lambda: asyncio.run(service.select_match(
+        svc, principal, str(candidate_id), str(match_id), body.selected, request.app.state.settings,
+        getattr(request.app.state, 'product_library_transport', None))))
 
 
 @router.delete('/matches/{match_id}', status_code=204)

@@ -96,8 +96,9 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
     row = service.session.get(CapturedProduct, candidate.id)
     if row is None:
         raise DomainError(404, '该商品还没有采集资料')
+    from app.sourcing.sku_codes import with_merchant_codes
     return {'candidateId':candidate.id, 'capturedAt':row.captured_at,
-            'captureVersion':row.payload_sha256, 'product':row.payload}
+            'captureVersion':row.payload_sha256, 'product':with_merchant_codes(candidate, row.payload)}
 
 
 def windows(service: SelectionService, principal: Principal):

@@ -4,6 +4,7 @@ import json
 import os
 import time
 from uuid import UUID
+from types import SimpleNamespace
 
 import httpx
 from fastapi import HTTPException
@@ -15,6 +16,7 @@ from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _safe_origin
 from app.sourcing.models import SourcingDraft, SourcingTransfer
+from app.sourcing.sku_codes import merchant_code, with_merchant_codes
 
 
 class TransferInput(Input):
@@ -40,7 +42,7 @@ def _digest(value):
 
 
 def make_product(candidate, capture, draft, group_id, draft_hash):
-    payload = capture.payload
+    payload = with_merchant_codes(candidate, capture.payload)
     if candidate.platform != 'douyin' or not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集商品身份不一致')
     title = payload.get('title')
@@ -60,7 +62,7 @@ def make_product(candidate, capture, draft, group_id, draft_hash):
     decisions = {item['skuId']: item for item in draft.payload['skus']}
     if not isinstance(skus, list) or not skus or len(skus) != len(decisions):
         raise DomainError(409, '商品规格与货源结果不一致')
-    groups, structure, links = [], [], []
+    groups, structure = [], []
     seen_combinations, seen_skus = set(), set()
     for sku in skus:
         if not isinstance(sku, dict):
@@ -105,11 +107,11 @@ def make_product(candidate, capture, draft, group_id, draft_hash):
         stock = sku.get('stock')
         if type(stock) is not int or not 0 <= stock <= 2147483647:
             raise DomainError(409, '商品库存未设置')
+        code = merchant_code(candidate, sku)
+        if not code:
+            raise DomainError(409, '商品 SKU 编码无效')
         structure.append({'sourceSpecIds':None, 'specIds':ids, 'price':str(decision['salePrice']),
-                          'stock':str(stock), 'enabled':True})
-        links.append({'sourceSkuId':sku_id, 'supplierSkuId':decision['supplierSkuId'],
-                      'supplierSpec':decision['supplierSpec'], 'specIds':ids,
-                      'unitPrice':decision['unitPrice'], 'shipping':decision.get('shipping')})
+                          'stock':str(stock), 'merchantCode':code, 'enabled':True})
     if len({group['name'] for group in groups}) != len(groups):
         raise DomainError(409, '商品规格维度名称重复')
     structure_groups = [{'sourceIndex':None, 'name':group['name'], 'values':list(group['values'].values())} for group in groups]
@@ -117,8 +119,7 @@ def make_product(candidate, capture, draft, group_id, draft_hash):
         'sourceProductId':candidate.product_id, 'groupId':group_id,
         'edit':{'expectedVersion':'0'*64, 'title':title, 'mainImages':main, 'detailImages':detail,
                 'specStructure':{'groups':structure_groups, 'skus':structure}},
-        'sourcing':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256,
-                    'draftHash':draft_hash, 'offerUrl':draft.payload['offerUrl'], 'skus':links}}
+        'transferRef':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256, 'draftHash':draft_hash}}
 
 
 async def _find_existing(client, origin, candidate, draft_hash):
@@ -146,7 +147,9 @@ async def _find_existing(client, origin, candidate, draft_hash):
     result = detail.json()
     if not isinstance(result, dict):
         raise DomainError(503, '商品库返回格式无效')
-    source = result.get('sourcing')
+    # New products contain only the transfer identity. Legacy imports may
+    # still have the old sourcing marker; both permit a safe interrupted retry.
+    source = result.get('transferRef') or result.get('sourcing')
     if not isinstance(source, dict) or source.get('candidateId') != candidate.id or source.get('draftHash') != draft_hash:
         raise DomainError(409, '商品库中已存在其他同源商品，请先核对')
     return product_id
@@ -158,9 +161,15 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     candidate = svc.candidate(principal, candidate_id, lock=True)
     capture = svc.session.get(CapturedProduct, candidate.id)
     draft = svc.session.get(SourcingDraft, candidate.id)
-    if not capture or not draft or not draft.payload.get('ready') or capture.payload_sha256 != draft.capture_sha256:
+    from app.sourcing.ai_draft import read as read_ai_draft
+    view = read_ai_draft(svc, principal, candidate_id) if draft is not None else None
+    if not capture or not draft or not view or not view.get('ready') or capture.payload_sha256 != draft.capture_sha256:
         raise DomainError(409, '请先完成当前采集商品的全部规格匹配和填价')
-    draft_hash = _digest(draft.payload)
+    # Legacy pending transfers retain their original digest. New drafts use
+    # the current selected matches, so manual changes cannot silently diverge.
+    digest_input = draft.payload if draft.payload.get('schemaVersion') != 2 else {
+        key:value for key, value in view.items() if key not in ('updatedAt', 'stale')}
+    draft_hash = _digest(digest_input)
     group_id = str(body.group_id) if body.group_id else None
     pending = svc.session.get(SourcingTransfer, candidate.id)
     if pending and (pending.capture_sha256 != capture.payload_sha256 or pending.draft_sha256 != draft_hash or pending.group_id != group_id):
@@ -172,7 +181,7 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     except HTTPException:
         raise DomainError(503, '商品库地址未配置') from None
     token = _token(settings)
-    product = make_product(candidate, capture, draft, group_id, draft_hash)
+    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash)
     if pending is None:
         pending = SourcingTransfer(candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
             draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()))
