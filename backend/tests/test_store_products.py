@@ -16,7 +16,7 @@ from app.store_products.models import StoreDispatch, StoreProduct, StoreProductA
 from app.store_products.orchestrator import tick
 from app.store_products.schemas import PageData
 from app.store_products.service import accept_page, start_sync
-from app.selection.center_client import EligibleShop
+from app.selection.center_client import EligibleShop, MappedShop
 
 
 @pytest.fixture
@@ -69,18 +69,126 @@ def context(tmp_path, monkeypatch):
         yield client, app, {'Authorization': f'Bearer {admin}'}, device_id, tasks
 
 
-def deliver(client, device_id, task_id, state, page, total, ids):
+def deliver(client, device_id, task_id, state, page, total, ids, *, page_size=20, include_data=False,
+            description=''):
     payload = {'status': 'success', 'error_code': None, 'error_message': None,
         'result': {'kind': 'douyin.merchant_products', 'operation': 'list', 'platform_shop_id': '123',
-            'data': {'summary': '商品读取完成', 'data': {'state': state, 'page': page, 'page_size': 20,
+            'data': {'summary': '商品读取完成', 'data': {'state': state, 'page': page, 'page_size': page_size,
                 'total': total, 'items': [{'product_id': str(i), 'name': f'商品{i}',
                     'image_url': 'https://images.example.test/a.jpg',
-                    'product_url': f'https://fxg.jinritemai.com/item?id={i}'} for i in ids]}}}}
+                    'product_url': f'https://fxg.jinritemai.com/item?id={i}',
+                    **({'platform_data': {'product_id': str(i), 'stock_num': 10,
+                         'skus': [{'sku_id': str(1000000000000000000 + i), 'price': 29.5}],
+                         'description': description}}
+                       if include_data else {})} for i in ids]}}}}
     body = json.dumps(payload, ensure_ascii=False, separators=(',', ':')).encode()
     url = f'/internal/worker/v1/store-product-results/{task_id}'
     headers = {'Authorization': 'Bearer synthetic-worker', 'X-Device-ID': device_id}
     response = client.post(url, content=body, headers=headers)
     return response, body, url, headers
+
+
+def use_upgraded_center(app):
+    previous_handler = app.state.center_transport.handler
+
+    def upgraded_center(request):
+        response = previous_handler(request)
+        if request.url.path == '/api/v1/devices':
+            payload = response.json()
+            payload['items'][0]['worker_runtime']['worker_version'] = '0.5.21'
+            return httpx.Response(200, json=payload)
+        if request.url.path.endswith('/skill-capabilities'):
+            payload = response.json()
+            payload[0]['version'] = '1.1.0'
+            return httpx.Response(200, json=payload)
+        return response
+
+    app.state.center_transport = httpx.MockTransport(upgraded_center)
+
+
+@pytest.mark.parametrize(('worker_version', 'skill_version', 'supported'), [
+    ('0.5.20', '1.1.0', False), ('0.5.21', '1.0.0', False),
+    ('0.5.21', '1.1.0', True), ('0.6.0', '2.0.0', True),
+    ('', '', False),
+])
+def test_full_data_requires_both_worker_and_skill_versions(worker_version, skill_version, supported):
+    shop = MappedShop('device', 'local', '123', 'shop', True, None, '', worker_version, skill_version)
+    assert shop.full_product_data is supported
+
+
+def test_full_product_fields_use_100_per_page_and_persist_for_ai(context):
+    client, app, auth, device_id, tasks = context
+    use_upgraded_center(app)
+    with app.state.database.sessions.begin() as db:
+        db.add(StoreProduct(platform_shop_id='123', product_id='999', state='on_sale',
+            name='旧快照', visible=True, fetched_at=1))
+    created = client.post('/api/v1/store-product-syncs', headers=auth,
+        json={'deviceId': device_id, 'localShopId': 'local-a', 'platformShopId': '123'})
+    assert created.status_code == 202
+    sync_id = created.json()['syncId']
+    pages = [('on_sale', 0, 125, list(range(1, 101))), ('on_sale', 1, 125, list(range(101, 126))),
+             ('offline', 0, 0, []), ('forbidden', 0, 0, []), ('draft', 0, 0, [])]
+    for index, (state, page, total, ids) in enumerate(pages):
+        asyncio.run(tick(app))
+        task_id = list(tasks)[-1]
+        assert tasks[task_id]['input']['page_size'] == 100
+        assert tasks[task_id]['input']['include_raw'] is True
+        result, *_ = deliver(client, device_id, task_id, state, page, total, ids,
+                              page_size=100, include_data=True)
+        assert result.status_code == 200
+        if index == 0:
+            assert client.get('/api/v1/store-products?platformShopId=123', headers=auth).json()['items'][0]['name'] == '旧快照'
+    assert client.get(f'/api/v1/store-product-syncs/{sync_id}', headers=auth).json()['state'] == 'succeeded'
+    page = client.get('/api/v1/store-products?platformShopId=123&limit=200', headers=auth).json()
+    assert page['total'] == 125
+    assert all(row['platformData']['stock_num'] == 10 for row in page['items'])
+    assert all(row['platformDataFetchedAt'] for row in page['items'])
+    assert page['items'][0]['platformData']['skus'][0]['sku_id'].isdigit()
+    compact = client.get('/api/v1/store-products?platformShopId=123&includeData=false', headers=auth).json()
+    assert 'platformData' not in compact['items'][0]
+    with app.state.database.sessions() as db:
+        assert db.get(StoreProduct, ('123', '1', 'on_sale')).platform_data['stock_num'] == 10
+
+
+def test_rich_page_over_one_megabyte_is_delivered_and_rejects_nested_credentials(context):
+    client, app, auth, device_id, tasks = context
+    use_upgraded_center(app)
+    created = client.post('/api/v1/store-product-syncs', headers=auth,
+        json={'deviceId': device_id, 'localShopId': 'local-a', 'platformShopId': '123'})
+    assert created.status_code == 202
+    asyncio.run(tick(app))
+    task_id = list(tasks)[-1]
+    result, raw, url, headers = deliver(client, device_id, task_id, 'on_sale', 0, 100, range(1, 101),
+        page_size=100, include_data=True, description='x' * 11000)
+    assert len(raw) > 1024 * 1024 and result.status_code == 200
+    payload = json.loads(raw)
+    payload['result']['data']['data']['items'][0]['platform_data']['skus'][0]['cookie'] = 'synthetic'
+    assert client.post(url, json=payload, headers=headers).status_code == 422
+    payload['result']['data']['data']['items'][0]['platform_data']['skus'][0] = {
+        'sku_id': '1', 'access_token': 'synthetic'}
+    assert client.post(url, json=payload, headers=headers).status_code == 422
+    payload['result']['data']['data']['items'][0]['platform_data']['skus'][0] = {'sku_id': '1'}
+    payload['result']['data']['data']['items'][0]['platform_data']['image'] = '//example.test/item?msToken=synthetic'
+    assert client.post(url, json=payload, headers=headers).status_code == 422
+
+
+def test_legacy_worker_keeps_20_item_contract_and_preserves_previous_full_data(context):
+    client, app, auth, device_id, tasks = context
+    with app.state.database.sessions.begin() as db:
+        db.add(StoreProduct(platform_shop_id='123', product_id='1', state='on_sale', name='旧名称',
+            platform_data={'stock_num': 8}, platform_data_fetched_at=123, visible=True, fetched_at=123))
+    sync = client.post('/api/v1/store-product-syncs', headers=auth,
+        json={'deviceId': device_id, 'localShopId': 'local-a', 'platformShopId': '123'}).json()
+    for state, total, ids in [('on_sale', 1, [1]), ('offline', 0, []), ('forbidden', 0, []), ('draft', 0, [])]:
+        asyncio.run(tick(app))
+        task_id = list(tasks)[-1]
+        assert tasks[task_id]['input']['page_size'] == 20
+        assert 'include_raw' not in tasks[task_id]['input']
+        assert deliver(client, device_id, task_id, state, 0, total, ids)[0].status_code == 200
+    assert client.get(f"/api/v1/store-product-syncs/{sync['syncId']}", headers=auth).json()['state'] == 'succeeded'
+    row = client.get('/api/v1/store-products?platformShopId=123', headers=auth).json()['items'][0]
+    assert row['name'] == '商品1' and row['platformData'] == {'stock_num': 8}
+    assert row['platformDataFetchedAt'] == 123 and row['fetchedAt'] > 123
 
 
 def test_sync_is_complete_before_publication_and_groups_survive_state_changes(context):

@@ -36,7 +36,10 @@ def test_100000_products_snapshot_concurrent_groups_and_delete(tmp_path: Path):
     with db.sessions.begin() as session:
         for start in range(0, count, 5000):
             session.execute(insert(StoreObservation), [dict(sync_id=run_id, state='on_sale',
-                product_id=f'{i:019}', name='新商品') for i in range(start, start + 5000)])
+                product_id=f'{i:019}', name='新商品', platform_data={
+                    'product_id': f'{i:019}', 'stock_num': i % 100,
+                    'skus': [{'sku_id': f'{i:019}', 'price': 29.5}], 'description': 'x' * 200,
+                }) for i in range(start, start + 5000)])
 
     def publish():
         from app.store_products.models import StoreSync
@@ -57,6 +60,8 @@ def test_100000_products_snapshot_concurrent_groups_and_delete(tmp_path: Path):
         assert page['total'] == count and len(page['items']) == 20
         assert page['items'][-1]['productId'] == f'{count - 1:019}'
         assert all(row['name'] == '新商品' for row in page['items'])
+        assert all(row['platformData']['product_id'] == row['productId'] for row in page['items'])
+        assert all(row['platformData']['skus'][0]['sku_id'] == row['productId'] for row in page['items'])
         assignments = session.scalars(select(StoreProductAssignment).where(
             StoreProductAssignment.platform_shop_id == shop_id)).all()
         assert len(assignments) == 120
