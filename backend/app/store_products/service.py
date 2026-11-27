@@ -1,4 +1,5 @@
 """Persist isolated per-shop snapshots without modifying platform products."""
+import math
 import time
 from uuid import uuid4
 
@@ -221,31 +222,45 @@ def delete_group(session: Session, group_id: str):
 
 
 def move_product(session: Session, shop_id: str, product_id: str, group_id: str | None):
-    if group_id and not session.get(StoreProductGroup, group_id):
+    move_products(session, shop_id, [product_id], group_id)
+
+
+def move_products(session: Session, shop_id: str, product_ids: list[str], group_id: str | None):
+    ids = sorted(set(product_ids))
+    if group_id and not session.scalar(select(StoreProductGroup).where(
+            StoreProductGroup.id == group_id).with_for_update()):
         raise DomainError(404, '分组不存在')
-    product = session.scalar(select(StoreProduct).where(StoreProduct.platform_shop_id == shop_id,
-        StoreProduct.product_id == product_id, StoreProduct.visible.is_(True)).limit(1))
-    if not product:
+    # Lock in a consistent order so overlapping batches cannot deadlock each other.
+    chunks = [ids[i:i + 200] for i in range(0, len(ids), 200)]
+    found = set()
+    for chunk in chunks:
+        found.update(session.scalars(select(StoreProduct.product_id).where(
+            StoreProduct.platform_shop_id == shop_id, StoreProduct.product_id.in_(chunk),
+            StoreProduct.visible.is_(True)).order_by(StoreProduct.product_id, StoreProduct.state).with_for_update()))
+    if found != set(ids):
         raise DomainError(404, '店铺商品不存在')
     try:
-        if group_id:
-            make_insert = pg_insert if session.get_bind().dialect.name == 'postgresql' else sqlite_insert
-            statement = make_insert(StoreProductAssignment).values(
-                platform_shop_id=shop_id, product_id=product_id, group_id=group_id)
-            session.execute(statement.on_conflict_do_update(
-                index_elements=['platform_shop_id', 'product_id'], set_={'group_id': statement.excluded.group_id}))
-        else:
-            session.execute(delete(StoreProductAssignment).where(
-                StoreProductAssignment.platform_shop_id == shop_id, StoreProductAssignment.product_id == product_id))
+        for chunk in chunks:
+            if group_id:
+                make_insert = pg_insert if session.get_bind().dialect.name == 'postgresql' else sqlite_insert
+                statement = make_insert(StoreProductAssignment).values([
+                    {'platform_shop_id': shop_id, 'product_id': item, 'group_id': group_id} for item in chunk])
+                session.execute(statement.on_conflict_do_update(
+                    index_elements=['platform_shop_id', 'product_id'], set_={'group_id': statement.excluded.group_id}))
+            else:
+                session.execute(delete(StoreProductAssignment).where(
+                    StoreProductAssignment.platform_shop_id == shop_id, StoreProductAssignment.product_id.in_(chunk)))
         session.commit()
     except IntegrityError:
         session.rollback()
         raise DomainError(409, '分组状态已变化') from None
+    return len(ids)
 
 
 def product_page(session: Session, shop_id: str, state: str | None, group_id: str | None, offset: int, limit: int,
                  include_data: bool = True):
-    query = select(StoreProduct, StoreProductAssignment.group_id, StoreProductGroup.name).outerjoin(
+    query = select(StoreProduct, StoreProductAssignment.group_id, StoreProductGroup.name,
+                   StoreProduct.platform_data['quality_score'].as_string()).outerjoin(
         StoreProductAssignment, (StoreProductAssignment.platform_shop_id == StoreProduct.platform_shop_id)
         & (StoreProductAssignment.product_id == StoreProduct.product_id)).outerjoin(
         StoreProductGroup, StoreProductGroup.id == StoreProductAssignment.group_id).where(
@@ -262,7 +277,19 @@ def product_page(session: Session, shop_id: str, state: str | None, group_id: st
     rows = session.execute(query.order_by(StoreProduct.product_id, StoreProduct.state).offset(offset).limit(limit)).all()
     return {'items': [{'platformShopId': row.platform_shop_id, 'productId': row.product_id,
         'name': row.name, 'imageUrl': row.image_url, 'productUrl': row.product_url, 'state': row.state,
-        'groupId': group, 'groupName': name, 'fetchedAt': row.fetched_at,
+        'groupId': group, 'groupName': name, 'fetchedAt': row.fetched_at, 'qualityScore': _quality_score(score),
         **({'platformData': row.platform_data, 'platformDataFetchedAt': row.platform_data_fetched_at}
-           if include_data else {})} for row, group, name in rows],
+           if include_data else {})} for row, group, name, score in rows],
         'total': total, 'offset': offset, 'limit': limit}
+
+
+def _quality_score(value):
+    if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+        return None
+    try:
+        score = float(value)
+    except ValueError:
+        return None
+    if not math.isfinite(score):
+        return None
+    return int(score) if score.is_integer() else score

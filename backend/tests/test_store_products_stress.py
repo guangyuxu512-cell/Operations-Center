@@ -12,7 +12,7 @@ from app.database import Database
 from app.selection.center_client import EligibleShop
 from app.selection.service import DomainError
 from app.store_products.models import StoreObservation, StoreProduct, StoreProductAssignment
-from app.store_products.service import _publish_snapshot, create_group, delete_group, move_product, product_page, start_sync
+from app.store_products.service import _publish_snapshot, create_group, delete_group, move_product, move_products, product_page, start_sync
 
 
 def test_100000_products_snapshot_concurrent_groups_and_delete(tmp_path: Path):
@@ -56,6 +56,10 @@ def test_100000_products_snapshot_concurrent_groups_and_delete(tmp_path: Path):
             job.result()
 
     with db.sessions() as session:
+        batch_ids = [f'{i:019}' for i in range(1000, 2000)]
+        assert move_products(session, shop_id, batch_ids, group_b) == 1000
+        assert product_page(session, shop_id, None, group_b, 0, 20)['total'] == 1060
+        assert move_products(session, shop_id, batch_ids, None) == 1000
         page = product_page(session, shop_id, 'on_sale', None, 99_980, 20)
         assert page['total'] == count and len(page['items']) == 20
         assert page['items'][-1]['productId'] == f'{count - 1:019}'

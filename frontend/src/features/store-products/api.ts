@@ -18,6 +18,7 @@ export interface StoreProduct {
   name: string
   imageUrl: string | null
   productUrl: string | null
+  qualityScore: number | null
   state: ProductState
   groupId: string | null
   groupName: string | null
@@ -52,6 +53,10 @@ export const storeProductsApi = {
   move: (shop: string, product: string, groupId: string | null) =>
     request<void>(`/api/v1/store-products/${encodeURIComponent(shop)}/${encodeURIComponent(product)}/group`, {
       method: 'PATCH', body: JSON.stringify({ groupId }),
+    }),
+  moveMany: (shop: string, productIds: string[], groupId: string | null) =>
+    request<{ updated: number }>('/api/v1/store-products/group', {
+      method: 'PATCH', body: JSON.stringify({ platformShopId: shop, productIds, groupId }),
     }),
   start: (shop: StoreShop, requestKey: string) => request<StoreSync>('/api/v1/store-product-syncs', {
     method: 'POST', body: JSON.stringify({ deviceId: shop.deviceId, localShopId: shop.localShopId,

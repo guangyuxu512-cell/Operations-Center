@@ -1,6 +1,6 @@
 from ipaddress import ip_address
 import re
-from typing import Literal
+from typing import Annotated, Literal
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID, uuid4
 
@@ -26,6 +26,12 @@ class GroupInput(Input):
 
 class GroupSelection(Input):
     group_id: UUID | None = Field(alias='groupId')
+
+
+class BatchGroupSelection(GroupSelection):
+    platform_shop_id: str = Field(alias='platformShopId', min_length=1, max_length=160, strict=True)
+    product_ids: list[Annotated[str, Field(pattern=r'^[0-9]{1,32}$', strict=True)]] = Field(
+        alias='productIds', min_length=1, max_length=1000)
 
 
 def _url(value, *, platform=False):
