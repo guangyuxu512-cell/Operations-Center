@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Library } from '@lucide/vue'
+import { Library, Store } from '@lucide/vue'
 import {
   darkTheme, dateZhCN, NButton, NCard, NConfigProvider, NDialogProvider,
   NForm, NFormItem, NGlobalStyle, NInput, NMessageProvider, zhCN,
@@ -17,7 +17,9 @@ const theme = useThemeStore()
 const naiveTheme = computed(() => theme.resolvedTheme === 'dark' ? darkTheme : null)
 const overrides = computed(() => createNaiveThemeOverrides(theme.resolvedPreset))
 const navigation = [{ type: 'module' as const, moduleCode: 'selection', moduleName: '选品',
-  routePath: '/selection', icon: Library }]
+  routePath: '/selection', icon: Library },
+  { type: 'module' as const, moduleCode: 'store-products', moduleName: '店铺商品',
+    routePath: '/store-products', icon: Store }]
 
 const authenticated = ref(false)
 const token = ref('')

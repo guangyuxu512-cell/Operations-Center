@@ -6,6 +6,7 @@ from sqlalchemy import create_engine, pool
 from app.config import settings_from_environment
 from app.selection.models import Base
 from app.sourcing import models as sourcing_models  # Register sourcing tables in Alembic metadata.
+from app.store_products import models as store_product_models  # Register store product tables.
 
 
 config = context.config

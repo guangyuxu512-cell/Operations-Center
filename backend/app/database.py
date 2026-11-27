@@ -12,7 +12,9 @@ from app.selection.models import Base, Group, READY_GROUP_ID, SOURCE_GROUP_ID
 class Database:
     def __init__(self, settings: Settings):
         backend = make_url(settings.database_url).get_backend_name()
-        options = {"connect_args": {"check_same_thread": False}} if backend == "sqlite" else {}
+        # Local SQLite tests may publish a large snapshot while another request
+        # writes a group assignment. Production uses PostgreSQL.
+        options = {"connect_args": {"check_same_thread": False, "timeout": 30}} if backend == "sqlite" else {}
         self.engine = create_engine(settings.database_url, pool_pre_ping=True, **options)
         if backend == "sqlite":
             @event.listens_for(self.engine, "connect")

@@ -65,7 +65,8 @@ def _reject_sensitive_keys(value: Any) -> None:
         raise ValueError('invalid numeric result')
 
 
-async def _context(request: Request, task_id: UUID, authorization: str, device_id: UUID) -> dict:
+async def _context(request: Request, task_id: UUID, authorization: str, device_id: UUID, *,
+                   skill_id='douyin.compass_selection', operations=('categories', 'rank', 'basic')) -> dict:
     settings = request.app.state.settings
     origin = _safe_origin(settings.center_origin)
     transport = getattr(request.app.state, 'center_transport', None)
@@ -84,7 +85,8 @@ async def _context(request: Request, task_id: UUID, authorization: str, device_i
         if (not isinstance(context, dict) or context.get('task_id') != str(task_id)
                 or context.get('device_id') != str(device_id)
                 or _safe_origin(context.get('origin')) != _safe_origin(settings.public_origin)
-                or context.get('operation') not in ('categories', 'rank', 'basic')):
+                or context.get('skill_id', 'douyin.compass_selection') != skill_id
+                or context.get('operation') not in operations):
             raise ValueError('invalid context')
         UUID(context['correlation_id'])
         if not isinstance(context.get('local_shop_id'), str) or not isinstance(context.get('platform_shop_id'), str):

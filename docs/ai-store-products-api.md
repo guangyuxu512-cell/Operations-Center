@@ -1,0 +1,27 @@
+# AI 店铺商品接口
+
+运营中心 Base：`https://center.mysiyuai.top/operations/api/v1`。使用运营中心独立 Token，HTTP 请求头为 `Authorization: Bearer <运营中心Token>`。不要发送或请求店铺 Cookie、Session。
+
+需授予 `store_product.read`（读取）、`store_product.sync`（发起同步）和按需的 `store_product.group`（管理自建分组）。限定在候选池分组的 Token 不自动获得店铺商品范围；需要独立的非候选分组限定 Token。旧 Token 的权限不会自动扩张。
+
+## 读取店铺与同步
+
+1. `GET /store-product-shops`：返回 `shops`，每项含 `deviceId`、`deviceName`、`localShopId`、`platformShopId`、`shopName`、`available` 和不可用原因。店铺来自 Worker 的本机映射，抖店商品读取不要求罗盘会话有效。
+2. 选一项 `available=true` 的店铺，`POST /store-product-syncs`：
+
+   ```json
+   {"deviceId":"<设备UUID>","localShopId":"<本机店铺ID>","platformShopId":"<平台店铺ID>","requestKey":"<本次请求UUID>"}
+   ```
+
+   返回 202 和 `syncId`。因网络不确定而重试时复用同一个 `requestKey`；同店已有同步时复用运行中的任务。一次同步读取上架、仓库和草稿，不修改抖店商品。
+3. `GET /store-product-syncs/{syncId}` 查询 `state`：`queued`、`running`、`succeeded`、`failed`。失败时查看 `errorCode`；网络失败不视为会话失效。`GET /store-product-syncs?platformShopId=<店铺ID>` 可查询最近一次同步。
+4. 同步完整成功才切换为新快照；失败时仍返回上一次完整快照。平台结果在同步期间变化导致分页无法一致时，任务会失败，重新同步即可。
+
+## 商品与分组
+
+- `GET /store-products?platformShopId=<店铺ID>&state=warehouse&offset=0&limit=20`。`state` 可省略（全部），也可传 `on_sale`、`warehouse`、`offline`、`forbidden`、`draft`；`warehouse` 合并已下架和已封禁。`groupId` 可选。`limit` 最大 200。
+- 每个商品包含 `productId`、`name`、`imageUrl`、`productUrl`、`state`、`groupId`、`groupName` 和 `fetchedAt`。`productUrl` 是平台实际返回且通过校验的链接；未提供或不符合校验时为 `null`，不要猜造。商品可能同时存在上架和草稿两个状态。
+- `GET /store-product-groups` 查看自建分组；`POST /store-product-groups`、`PATCH /store-product-groups/{groupId}` 使用 `{"name":"厨房"}`；空分组可用 `DELETE /store-product-groups/{groupId}` 删除。
+- `PATCH /store-products/{platformShopId}/{productId}/group` 使用 `{"groupId":"<分组UUID>"}` 移动，传 `null` 清除分组。自建分组与平台状态独立，刷新状态不会覆盖分组。该操作只修改运营中心分组。
+
+`productId` 应按字符串处理，避免长整数精度丢失。接口只提供商品管理的轻量信息；罗盘选品、商品库和采购货源仍由各自原有接口负责。

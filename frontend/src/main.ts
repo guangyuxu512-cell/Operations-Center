@@ -13,6 +13,7 @@ const router = createRouter({
   routes: [
     { path: '/', redirect: '/selection' },
     { path: '/selection', component: SelectionPage, meta: { moduleCode: 'selection' } },
+    { path: '/store-products', component: () => import('./pages/StoreProductsPage.vue'), meta: { moduleCode: 'store-products' } },
     { path: '/selection/candidates/:candidateId/sourcing', component: SourcingPage, meta: { moduleCode: 'selection' } },
   ],
 })

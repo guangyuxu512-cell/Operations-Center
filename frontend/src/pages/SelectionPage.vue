@@ -8,6 +8,7 @@ import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 import { api, type Candidate, type Capabilities, type CapturedProduct, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
+import { renderProductImage } from '@/shared/components/product-image'
 import { collectionLabels } from '@/features/collection/status'
 import SourcingPage from '@/features/sourcing/SourcingPage.vue'
 import StrategyDialog from './StrategyDialog.vue'
@@ -215,10 +216,6 @@ const itemColumns: DataTableColumns<SelectionItem> = [
     render: row => row.basicState === 'success' ? '已获取' : row.basicState === 'failed' ? '获取失败'
       : row.basicState === 'pending' ? '获取中' : '未获取' },
 ]
-
-function renderProductImage(url: string | null | undefined) {
-  return url ? h(NImage, { src: url, width: 48, height: 48, objectFit: 'cover' }) : '—'
-}
 
 function formatBadRate(data: Record<string, unknown> | null | undefined): string {
   const outer = data?.bad_comment_rate

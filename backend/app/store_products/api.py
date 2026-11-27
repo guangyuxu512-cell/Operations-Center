@@ -1,0 +1,122 @@
+from typing import Annotated, Literal
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Query, Request, Response
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.security.access import require_permission
+from app.security.scoped_tokens import Principal
+from app.selection.center_client import CenterClient, CenterError
+from app.selection.service import DomainError
+from app.selection.worker_delivery import _session
+from app.store_products.models import StoreSync
+from app.store_products.schemas import GroupInput, GroupSelection, SyncInput
+from app.store_products import service
+
+
+router = APIRouter(prefix='/api/v1', tags=['store-products'])
+DatabaseSession = Annotated[Session, Depends(_session)]
+Reader = Annotated[Principal, Depends(require_permission('store_product.read'))]
+Syncer = Annotated[Principal, Depends(require_permission('store_product.sync'))]
+Grouper = Annotated[Principal, Depends(require_permission('store_product.group'))]
+
+
+@router.get('/store-product-shops')
+async def shops(request: Request, principal: Reader):
+    service.require_unscoped(principal)
+    settings = request.app.state.settings
+    if not settings.center_origin or not settings.center_token:
+        raise DomainError(503, '中控连接尚未配置')
+    try:
+        rows = await CenterClient(settings, transport=getattr(request.app.state, 'center_transport', None)).mapped_shops(
+            skill_id=service.SKILL_ID, require_compass=False, minimum_worker=(0, 5, 19))
+    except CenterError:
+        raise DomainError(503, '设备店铺清单暂不可用') from None
+    return {'shops': [{'deviceId': row.device_id, 'deviceName': row.device_name, 'localShopId': row.local_shop_id,
+        'platformShopId': row.platform_shop_id, 'shopName': row.shop_name,
+        'available': row.available, 'reason': row.reason} for row in rows]}
+
+
+@router.post('/store-product-syncs', status_code=202)
+async def create_sync(body: SyncInput, request: Request, session: DatabaseSession, principal: Syncer):
+    service.require_unscoped(principal)
+    existing = session.scalar(select(StoreSync).where(StoreSync.request_key == str(body.request_key)))
+    if existing:
+        if (existing.device_id, existing.local_shop_id, existing.platform_shop_id) != (
+                str(body.device_id), body.local_shop_id, body.platform_shop_id):
+            raise DomainError(409, '提交标识已用于其他店铺')
+        return service.sync_view(existing)
+    settings = request.app.state.settings
+    if not settings.center_origin or not settings.center_token or not settings.public_origin:
+        raise DomainError(503, 'Worker 店铺商品连接尚未启用')
+    try:
+        rows = await CenterClient(settings, transport=getattr(request.app.state, 'center_transport', None)).mapped_shops(
+            include_unavailable=False, skill_id=service.SKILL_ID, require_compass=False, minimum_worker=(0, 5, 19))
+    except CenterError:
+        raise DomainError(503, '设备店铺清单暂不可用') from None
+    chosen = [row for row in rows if (row.device_id, row.local_shop_id, row.platform_shop_id)
+              == (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
+    if len(chosen) != 1:
+        raise DomainError(409, '所选设备或店铺当前不可用')
+    return service.sync_view(service.start_sync(session, chosen[0], str(body.request_key)))
+
+
+@router.get('/store-product-syncs/{sync_id}')
+def get_sync(sync_id: UUID, session: DatabaseSession, principal: Reader):
+    service.require_unscoped(principal)
+    row = session.get(StoreSync, str(sync_id))
+    if not row:
+        raise DomainError(404, '商品同步任务不存在')
+    return service.sync_view(row)
+
+
+@router.get('/store-product-syncs')
+def latest_sync(session: DatabaseSession, principal: Reader,
+                platform_shop_id: Annotated[str, Query(alias='platformShopId', min_length=1, max_length=160)]):
+    service.require_unscoped(principal)
+    row = session.scalar(select(StoreSync).where(StoreSync.platform_shop_id == platform_shop_id)
+                         .order_by(StoreSync.created_at.desc(), StoreSync.id.desc()).limit(1))
+    return {'sync': service.sync_view(row) if row else None}
+
+
+@router.get('/store-product-groups')
+def groups(session: DatabaseSession, principal: Reader):
+    service.require_unscoped(principal)
+    return {'groups': service.groups(session)}
+
+
+@router.post('/store-product-groups', status_code=201)
+def create_group(body: GroupInput, session: DatabaseSession, principal: Grouper):
+    service.require_unscoped(principal)
+    return service.create_group(session, body.name)
+
+
+@router.patch('/store-product-groups/{group_id}')
+def rename_group(group_id: UUID, body: GroupInput, session: DatabaseSession, principal: Grouper):
+    service.require_unscoped(principal)
+    return service.rename_group(session, str(group_id), body.name)
+
+
+@router.delete('/store-product-groups/{group_id}', status_code=204)
+def delete_group(group_id: UUID, session: DatabaseSession, principal: Grouper):
+    service.require_unscoped(principal)
+    service.delete_group(session, str(group_id))
+    return Response(status_code=204)
+
+
+@router.get('/store-products')
+def products(session: DatabaseSession, principal: Reader,
+             platform_shop_id: Annotated[str, Query(alias='platformShopId', min_length=1, max_length=160)],
+             state: Literal['on_sale', 'warehouse', 'offline', 'forbidden', 'draft'] | None = None,
+             group_id: Annotated[UUID | None, Query(alias='groupId')] = None,
+             offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20):
+    service.require_unscoped(principal)
+    return service.product_page(session, platform_shop_id, state, str(group_id) if group_id else None, offset, limit)
+
+
+@router.patch('/store-products/{shop_id}/{product_id}/group', status_code=204)
+def move_product(shop_id: str, product_id: str, body: GroupSelection, session: DatabaseSession, principal: Grouper):
+    service.require_unscoped(principal)
+    service.move_product(session, shop_id, product_id, str(body.group_id) if body.group_id else None)
+    return Response(status_code=204)
