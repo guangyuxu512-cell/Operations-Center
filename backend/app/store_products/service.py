@@ -260,7 +260,8 @@ def move_products(session: Session, shop_id: str, product_ids: list[str], group_
 def product_page(session: Session, shop_id: str, state: str | None, group_id: str | None, offset: int, limit: int,
                  include_data: bool = True):
     query = select(StoreProduct, StoreProductAssignment.group_id, StoreProductGroup.name,
-                   StoreProduct.platform_data['quality_score'].as_string()).outerjoin(
+                   StoreProduct.platform_data['quality_score'].as_string(),
+                   StoreProduct.platform_data['publish_time'].as_string()).outerjoin(
         StoreProductAssignment, (StoreProductAssignment.platform_shop_id == StoreProduct.platform_shop_id)
         & (StoreProductAssignment.product_id == StoreProduct.product_id)).outerjoin(
         StoreProductGroup, StoreProductGroup.id == StoreProductAssignment.group_id).where(
@@ -278,8 +279,9 @@ def product_page(session: Session, shop_id: str, state: str | None, group_id: st
     return {'items': [{'platformShopId': row.platform_shop_id, 'productId': row.product_id,
         'name': row.name, 'imageUrl': row.image_url, 'productUrl': row.product_url, 'state': row.state,
         'groupId': group, 'groupName': name, 'fetchedAt': row.fetched_at, 'qualityScore': _quality_score(score),
+        'publishTime': _publish_time(publish_time),
         **({'platformData': row.platform_data, 'platformDataFetchedAt': row.platform_data_fetched_at}
-           if include_data else {})} for row, group, name, score in rows],
+           if include_data else {})} for row, group, name, score, publish_time in rows],
         'total': total, 'offset': offset, 'limit': limit}
 
 
@@ -293,3 +295,14 @@ def _quality_score(value):
     if not math.isfinite(score):
         return None
     return int(score) if score.is_integer() else score
+
+
+def _publish_time(value):
+    # Platform list supplies Unix seconds; 0 and missing values are not a date.
+    if not isinstance(value, (str, int)) or isinstance(value, bool):
+        return None
+    try:
+        timestamp = int(value)
+    except ValueError:
+        return None
+    return timestamp if 0 < timestamp <= 253402300799 else None

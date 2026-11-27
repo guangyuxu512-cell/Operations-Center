@@ -14,6 +14,10 @@ const message = useMessage()
 const name = ref('')
 const editing = ref<Group | null>(null)
 const busy = ref(false)
+const tableHeight = computed(() => {
+  const height = props.groups.length ? Math.min(340, Math.max(150, 50 + props.groups.length * 54)) : 260
+  return `min(${height}px, 48vh)`
+})
 watch(() => props.show, value => { if (!value) { name.value = ''; editing.value = null } })
 
 async function submit() {
@@ -55,19 +59,19 @@ const columns = computed<DataTableColumns<Group>>(() => [
 
 <template>
   <NModal :show="show" preset="card" title="分组管理" class="group-manager"
+    style="width: min(700px, calc(100vw - 32px))"
     @update:show="emit('update:show', $event)">
     <NSpace v-if="canCreate || editing" align="center" class="group-form">
       <NInput v-model:value="name" :maxlength="100" placeholder="分组名称" aria-label="分组名称" @keyup.enter="submit" />
       <NButton type="primary" :loading="busy" @click="submit">{{ editing ? '保存' : '新增' }}</NButton>
       <NButton v-if="editing" @click="editing = null; name = ''">取消</NButton>
     </NSpace>
-    <div class="group-table"><DataTable :columns="columns" :data="groups" :row-key="row => (row as Group).groupId"
+    <div class="group-table" :style="{ height: tableHeight }"><DataTable :columns="columns" :data="groups" :row-key="row => (row as Group).groupId"
       viewport="fill" show-header-when-empty empty-description="暂无分组" /></div>
   </NModal>
 </template>
 
 <style scoped>
-.group-manager { width: min(700px, 94vw); }
 .group-form { margin-bottom: 16px; }
-.group-table { display: flex; height: min(440px, 55vh); min-height: 220px; }
+.group-table { display: flex; min-height: 0; }
 </style>

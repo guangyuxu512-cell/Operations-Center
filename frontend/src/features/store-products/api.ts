@@ -19,6 +19,7 @@ export interface StoreProduct {
   imageUrl: string | null
   productUrl: string | null
   qualityScore: number | null
+  publishTime: number | null
   state: ProductState
   groupId: string | null
   groupName: string | null

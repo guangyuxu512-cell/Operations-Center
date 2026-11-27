@@ -268,6 +268,26 @@ def test_new_permissions_and_candidate_group_scope_do_not_leak_store_products(co
         json={'platformShopId': '123', 'productIds': ['1'], 'groupId': None}).status_code == 403
 
 
+def test_product_page_exposes_platform_publish_time_in_both_response_modes(context):
+    client, app, auth, _device_id, _tasks = context
+    with app.state.database.sessions.begin() as db:
+        db.add_all([
+            StoreProduct(platform_shop_id='123', product_id='1', state='on_sale', name='甲', visible=True,
+                         fetched_at=1, platform_data={'quality_score': 92, 'publish_time': 1784101098}),
+            StoreProduct(platform_shop_id='123', product_id='2', state='draft', name='乙', visible=True,
+                         fetched_at=1, platform_data={'publish_time': 0}),
+            StoreProduct(platform_shop_id='123', product_id='3', state='draft', name='丙', visible=True,
+                         fetched_at=1, platform_data={'publish_time': 'invalid'}),
+            StoreProduct(platform_shop_id='123', product_id='4', state='draft', name='丁', visible=True,
+                         fetched_at=1),
+        ])
+    for suffix in ('', '&includeData=false'):
+        items = client.get('/api/v1/store-products?platformShopId=123' + suffix, headers=auth).json()['items']
+        assert [item['publishTime'] for item in items] == [1784101098, None, None, None]
+        assert items[0]['qualityScore'] == 92
+        assert ('platformData' in items[0]) is (not suffix)
+
+
 def test_batch_group_is_atomic_and_quality_score_is_compact(context):
     client, app, auth, _device_id, _tasks = context
     group_id = client.post('/api/v1/store-product-groups', headers=auth, json={'name': '模拟分组'}).json()['groupId']
