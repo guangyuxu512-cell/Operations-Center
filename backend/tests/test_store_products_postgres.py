@@ -34,10 +34,12 @@ def test_postgres_concurrent_group_writes_and_one_active_sync():
         Base.metadata.create_all(engine)
         with sessions.begin() as session:
             session.add(StoreProduct(platform_shop_id='shop-a', product_id='123', state='on_sale',
-                                     name='模拟商品', visible=True, fetched_at=1, platform_data={'quality_score': 92}))
+                                     name='模拟商品', visible=True, fetched_at=1,
+                                     platform_data={'quality_score': 92, 'publish_time': 1784101098}))
         with sessions() as session:
             compact = product_page(session, 'shop-a', None, None, 0, 20, include_data=False)['items'][0]
-            assert compact['qualityScore'] == 92 and 'platformData' not in compact
+            assert compact['qualityScore'] == 92 and compact['publishTime'] == 1784101098
+            assert 'platformData' not in compact
         with sessions() as session:
             group_a = create_group(session, '测试 A')['groupId']
             group_b = create_group(session, '测试 B')['groupId']

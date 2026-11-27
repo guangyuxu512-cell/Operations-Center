@@ -62,6 +62,12 @@ const syncText = computed(() => sync.value?.state === 'queued' ? '等待同步'
       : sync.value?.state === 'succeeded' ? '已同步' : '')
 const syncing = computed(() => sync.value?.state === 'queued' || sync.value?.state === 'running')
 
+function formatPublishTime(value: number | null) {
+  if (!value) return '—'
+  return new Intl.DateTimeFormat('zh-CN', { timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit' })
+    .format(new Date(value * 1000)).replaceAll('/', '-')
+}
+
 const columns = computed<DataTableColumns<StoreProduct>>(() => [
   { type: 'selection', width: 50, disabled: () => !can('store_product.group') || moving.value },
   { title: '商品', key: 'productId', minWidth: 320, render: row => h('div', { class: 'product-cell' }, [
@@ -72,6 +78,7 @@ const columns = computed<DataTableColumns<StoreProduct>>(() => [
     { default: () => stateLabels[row.state] }) },
   { title: '质量分', key: 'qualityScore', width: 100,
     render: row => row.qualityScore == null ? '—' : `${row.qualityScore}分` },
+  { title: '上架日期', key: 'publishTime', width: 130, render: row => formatPublishTime(row.publishTime) },
   { title: '所属分组', key: 'groupName', minWidth: 180, render: row => can('store_product.group')
     ? h(NSelect, { value: row.groupId, options: groupOptions.value, clearable: true, placeholder: '未分组',
       'onUpdate:value': (value: string | null) => void move(row, value) })

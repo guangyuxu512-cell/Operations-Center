@@ -79,6 +79,21 @@ it('复用填充式表格并按平台状态筛选', async () => {
   wrapper.unmount()
 })
 
+it('展示平台返回的质量分和上架日期，缺失时不编造', async () => {
+  calls.products.mockResolvedValue({ items: [
+    { ...product('111', '123'), qualityScore: 92, publishTime: 1784101098 },
+    { ...product('111', '456'), qualityScore: null, publishTime: null },
+  ], total: 2 })
+  const wrapper = render()
+  await flushPromises()
+  expect(wrapper.text()).toContain('质量分')
+  expect(wrapper.text()).toContain('92分')
+  expect(wrapper.text()).toContain('上架日期')
+  expect(wrapper.text()).toContain('2026-07-15')
+  expect(wrapper.text()).toContain('—')
+  wrapper.unmount()
+})
+
 it('切换店铺后，旧店铺较晚返回的数据不能覆盖新列表', async () => {
   let resolveFirst!: (value: unknown) => void
   calls.products.mockImplementation((shop: string) => shop === '111'
