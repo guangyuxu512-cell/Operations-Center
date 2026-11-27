@@ -61,7 +61,7 @@ vi.mock('@/api', () => ({
 }))
 
 beforeEach(() => {
-  calls.permissions.mockResolvedValue({ items: [{ id: 'group.create', canGrant: true }, { id: 'selection.read', canGrant: true }] })
+  calls.permissions.mockResolvedValue({ items: [{ id: 'group.read', canGrant: true }, { id: 'group.create', canGrant: true }, { id: 'selection.read', canGrant: true }] })
   calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: false })
   calls.candidates.mockResolvedValue({ items: [], total: 0 })
   calls.deleteCandidate.mockResolvedValue(undefined)
@@ -215,13 +215,13 @@ it('快速切换日期时，较早的请求不能覆盖当前日期的结果', a
   wrapper.unmount()
 })
 
-it('新建分组弹窗保存时调用接口并关闭', async () => {
+it('分组管理弹窗新增后保持打开便于继续管理', async () => {
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
   }) })
   const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
-  const open = wrapper.findAll('button').find(button => button.text() === '新建分组')
+  const open = wrapper.findAll('button').find(button => button.text() === '分组管理')
   expect(open).toBeDefined()
   await open!.trigger('click')
   await flushPromises()
@@ -229,12 +229,12 @@ it('新建分组弹窗保存时调用接口并关闭', async () => {
   input.value = '厨房好物'
   input.dispatchEvent(new Event('input', { bubbles: true }))
   await flushPromises()
-  const save = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '保存')!
+  const save = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '新增')!
   save.click()
   await flushPromises()
   expect(calls.createGroup).toHaveBeenCalledOnce()
   expect(calls.createGroup).toHaveBeenCalledWith('厨房好物')
-  expect(wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '新建分组')?.props('show')).toBe(false)
+  expect(wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '分组管理')?.props('show')).toBe(true)
   wrapper.unmount()
 })
 

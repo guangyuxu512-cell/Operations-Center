@@ -264,6 +264,40 @@ def test_new_permissions_and_candidate_group_scope_do_not_leak_store_products(co
     reader = {'Authorization': f'Bearer {token}'}
     assert client.get('/api/v1/store-products?platformShopId=123', headers=reader).status_code == 200
     assert client.post('/api/v1/store-product-groups', headers=reader, json={'name': '无权'}).status_code == 403
+    assert client.patch('/api/v1/store-products/group', headers=reader,
+        json={'platformShopId': '123', 'productIds': ['1'], 'groupId': None}).status_code == 403
+
+
+def test_batch_group_is_atomic_and_quality_score_is_compact(context):
+    client, app, auth, _device_id, _tasks = context
+    group_id = client.post('/api/v1/store-product-groups', headers=auth, json={'name': '模拟分组'}).json()['groupId']
+    with app.state.database.sessions.begin() as db:
+        db.add_all([
+            StoreProduct(platform_shop_id='123', product_id='1', state='on_sale', name='甲', visible=True,
+                         fetched_at=1, platform_data={'quality_score': 92, 'extra': 'not in compact response'}),
+            StoreProduct(platform_shop_id='123', product_id='1', state='draft', name='甲草稿', visible=True, fetched_at=1),
+            StoreProduct(platform_shop_id='123', product_id='2', state='on_sale', name='乙', visible=True,
+                         fetched_at=1, platform_data={'quality_score': '88'}),
+            StoreProduct(platform_shop_id='other', product_id='1', state='on_sale', name='另一家', visible=True, fetched_at=1),
+        ])
+    url = '/api/v1/store-products/group'
+    body = {'platformShopId': '123', 'productIds': ['1', '2', '1'], 'groupId': group_id}
+    result = client.patch(url, headers=auth, json=body)
+    assert result.status_code == 200 and result.json() == {'updated': 2}
+    items = client.get('/api/v1/store-products?platformShopId=123&includeData=false', headers=auth).json()['items']
+    assert len(items) == 3 and all(item['groupId'] == group_id for item in items)
+    assert [item['qualityScore'] for item in items if item['qualityScore'] is not None] == [92, 88]
+    assert all('platformData' not in item for item in items)
+    assert client.get('/api/v1/store-products?platformShopId=other', headers=auth).json()['items'][0]['groupId'] is None
+    assert client.patch(url, headers=auth, json={**body, 'productIds': ['1', '999'], 'groupId': None}).status_code == 404
+    assert all(item['groupId'] == group_id for item in
+        client.get('/api/v1/store-products?platformShopId=123', headers=auth).json()['items'])
+    assert client.patch(url, headers=auth, json={**body, 'groupId': str(uuid4())}).status_code == 404
+    assert client.patch(url, headers=auth, json={**body, 'productIds': []}).status_code == 422
+    assert client.patch(url, headers=auth, json={**body, 'productIds': [1]}).status_code == 422
+    assert client.patch(url, headers=auth, json={**body, 'productIds': ['1'] * 1001}).status_code == 422
+    assert client.patch(url, headers=auth, json={**body, 'groupId': None}).json() == {'updated': 2}
+    assert client.delete(f'/api/v1/store-product-groups/{group_id}', headers=auth).status_code == 204
 
 
 def test_repeating_a_submission_key_does_not_require_the_device_to_still_be_online(context):

@@ -21,7 +21,9 @@
 
 - `GET /store-products?platformShopId=<店铺ID>&state=warehouse&offset=0&limit=20`。`state` 可省略（全部），也可传 `on_sale`、`warehouse`、`offline`、`forbidden`、`draft`；`warehouse` 合并已下架和已封禁。`groupId` 可选。`limit` 最大 200。
 - 每个商品包含 `productId`、`name`、`imageUrl`、`productUrl`、`state`、`groupId`、`groupName`、`fetchedAt`、`platformData` 和 `platformDataFetchedAt`。`platformData` 是本次平台商品列表返回的业务字段，可能包括 SKU、价格、库存和销量；字段和值以平台实际返回为准，不代表已读取其他商品详情接口。身份凭据字段不会返回。`platformData` 为 `null` 表示尚未取得；旧 Worker 同步时会保留之前取得的业务数据，并通过 `platformDataFetchedAt` 标明其时间。`includeData=false` 可只读取列表基础字段。`productUrl` 是平台实际返回且通过校验的链接；未提供或不符合校验时为 `null`，不要猜造。商品可能同时存在上架和草稿两个状态。
+- `qualityScore` 是平台列表实际返回的 `platformData.quality_score`，无值时为 `null`，包括 `includeData=false` 在内均可读取。
 - `GET /store-product-groups` 查看自建分组；`POST /store-product-groups`、`PATCH /store-product-groups/{groupId}` 使用 `{"name":"厨房"}`；空分组可用 `DELETE /store-product-groups/{groupId}` 删除。
 - `PATCH /store-products/{platformShopId}/{productId}/group` 使用 `{"groupId":"<分组UUID>"}` 移动，传 `null` 清除分组。自建分组与平台状态独立，刷新状态不会覆盖分组。该操作只修改运营中心分组。
+- 批量分组：`PATCH /store-products/group`，例如 `{"platformShopId":"123","productIds":["1001","1002"],"groupId":"<分组UUID>"}`；`groupId` 为 `null` 时移出分组，返回 `{"updated":2}`。每次最多 1000 个商品 ID，重复 ID 去重；只允许同一店铺中已读取的商品，任何 ID 不存在时整批不写入。相同商品的上架、下架和草稿状态共用该店铺的一个自建分组。需要 `store_product.group` 权限。
 
 `productId` 和大于 JavaScript 安全整数范围的原始整数按字符串返回，避免精度丢失。运营中心的 `limit` 最大 200 是读取已保存快照的分页限制，与 Worker 请求平台时的分页大小不同。罗盘选品、商品库和采购货源仍由各自原有接口负责。

@@ -11,7 +11,7 @@ from app.selection.center_client import CenterClient, CenterError
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _session
 from app.store_products.models import StoreSync
-from app.store_products.schemas import GroupInput, GroupSelection, SyncInput
+from app.store_products.schemas import BatchGroupSelection, GroupInput, GroupSelection, SyncInput
 from app.store_products import service
 
 
@@ -115,6 +115,14 @@ def products(session: DatabaseSession, principal: Reader,
     service.require_unscoped(principal)
     return service.product_page(session, platform_shop_id, state, str(group_id) if group_id else None, offset, limit,
                                 include_data=include_data)
+
+
+@router.patch('/store-products/group')
+def move_products(body: BatchGroupSelection, session: DatabaseSession, principal: Grouper):
+    service.require_unscoped(principal)
+    updated = service.move_products(session, body.platform_shop_id, body.product_ids,
+                                    str(body.group_id) if body.group_id else None)
+    return {'updated': updated}
 
 
 @router.patch('/store-products/{shop_id}/{product_id}/group', status_code=204)

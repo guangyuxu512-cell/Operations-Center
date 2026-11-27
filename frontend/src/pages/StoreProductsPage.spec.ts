@@ -1,17 +1,17 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { NConfigProvider, NMessageProvider, NSelect } from 'naive-ui'
+import { NConfigProvider, NMessageProvider, NModal, NSelect } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { beforeEach, expect, it, vi } from 'vitest'
 import DataTable from '@/shared/components/DataTable.vue'
 import StoreProductsPage from './StoreProductsPage.vue'
 
 const calls = vi.hoisted(() => ({ permissions: vi.fn(), shops: vi.fn(), groups: vi.fn(), products: vi.fn(),
-  start: vi.fn(), latest: vi.fn(), sync: vi.fn(), move: vi.fn(), createGroup: vi.fn(),
+  start: vi.fn(), latest: vi.fn(), sync: vi.fn(), move: vi.fn(), moveMany: vi.fn(), createGroup: vi.fn(),
   renameGroup: vi.fn(), deleteGroup: vi.fn() }))
 vi.mock('@/api', () => ({ api: { permissions: calls.permissions } }))
 vi.mock('@/features/store-products/api', () => ({ storeProductsApi: {
   shops: calls.shops, groups: calls.groups, products: calls.products, start: calls.start,
-  latest: calls.latest, sync: calls.sync, move: calls.move, createGroup: calls.createGroup,
+  latest: calls.latest, sync: calls.sync, move: calls.move, moveMany: calls.moveMany, createGroup: calls.createGroup,
   renameGroup: calls.renameGroup, deleteGroup: calls.deleteGroup,
 } }))
 
@@ -37,7 +37,33 @@ beforeEach(() => {
   calls.products.mockResolvedValue({ items: [product('111', '123')], total: 1 })
   calls.latest.mockResolvedValue({ sync: null })
   calls.move.mockResolvedValue(undefined)
+  calls.moveMany.mockResolvedValue({ updated: 1 })
   calls.start.mockResolvedValue({ syncId: 'sync-1', platformShopId: '111', state: 'running' })
+})
+
+it('多选商品后通过弹窗批量分组，切换店铺清除选择', async () => {
+  const wrapper = render()
+  await flushPromises()
+  const table = wrapper.findComponent(DataTable)
+  expect((table.props('columns') as { type?: string }[])[0].type).toBe('selection')
+  table.vm.$emit('update:checkedRowKeys', ['on_sale:123'])
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text().startsWith('移动分组'))!.trigger('click')
+  await flushPromises()
+  const dialog = wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '移动分组')!
+  expect(dialog.props('show')).toBe(true)
+  dialog.findComponent(NSelect).vm.$emit('update:value', 'g1')
+  await flushPromises()
+  const confirm = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '确定')!
+  confirm.click()
+  await flushPromises()
+  expect(calls.moveMany).toHaveBeenCalledWith('111', ['123'], 'g1')
+  table.vm.$emit('update:checkedRowKeys', ['on_sale:123'])
+  await flushPromises()
+  wrapper.findAllComponents(NSelect)[0].vm.$emit('update:value', JSON.stringify([second.deviceId, second.localShopId]))
+  await flushPromises()
+  expect(table.props('checkedRowKeys')).toEqual([])
+  wrapper.unmount()
 })
 
 it('复用填充式表格并按平台状态筛选', async () => {

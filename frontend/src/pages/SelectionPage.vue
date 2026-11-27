@@ -8,6 +8,7 @@ import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 import { api, type Candidate, type Capabilities, type CapturedProduct, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
+import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
 import { renderProductImage } from '@/shared/components/product-image'
 import { collectionLabels } from '@/features/collection/status'
 import SourcingPage from '@/features/sourcing/SourcingPage.vue'
@@ -62,7 +63,6 @@ const groupOptions = computed(() => [
   { label: '全部分组', value: '' },
   ...groups.value.map(group => ({ label: group.name, value: group.groupId })),
 ])
-const selectedGroup = computed(() => groups.value.find(group => group.groupId === groupId.value) ?? null)
 const targetOptions = computed(() => groups.value.map(group => ({ label: group.name, value: group.groupId })))
 const can = (permission: string) => permissions.value.has(permission)
 
@@ -377,41 +377,12 @@ function selectCandidateDate(value: string | [string, string] | null) {
 }
 
 const groupDialog = ref(false)
-const groupName = ref('')
-const editingGroup = ref<Group | null>(null)
-const savingGroup = ref(false)
-function openGroup(group: Group | null) {
-  editingGroup.value = group
-  groupName.value = group?.name ?? ''
-  groupDialog.value = true
-}
-async function saveGroup() {
-  const name = groupName.value.trim()
-  if (!name || savingGroup.value) return false
-  savingGroup.value = true
-  try {
-    if (editingGroup.value) await api.renameGroup(editingGroup.value.groupId, name)
-    else await api.createGroup(name)
-    await loadGroups()
-    message.success('已保存')
-    return true
-  } catch (failure) {
-    message.error(failure instanceof Error ? failure.message : '保存失败')
-    return false
-  } finally { savingGroup.value = false }
-}
-async function submitGroup() {
-  if (await saveGroup()) groupDialog.value = false
-}
-async function deleteGroup() {
-  if (!selectedGroup.value) return
-  try {
-    await api.deleteGroup(selectedGroup.value.groupId)
-    groupId.value = null
-    page.value = 1
-    await Promise.all([loadGroups(), loadCandidates()])
-    message.success('已删除')
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '删除失败') }
+async function createGroup(name: string) { await api.createGroup(name); await loadGroups() }
+async function renameGroup(id: string, name: string) { await api.renameGroup(id, name); await loadGroups() }
+async function deleteGroup(id: string) {
+  await api.deleteGroup(id)
+  if (groupId.value === id) { groupId.value = null; page.value = 1; selectedKeys.value = [] }
+  await Promise.all([loadGroups(), loadCandidates()])
 }
 
 async function removeCandidates(ids: string[]) {
@@ -635,12 +606,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
             placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
         </NSpace>
         <NSpace>
-          <NButton v-if="can('group.create')" @click="openGroup(null)">新建分组</NButton>
-          <NButton v-if="selectedGroup && can('group.update')" @click="openGroup(selectedGroup)">重命名</NButton>
-          <NPopconfirm v-if="selectedGroup && can('group.delete')" @positive-click="deleteGroup">
-            <template #trigger><NButton>删除分组</NButton></template>
-            确认删除该分组？
-          </NPopconfirm>
+          <NButton v-if="can('group.read')" @click="groupDialog = true">分组管理</NButton>
           <NButton v-if="can('candidate.move')" :disabled="!selectedKeys.length"
             @click="targetGroup = null; moveDialog = true">移动分组</NButton>
           <NButton v-if="can('selection.run') && can('selection.read')" :disabled="!selectedKeys.length || !capabilities.selectionExecution"
@@ -677,13 +643,9 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <SourcingPage v-if="sourcingDialog && sourcingCandidateId" :candidate-id="sourcingCandidateId" embedded
         :initial-permissions="[...permissions]" :initial-capabilities="capabilities" @candidate-update="updateSourcingCandidate" />
     </NModal>
-    <NModal v-model:show="groupDialog" preset="dialog" :title="editingGroup ? '重命名' : '新建分组'">
-      <NInput v-model:value="groupName" maxlength="100" placeholder="分组名称" />
-      <template #action>
-        <NSpace><NButton @click="groupDialog = false">取消</NButton>
-          <NButton type="primary" :loading="savingGroup" @click="submitGroup">保存</NButton></NSpace>
-      </template>
-    </NModal>
+    <GroupManagerDialog v-model:show="groupDialog" :groups="groups" :can-create="can('group.create')"
+      :can-rename="can('group.update')" :can-delete="can('group.delete')"
+      :create="createGroup" :rename="renameGroup" :remove="deleteGroup" />
     <NModal v-model:show="moveDialog" preset="dialog" title="移动分组">
       <NSelect v-model:value="targetGroup" :options="targetOptions" placeholder="选择分组" />
       <template #action>

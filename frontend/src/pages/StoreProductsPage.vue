@@ -1,12 +1,13 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, onMounted, ref } from 'vue'
-import { NButton, NInput, NModal, NPagination, NPopconfirm, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
-import type { DataTableColumns } from 'naive-ui'
+import { NButton, NModal, NPagination, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
+import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
 import { api } from '@/api'
 import { storeProductsApi, type ProductFilter, type ProductState, type StoreGroup, type StoreProduct, type StoreShop, type StoreSync } from '@/features/store-products/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
+import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
 import { renderProductImage } from '@/shared/components/product-image'
 
 const message = useMessage()
@@ -25,9 +26,11 @@ const error = ref('')
 const sync = ref<StoreSync | null>(null)
 const starting = ref(false)
 const groupDialog = ref(false)
-const groupName = ref('')
-const editingGroup = ref<StoreGroup | null>(null)
-const savingGroup = ref(false)
+const selectedKeys = ref<DataTableRowKey[]>([])
+const moveDialog = ref(false)
+const targetGroup = ref<string | null>(null)
+const moving = ref(false)
+let selectionScope = 0
 let scope = 0
 let requestId = 0
 let pollTimer: number | undefined
@@ -38,12 +41,12 @@ const pendingKeys = new Map<string, string>()
 const can = (permission: string) => permissions.value.has(permission)
 const keyFor = (shop: StoreShop) => JSON.stringify([shop.deviceId, shop.localShopId])
 const currentShop = computed(() => shops.value.find(shop => keyFor(shop) === shopKey.value) ?? null)
-const selectedGroup = computed(() => groups.value.find(group => group.groupId === groupId.value) ?? null)
 const shopOptions = computed(() => shops.value.map(shop => ({
   label: `${shop.shopName || shop.platformShopId}${shop.deviceName ? ` · ${shop.deviceName}` : ''}${shop.available ? '' : '（不可同步）'}`,
   value: keyFor(shop),
 })))
 const groupOptions = computed(() => groups.value.map(group => ({ label: group.name, value: group.groupId })))
+const moveOptions = computed(() => [{ label: '移出分组', value: '__ungroup__' }, ...groupOptions.value])
 const filterGroupOptions = computed(() => [{ label: '全部分组', value: '' }, ...groupOptions.value])
 const tabs = [{ key: 'all', label: '全部' }, { key: 'on_sale', label: '上架中' },
   { key: 'warehouse', label: '仓库中' }, { key: 'draft', label: '草稿箱' }]
@@ -60,12 +63,15 @@ const syncText = computed(() => sync.value?.state === 'queued' ? '等待同步'
 const syncing = computed(() => sync.value?.state === 'queued' || sync.value?.state === 'running')
 
 const columns = computed<DataTableColumns<StoreProduct>>(() => [
+  { type: 'selection', width: 50, disabled: () => !can('store_product.group') || moving.value },
   { title: '商品', key: 'productId', minWidth: 320, render: row => h('div', { class: 'product-cell' }, [
     renderProductImage(row.imageUrl), h('div', { class: 'product-cell__text' }, [h('div', row.name || '—'), h('div', row.productId)]),
   ]) },
   { title: '平台状态', key: 'state', width: 140, render: row => h(NTag,
     { size: 'small', bordered: false, type: row.state === 'on_sale' ? 'success' : 'default' },
     { default: () => stateLabels[row.state] }) },
+  { title: '质量分', key: 'qualityScore', width: 100,
+    render: row => row.qualityScore == null ? '—' : `${row.qualityScore}分` },
   { title: '所属分组', key: 'groupName', minWidth: 180, render: row => can('store_product.group')
     ? h(NSelect, { value: row.groupId, options: groupOptions.value, clearable: true, placeholder: '未分组',
       'onUpdate:value': (value: string | null) => void move(row, value) })
@@ -93,6 +99,7 @@ async function loadProducts() {
 }
 
 async function selectShop(key: string | null) {
+  clearSelection()
   shopKey.value = key
   scope += 1
   const thisScope = scope
@@ -114,12 +121,20 @@ async function selectShop(key: string | null) {
 }
 
 function selectState(value: string) {
+  clearSelection()
   state.value = value === 'all' ? null : value as ProductFilter
   page.value = 1
   void loadProducts()
 }
-function selectGroup(value: string) { groupId.value = value || null; page.value = 1; void loadProducts() }
+function selectGroup(value: string) { clearSelection(); groupId.value = value || null; page.value = 1; void loadProducts() }
 function selectPage(value: number) { page.value = value; void loadProducts() }
+
+function clearSelection() { selectedKeys.value = []; selectionScope += 1; moveDialog.value = false }
+function updateSelection(keys: DataTableRowKey[]) {
+  const pageKeys = new Set(rows.value.map(row => `${row.state}:${row.productId}`))
+  selectedKeys.value = [...new Set([...selectedKeys.value.filter(key => !pageKeys.has(String(key))),
+    ...keys.filter(key => pageKeys.has(String(key)))])]
+}
 
 async function loadGroups() { groups.value = (await storeProductsApi.groups()).groups }
 
@@ -158,30 +173,35 @@ async function move(row: StoreProduct, target: string | null) {
     await Promise.all([loadProducts(), loadGroups()])
   } catch (failure) { message.error(failure instanceof Error ? failure.message : '分组修改失败') }
 }
-function openGroup(group: StoreGroup | null) {
-  editingGroup.value = group
-  groupName.value = group?.name ?? ''
-  groupDialog.value = true
+async function createGroup(name: string) { await storeProductsApi.createGroup(name); await loadGroups() }
+async function renameGroup(id: string, name: string) {
+  await storeProductsApi.renameGroup(id, name); await Promise.all([loadGroups(), loadProducts()])
 }
-async function saveGroup() {
-  const name = groupName.value.trim()
-  if (!name || savingGroup.value) return
-  savingGroup.value = true
-  try {
-    if (editingGroup.value) await storeProductsApi.renameGroup(editingGroup.value.groupId, name)
-    else await storeProductsApi.createGroup(name)
-    groupDialog.value = false
-    await Promise.all([loadGroups(), loadProducts()])
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '分组保存失败') }
-  finally { savingGroup.value = false }
+async function deleteGroup(id: string) {
+  await storeProductsApi.deleteGroup(id)
+  if (groupId.value === id) { clearSelection(); groupId.value = null; page.value = 1 }
+  await Promise.all([loadGroups(), loadProducts()])
 }
-async function deleteGroup() {
-  if (!selectedGroup.value) return
+async function moveSelected() {
+  const shop = currentShop.value
+  if (!shop || !selectedKeys.value.length || !targetGroup.value || moving.value) return
+  const keys = selectedKeys.value.map(String)
+  const ids = [...new Set(keys.map(key => key.slice(key.indexOf(':') + 1)))]
+  if (ids.length > 1000) { message.error('一次最多移动 1000 件商品'); return }
+  const thisScope = selectionScope
+  moving.value = true
   try {
-    await storeProductsApi.deleteGroup(selectedGroup.value.groupId)
-    groupId.value = null
-    await Promise.all([loadGroups(), loadProducts()])
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '分组删除失败') }
+    const result = await storeProductsApi.moveMany(shop.platformShopId, ids,
+      targetGroup.value === '__ungroup__' ? null : targetGroup.value)
+    if (thisScope === selectionScope) {
+      const submitted = new Set(keys)
+      selectedKeys.value = selectedKeys.value.filter(key => !submitted.has(String(key)))
+      moveDialog.value = false
+      await Promise.all([loadGroups(), loadProducts()])
+      message.success(`已移动 ${result.updated} 件商品`)
+    }
+  } catch (failure) { message.error(failure instanceof Error ? failure.message : '分组修改失败') }
+  finally { moving.value = false }
 }
 
 onMounted(async () => {
@@ -210,11 +230,9 @@ onBeforeUnmount(() => { disposed = true; scope += 1; if (pollTimer) window.clear
         <span v-if="syncText" key="sync" class="sync-state">{{ syncText }}</span>
       </div>
       <div class="toolbar-group">
-        <NButton v-if="can('store_product.group')" key="create" @click="openGroup(null)">新建分组</NButton>
-        <NButton v-if="selectedGroup && can('store_product.group')" key="rename" @click="openGroup(selectedGroup)">重命名</NButton>
-        <NPopconfirm v-if="selectedGroup && can('store_product.group')" key="delete" @positive-click="deleteGroup">
-          <template #trigger><NButton>删除分组</NButton></template>确认删除该分组？
-        </NPopconfirm>
+        <NButton v-if="can('store_product.read')" @click="groupDialog = true">分组管理</NButton>
+        <NButton v-if="can('store_product.group')" :disabled="!selectedKeys.length || moving"
+          @click="targetGroup = null; moveDialog = true">移动分组<span v-if="selectedKeys.length">（{{ selectedKeys.length }}）</span></NButton>
         <NButton v-if="can('store_product.sync')" key="refresh" type="primary" :loading="starting || syncing"
           :disabled="!currentShop?.available" @click="startSync">同步商品</NButton>
       </div>
@@ -222,15 +240,19 @@ onBeforeUnmount(() => { disposed = true; scope += 1; if (pollTimer) window.clear
     <section class="results">
       <DataTable :columns="columns" :data="rows" :loading="loading" :error="error" :scroll-x="700"
         :row-key="row => `${(row as StoreProduct).state}:${(row as StoreProduct).productId}`"
-        viewport="fill" show-header-when-empty empty-description="暂无店铺商品" @retry="loadProducts" />
+        :checked-row-keys="selectedKeys" viewport="fill" show-header-when-empty empty-description="暂无店铺商品"
+        @update:checked-row-keys="updateSelection" @retry="loadProducts" />
       <div class="pagination"><span>共 {{ total }} 条</span>
         <NPagination :page="page" :page-size="pageSize" :item-count="total" @update:page="selectPage" />
       </div>
     </section>
-    <NModal v-model:show="groupDialog" preset="dialog" :title="editingGroup ? '重命名' : '新建分组'">
-      <NInput v-model:value="groupName" maxlength="100" placeholder="分组名称" />
-      <template #action><NSpace><NButton @click="groupDialog = false">取消</NButton>
-        <NButton type="primary" :loading="savingGroup" @click="saveGroup">保存</NButton></NSpace></template>
+    <GroupManagerDialog v-model:show="groupDialog" :groups="groups" :can-create="can('store_product.group')"
+      :can-rename="can('store_product.group')" :can-delete="can('store_product.group')"
+      :create="createGroup" :rename="renameGroup" :remove="deleteGroup" />
+    <NModal v-model:show="moveDialog" preset="dialog" title="移动分组">
+      <NSelect v-model:value="targetGroup" :options="moveOptions" placeholder="选择分组" />
+      <template #action><NSpace><NButton @click="moveDialog = false">取消</NButton>
+        <NButton type="primary" :loading="moving" :disabled="!targetGroup" @click="moveSelected">确定</NButton></NSpace></template>
     </NModal>
   </div>
 </template>
