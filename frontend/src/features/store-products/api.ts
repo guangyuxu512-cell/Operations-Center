@@ -44,7 +44,7 @@ export const storeProductsApi = {
   }),
   deleteGroup: (id: string) => request<void>(`/api/v1/store-product-groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   products: (shop: string, state: ProductFilter | null, groupId: string | null, offset: number, limit: number) => {
-    const query = new URLSearchParams({ platformShopId: shop, offset: String(offset), limit: String(limit) })
+    const query = new URLSearchParams({ platformShopId: shop, offset: String(offset), limit: String(limit), includeData: 'false' })
     if (state) query.set('state', state)
     if (groupId) query.set('groupId', groupId)
     return request<{ items: StoreProduct[]; total: number }>(`/api/v1/store-products?${query}`)

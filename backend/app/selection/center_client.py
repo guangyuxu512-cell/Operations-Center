@@ -32,6 +32,13 @@ class MappedShop(EligibleShop):
     available: bool
     reason: str | None
     device_name: str = ''
+    worker_version: str = ''
+    skill_version: str = ''
+
+    @property
+    def full_product_data(self) -> bool:
+        return (_supported_worker(self.worker_version, (0, 5, 21))
+                and _supported_worker(self.skill_version, (1, 1, 0)))
 
 
 def _supported_worker(value: str, minimum=(0, 5, 9)) -> bool:
@@ -110,12 +117,16 @@ class CenterClient:
                 online = False
             supported = bool(online and _supported_worker(runtime.get('worker_version', ''), minimum_worker))
             capable = False
+            skill_version = ''
             if supported:
                 capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
-                capable = isinstance(capabilities, list) and any(
-                    isinstance(item, dict) and item.get('skill_id') == skill_id
-                    and item.get('runtime') == 'python' and item.get('classification') == 'business'
-                    for item in capabilities)
+                matches = [item for item in capabilities if isinstance(item, dict)
+                    and item.get('skill_id') == skill_id and item.get('runtime') == 'python'
+                    and item.get('classification') == 'business'] if isinstance(capabilities, list) else []
+                capable = bool(matches)
+                versions = [item.get('version', '') for item in matches if isinstance(item.get('version', ''), str)]
+                skill_version = next((version for version in versions if _supported_worker(version, (1, 1, 0))),
+                                     versions[0] if versions else '')
             if not include_unavailable and not capable:
                 continue
             inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops')
@@ -142,7 +153,8 @@ class CenterClient:
                     continue
                 shops.append(MappedShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
                     shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason,
-                    device.get('display_name') if isinstance(device.get('display_name'), str) else ''))
+                    device.get('display_name') if isinstance(device.get('display_name'), str) else '',
+                    runtime.get('worker_version', '') if isinstance(runtime, dict) else '', skill_version))
         return shops
 
     async def available_shops(self) -> list[EligibleShop]:

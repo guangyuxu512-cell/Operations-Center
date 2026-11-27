@@ -32,7 +32,7 @@ async def receive_store_products(task_id: UUID, request: Request, response: Resp
     body = bytearray()
     async for chunk in request.stream():
         body.extend(chunk)
-        if len(body) > 128 * 1024:
+        if len(body) > 10 * 1024 * 1024:
             raise HTTPException(413, '商品结果过大')
     try:
         terminal = Terminal.model_validate_json(body)

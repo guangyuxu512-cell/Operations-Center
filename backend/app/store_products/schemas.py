@@ -1,9 +1,10 @@
 from ipaddress import ip_address
+import re
 from typing import Literal
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID, uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, field_validator, model_validator
 
 from app.selection.native_schemas import image_url
 
@@ -51,11 +52,52 @@ def _url(value, *, platform=False):
     return value
 
 
+_PRIVATE_KEYS = {'account', 'accounts', 'authorization', 'cookie', 'cookies', 'password', 'private', 'secret',
+    'session', 'sessionid', 'token', 'mstoken', 'abogus', 'verifyfp', 'fp', 'lid', 'apikey', 'accesskey',
+    'accesstoken', 'refreshtoken', 'loginidentifier', 'svwebid', 'bdticketguardclientdata', 'odintt',
+    'ttwid', 'csrf', 'csrftoken', 'xsrftoken', 'sidguard', 'passportauthstatus', 'signature',
+    'preferredverificationchannel', '登录账号', '登录密码', '店铺列表'}
+
+
+def _private_key(key):
+    normalized = re.sub(r'[^a-z0-9\u4e00-\u9fff]', '', str(key).lower())
+    return (normalized in _PRIVATE_KEYS or any(part in normalized for part in
+        ('cookie', 'token', 'password', 'secret', 'session', 'authorization',
+         'credential', 'apikey', 'accesskey', 'abogus', 'verifyfp')))
+
+
+def _reject_credentials(value, depth=0):
+    if depth > 60:
+        raise ValueError('商品数据层级过深')
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if _private_key(key):
+                raise ValueError('商品数据包含认证字段')
+            _reject_credentials(child, depth + 1)
+    elif isinstance(value, list):
+        for child in value:
+            _reject_credentials(child, depth + 1)
+    elif isinstance(value, str):
+        parsed = urlsplit(value)
+        if (parsed.scheme in ('http', 'https') or value.startswith('//')) and parsed.netloc and (
+                parsed.username or parsed.password or any(_private_key(key) for key, _ in
+                                                         parse_qsl(parsed.query, keep_blank_values=True))):
+            raise ValueError('商品地址包含认证信息')
+
+
 class ProductItem(Input):
     product_id: str = Field(pattern=r'^[0-9]{1,32}$', strict=True)
     name: str = Field(max_length=256, strict=True)
     image_url: str | None = Field(default=None, max_length=900)
     product_url: str | None = Field(default=None, max_length=900)
+    platform_data: dict[str, JsonValue] | None = None
+
+    @field_validator('platform_data')
+    @classmethod
+    def validate_platform_data(cls, value):
+        if value is not None:
+            _reject_credentials(value)
+        return value
 
     @field_validator('image_url')
     @classmethod
@@ -71,9 +113,9 @@ class ProductItem(Input):
 class PageData(Input):
     state: Literal['on_sale', 'offline', 'forbidden', 'draft']
     page: int = Field(ge=0, le=100000, strict=True)
-    page_size: int = Field(ge=1, le=20, strict=True)
+    page_size: int = Field(ge=1, le=100, strict=True)
     total: int = Field(ge=0, strict=True)
-    items: list[ProductItem] = Field(max_length=20)
+    items: list[ProductItem] = Field(max_length=100)
 
     @model_validator(mode='after')
     def valid_page(self):

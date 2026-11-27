@@ -8,7 +8,7 @@ from sqlalchemy import select
 
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
 from app.store_products.models import StoreDispatch, StoreSync
-from app.store_products.service import PAGE_SIZE, SKILL_ID, fail_dispatch
+from app.store_products.service import SKILL_ID, fail_dispatch
 
 
 logger = logging.getLogger(__name__)
@@ -21,13 +21,17 @@ async def tick(app):
         rows = session.execute(select(StoreDispatch, StoreSync).join(StoreSync, StoreSync.id == StoreDispatch.sync_id)
             .where(StoreDispatch.state == 'creating', StoreDispatch.updated_at <= now,
                    StoreSync.state.in_(('queued', 'running'))).order_by(StoreDispatch.created_at).limit(20)).all()
-        creating = [(row.id, run.id, run.device_id, run.local_shop_id, run.platform_shop_id, row.product_state, row.page)
+        creating = [(row.id, run.id, run.device_id, run.local_shop_id, run.platform_shop_id, row.product_state,
+                     row.page, run.page_size, run.include_platform_data)
                     for row, run in rows]
-    for dispatch_id, sync_id, device_id, local_id, shop_id, state, page in creating:
+    for dispatch_id, sync_id, device_id, local_id, shop_id, state, page, page_size, include_data in creating:
         try:
-            result = await center.submit(EligibleShop(device_id, local_id, shop_id, ''), {
+            params = {
                 'correlation_id': dispatch_id, 'sync_id': sync_id, 'operation': 'list', 'state': state,
-                'page': page, 'page_size': PAGE_SIZE}, skill_id=SKILL_ID)
+                'page': page, 'page_size': page_size}
+            if include_data:
+                params['include_raw'] = True
+            result = await center.submit(EligibleShop(device_id, local_id, shop_id, ''), params, skill_id=SKILL_ID)
             task_id = str(UUID(result['task_id']))
             if result.get('target_device_id') != device_id or result.get('skill_id') != SKILL_ID:
                 raise CenterError('CENTER_RESPONSE_INVALID', False)

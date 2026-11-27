@@ -110,9 +110,11 @@ def products(session: DatabaseSession, principal: Reader,
              platform_shop_id: Annotated[str, Query(alias='platformShopId', min_length=1, max_length=160)],
              state: Literal['on_sale', 'warehouse', 'offline', 'forbidden', 'draft'] | None = None,
              group_id: Annotated[UUID | None, Query(alias='groupId')] = None,
-             offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20):
+             offset: Annotated[int, Query(ge=0)] = 0, limit: Annotated[int, Query(ge=1, le=200)] = 20,
+             include_data: Annotated[bool, Query(alias='includeData')] = True):
     service.require_unscoped(principal)
-    return service.product_page(session, platform_shop_id, state, str(group_id) if group_id else None, offset, limit)
+    return service.product_page(session, platform_shop_id, state, str(group_id) if group_id else None, offset, limit,
+                                include_data=include_data)
 
 
 @router.patch('/store-products/{shop_id}/{product_id}/group', status_code=204)

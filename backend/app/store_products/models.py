@@ -1,4 +1,4 @@
-from sqlalchemy import Boolean, ForeignKey, Index, Integer, String, UniqueConstraint, text
+from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.selection.models import Base
@@ -21,6 +21,8 @@ class StoreProduct(Base):
     name: Mapped[str] = mapped_column(String(256), nullable=False)
     image_url: Mapped[str | None] = mapped_column(String(900))
     product_url: Mapped[str | None] = mapped_column(String(900))
+    platform_data: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)
+    platform_data_fetched_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     fetched_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -48,6 +50,8 @@ class StoreSync(Base):
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     expected_total: Mapped[int | None] = mapped_column(Integer)
     error_code: Mapped[str | None] = mapped_column(String(64))
+    page_size: Mapped[int] = mapped_column(Integer, nullable=False, default=20, server_default=text('20'))
+    include_platform_data: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
@@ -76,3 +80,4 @@ class StoreObservation(Base):
     name: Mapped[str] = mapped_column(String(256), nullable=False)
     image_url: Mapped[str | None] = mapped_column(String(900))
     product_url: Mapped[str | None] = mapped_column(String(900))
+    platform_data: Mapped[dict | None] = mapped_column(JSON(none_as_null=True), nullable=True)

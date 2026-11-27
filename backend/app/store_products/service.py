@@ -6,7 +6,7 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, defer
 
 from app.security.scoped_tokens import Principal
 from app.selection.service import DomainError, name_key
@@ -50,9 +50,12 @@ def start_sync(session: Session, shop, request_key: str) -> StoreSync:
     if active:
         return active
     now = int(time.time())
+    include_platform_data = bool(getattr(shop, 'full_product_data', False))
     row = StoreSync(id=str(uuid4()), request_key=request_key, device_id=shop.device_id,
                     local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id,
-                    state='queued', created_at=now, updated_at=now)
+                    state='queued', created_at=now, updated_at=now,
+                    page_size=100 if include_platform_data else PAGE_SIZE,
+                    include_platform_data=include_platform_data)
     session.add(row)
     try:
         session.flush()
@@ -113,6 +116,8 @@ def _publish_snapshot(session: Session, sync: StoreSync):
                     session.add(product)
                 product.name, product.image_url, product.product_url = (
                     observation.name, observation.image_url, observation.product_url)
+                if observation.platform_data is not None:
+                    product.platform_data, product.platform_data_fetched_at = observation.platform_data, now
                 product.state, product.visible, product.fetched_at = state, True, now
             last = ids[-1]
             session.flush()
@@ -122,8 +127,10 @@ def _publish_snapshot(session: Session, sync: StoreSync):
 
 def accept_page(session: Session, sync: StoreSync, dispatch: StoreDispatch, data):
     """Apply one validated receipt while holding the sync and dispatch locks."""
-    if (data.state != dispatch.product_state or data.page != dispatch.page or data.page_size != PAGE_SIZE):
+    if (data.state != dispatch.product_state or data.page != dispatch.page or data.page_size != sync.page_size):
         raise DomainError(422, '商品结果与任务不一致')
+    if sync.include_platform_data and any(item.platform_data is None for item in data.items):
+        raise DomainError(422, '商品业务数据缺失')
     now = int(time.time())
     if dispatch.state == 'superseded':
         # A delayed result from a timed-out attempt must not replace the retry.
@@ -141,7 +148,8 @@ def accept_page(session: Session, sync: StoreSync, dispatch: StoreDispatch, data
             fail_dispatch(session, sync, dispatch, 'PLATFORM_PAGE_CHANGED')
             return
         session.add(StoreObservation(sync_id=sync.id, state=data.state, product_id=item.product_id,
-                    name=item.name, image_url=item.image_url, product_url=item.product_url))
+                    name=item.name, image_url=item.image_url, product_url=item.product_url,
+                    platform_data=item.platform_data))
     dispatch.state, dispatch.updated_at = 'success', now
     sync.state, sync.updated_at = 'running', now
     if data.page * data.page_size + len(data.items) < data.total:
@@ -235,12 +243,15 @@ def move_product(session: Session, shop_id: str, product_id: str, group_id: str 
         raise DomainError(409, '分组状态已变化') from None
 
 
-def product_page(session: Session, shop_id: str, state: str | None, group_id: str | None, offset: int, limit: int):
+def product_page(session: Session, shop_id: str, state: str | None, group_id: str | None, offset: int, limit: int,
+                 include_data: bool = True):
     query = select(StoreProduct, StoreProductAssignment.group_id, StoreProductGroup.name).outerjoin(
         StoreProductAssignment, (StoreProductAssignment.platform_shop_id == StoreProduct.platform_shop_id)
         & (StoreProductAssignment.product_id == StoreProduct.product_id)).outerjoin(
         StoreProductGroup, StoreProductGroup.id == StoreProductAssignment.group_id).where(
         StoreProduct.platform_shop_id == shop_id, StoreProduct.visible.is_(True))
+    if not include_data:
+        query = query.options(defer(StoreProduct.platform_data))
     if state == 'warehouse':
         query = query.where(StoreProduct.state.in_(('offline', 'forbidden')))
     elif state:
@@ -251,5 +262,7 @@ def product_page(session: Session, shop_id: str, state: str | None, group_id: st
     rows = session.execute(query.order_by(StoreProduct.product_id, StoreProduct.state).offset(offset).limit(limit)).all()
     return {'items': [{'platformShopId': row.platform_shop_id, 'productId': row.product_id,
         'name': row.name, 'imageUrl': row.image_url, 'productUrl': row.product_url, 'state': row.state,
-        'groupId': group, 'groupName': name, 'fetchedAt': row.fetched_at} for row, group, name in rows],
+        'groupId': group, 'groupName': name, 'fetchedAt': row.fetched_at,
+        **({'platformData': row.platform_data, 'platformDataFetchedAt': row.platform_data_fetched_at}
+           if include_data else {})} for row, group, name in rows],
         'total': total, 'offset': offset, 'limit': limit}
