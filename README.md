@@ -6,6 +6,8 @@
 
 AI 找货源调用方式见 [AI 找货源接口](docs/ai-sourcing-api.md)。新采集的商品和 SKU 从运营中心读取；AI 选择货源并填价后，才调用转入商品库接口。
 
+店铺商品管理及自建分组调用方式见 [AI 店铺商品接口](docs/ai-store-products-api.md)。店铺商品由 Worker 使用本机 RPA 会话只读获取，中控负责派发，不接收 Session。
+
 独立的选品与运营业务服务。调度由中控负责，店铺 Session 留在 Worker 所在电脑。
 
 ## 当前进度

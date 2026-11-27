@@ -31,11 +31,12 @@ class EligibleShop:
 class MappedShop(EligibleShop):
     available: bool
     reason: str | None
+    device_name: str = ''
 
 
-def _supported_worker(value: str) -> bool:
+def _supported_worker(value: str, minimum=(0, 5, 9)) -> bool:
     match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[-+].*)?', value or '')
-    return bool(match and tuple(map(int, match.groups())) >= (0, 5, 9))
+    return bool(match and tuple(map(int, match.groups())) >= minimum)
 
 
 class CenterClient:
@@ -78,7 +79,8 @@ class CenterClient:
         except ValueError:
             raise CenterError('CENTER_RESPONSE_INVALID', True) from None
 
-    async def mapped_shops(self, *, include_unavailable: bool = True) -> list[MappedShop]:
+    async def mapped_shops(self, *, include_unavailable: bool = True, skill_id: str = SKILL_ID,
+                           require_compass: bool = True, minimum_worker=(0, 5, 9)) -> list[MappedShop]:
         devices = []
         for page in range(1, 21):
             result = await self._request('GET', '/api/v1/devices', query={'page': page, 'page_size': 100})
@@ -106,12 +108,12 @@ class CenterClient:
                           and last_seen.tzinfo is not None and now - last_seen <= timedelta(seconds=90))
             except (ValueError, TypeError, KeyError, AttributeError):
                 online = False
-            supported = bool(online and _supported_worker(runtime.get('worker_version', '')))
+            supported = bool(online and _supported_worker(runtime.get('worker_version', ''), minimum_worker))
             capable = False
             if supported:
                 capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
                 capable = isinstance(capabilities, list) and any(
-                    isinstance(item, dict) and item.get('skill_id') == SKILL_ID
+                    isinstance(item, dict) and item.get('skill_id') == skill_id
                     and item.get('runtime') == 'python' and item.get('classification') == 'business'
                     for item in capabilities)
             if not include_unavailable and not capable:
@@ -132,24 +134,25 @@ class CenterClient:
                     reason = 'INVENTORY_UNAVAILABLE'
                 elif shop.get('session_status') not in ('valid', 'unknown'):
                     reason = 'SESSION_UNAVAILABLE'
-                elif shop.get('compass_session_verified') is not True:
+                elif require_compass and shop.get('compass_session_verified') is not True:
                     reason = 'COMPASS_UNVERIFIED'
                 else:
                     reason = None
                 if reason is not None and not include_unavailable:
                     continue
                 shops.append(MappedShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
-                    shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason))
+                    shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason,
+                    device.get('display_name') if isinstance(device.get('display_name'), str) else ''))
         return shops
 
     async def available_shops(self) -> list[EligibleShop]:
         return [EligibleShop(shop.device_id, shop.local_shop_id, shop.platform_shop_id, shop.shop_name)
                 for shop in await self.mapped_shops(include_unavailable=False)]
 
-    async def submit(self, shop: EligibleShop, params: dict) -> dict:
+    async def submit(self, shop: EligibleShop, params: dict, *, skill_id: str = SKILL_ID) -> dict:
         return await self._request('POST', '/api/v1/tasks', body={
             'target_device_id': shop.device_id, 'local_shop_ids': [shop.local_shop_id],
-            'skill_id': SKILL_ID, 'input': params,
+            'skill_id': skill_id, 'input': params,
         })
 
     async def task(self, task_id: str) -> dict:
