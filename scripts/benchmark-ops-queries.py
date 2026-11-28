@@ -161,8 +161,23 @@ async def main():
         # The paged API must not duplicate or skip rows, including tied ranks.
         path = '/api/v1/selection-runs/00000000-0000-4000-8000-000000000001'
         pages = await asyncio.gather(*(client.get(path, params={'offset': i * 200, 'limit': 200}) for i in range(5)))
+        for response in pages:
+            response.raise_for_status()
         ids = [item['productId'] for response in pages for item in response.json()['items']]
         assert len(ids) == len(set(ids)) == 1000
+        with engine.connect() as con:
+            expected_ids = list(con.scalars(text('''SELECT product_id FROM ops_selection_items
+                WHERE run_id='00000000-0000-4000-8000-000000000001'
+                ORDER BY rank ASC NULLS LAST, product_id LIMIT 1000''')))
+        assert ids == expected_ids
+        mixed = [cases[0], cases[2], cases[5], cases[10]] * 5
+        start = time.perf_counter()
+        samples = await asyncio.gather(*(measure(path, params, expected) for _,path,params,expected,_ in mixed))
+        elapsed = [sample[0] for sample in samples]
+        results['mixed_twenty_concurrent'] = {'n':20, 'p50_ms':percentile(elapsed,.5),
+            'p95_ms':percentile(elapsed,.95), 'max_ms':max(elapsed),
+            'wall_ms':round((time.perf_counter()-start)*1000,1)}
+        print('CASE mixed_twenty_concurrent '+json.dumps(results['mixed_twenty_concurrent']),flush=True)
         return results
 
 try:
