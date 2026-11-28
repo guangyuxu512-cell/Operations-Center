@@ -87,9 +87,12 @@ def possible_legacy_date_match(ranking_date: str):
     request = SelectionDispatch.request
     begin = func.replace(func.substr(request['begin_date'].as_string(), 1, 10), '/', '-')
     end = func.replace(func.substr(request['end_date'].as_string(), 1, 10), '/', '-')
+    # One run can contain thousands of rank pages. Collapse those pages before
+    # joining products, otherwise a large run creates a huge intermediate join.
+    eligible_runs = select(SelectionDispatch.run_id.label('run_id')).where(
+        SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'processed',
+        begin <= ranking_date, end >= ranking_date).distinct().subquery()
     return exists(select(1).select_from(SelectionItem).join(
-        SelectionDispatch, SelectionDispatch.run_id == SelectionItem.run_id
+        eligible_runs, eligible_runs.c.run_id == SelectionItem.run_id
     ).where(SelectionItem.product_id == Candidate.product_id,
-            SelectionItem.created_at <= Candidate.selected_at,
-            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'processed',
-            begin <= ranking_date, end >= ranking_date).correlate(Candidate))
+            SelectionItem.created_at <= Candidate.selected_at).correlate(Candidate))

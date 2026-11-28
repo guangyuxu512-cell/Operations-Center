@@ -281,9 +281,15 @@ def test_candidates_filter_by_actual_ranking_range_before_pagination(context):
     ids = groups(client, admin)
     now = int(datetime(2026, 11, 24, 12, 0, tzinfo=ZoneInfo('Asia/Shanghai')).timestamp())
     with app.state.database.sessions.begin() as session:
-        add_rank_result(session, '60006', now-40)
+        legacy_run = add_rank_result(session, '60006', now-40)
         add_rank_result(session, '60007', now-40)
         add_rank_result(session, '60007', now-30)  # Ambiguous history is not inferred.
+        # Many pages in the same run must not duplicate its historical match.
+        for page in range(2, 12):
+            session.add(SelectionDispatch(id=str(uuid4()), run_id=legacy_run, device_id=str(uuid4()),
+                local_shop_id='local', platform_shop_id='123', operation='rank', state='processed',
+                request={'page_no':page, 'begin_date':'2026/11/17 00:00:00', 'end_date':'2026/11/23 00:00:00'},
+                result={'data':{'data_result':[{'product_info':{'id':'60006'}}]}}, created_at=now-42, updated_at=now-40))
 
     cases = [
         ('60001', 'sourcing', ('2026/11/23 00:00:00', '2026/11/23 00:00:00')),

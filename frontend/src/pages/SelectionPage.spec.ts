@@ -160,7 +160,8 @@ it('选品结果按页读取，切换页后清除选择', async () => {
     rankData: null, basicState: 'not_requested', basicData: null })
   calls.selectionRun.mockImplementation(async (_id: string, offset: number, limit: number) => ({
     runId:'run-1', strategyId:'strategy-1', state:'succeeded', errorCode:null, createdAt:1,
-    items: [item(offset === 0 ? '10001' : '10021')], itemsTotal:41, itemsOffset:offset, itemsLimit:limit,
+    items: [item(offset === 0 ? '10001' : offset === 20 ? '10021' : '500001')],
+    itemsTotal:500001, itemsOffset:offset, itemsLimit:limit,
   }))
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
@@ -175,12 +176,16 @@ it('选品结果按页读取，切换页后清除选择', async () => {
   const table = wrapper.findAllComponents(DataTable).find(component =>
     (component.props('data') as { productId?: string }[]).some(row => row.productId === '10001'))!
   table.vm.$emit('update:checkedRowKeys', ['10001'])
-  const pagination = wrapper.findAllComponents(NPagination).find(component => component.props('itemCount') === 41)!
+  const pagination = wrapper.findAllComponents(NPagination).find(component => component.props('itemCount') === 500001)!
   pagination.vm.$emit('update:page', 2)
   await flushPromises()
   expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 20, 20)
   expect(table.props('checkedRowKeys')).toEqual([])
   expect(document.body.textContent).toContain('10021')
+  pagination.vm.$emit('update:page', 25001)
+  await flushPromises()
+  expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 500000, 20)
+  expect(document.body.textContent).toContain('500001')
   wrapper.unmount()
 })
 
