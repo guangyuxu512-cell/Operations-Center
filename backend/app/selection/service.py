@@ -5,7 +5,7 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -239,6 +239,11 @@ class SelectionService:
                 raise DomainError(422, "日期超出范围") from None
         legacy_ids = []
         if ranking_date is not None:
+            if self.session.get_bind().dialect.name == 'postgresql':
+                # Concurrent date requests otherwise start multiple parallel
+                # hash workers each and exhaust Docker's shared memory.
+                # This only affects this transaction, not the server or Worker.
+                self.session.execute(text('SET LOCAL max_parallel_workers_per_gather = 0'))
             # Use the same authorized scope and historical projection as the displayed rows.
             unlinked = self.session.scalars(self.repo.candidate_scope(principal.groups, group_id, start, end)
                 .where(Candidate.platform == 'douyin', Candidate.selection_context.is_(None),

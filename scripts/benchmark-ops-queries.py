@@ -180,6 +180,14 @@ async def main():
             'p95_ms':percentile(elapsed,.95), 'max_ms':max(elapsed),
             'wall_ms':round((time.perf_counter()-start)*1000,1)}
         print('CASE mixed_twenty_concurrent '+json.dumps(results['mixed_twenty_concurrent']),flush=True)
+        _, date_path, date_params, date_total, _ = cases[2]
+        start = time.perf_counter()
+        samples = await asyncio.gather(*(measure(date_path, date_params, date_total) for _ in range(10)))
+        elapsed = [sample[0] for sample in samples]
+        results['candidate_date_ten_concurrent'] = {'n':10, 'p50_ms':percentile(elapsed,.5),
+            'p95_ms':percentile(elapsed,.95), 'max_ms':max(elapsed),
+            'wall_ms':round((time.perf_counter()-start)*1000,1)}
+        print('CASE candidate_date_ten_concurrent '+json.dumps(results['candidate_date_ten_concurrent']),flush=True)
         return results
 
 try:
