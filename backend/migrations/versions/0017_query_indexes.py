@@ -25,7 +25,16 @@ def upgrade():
         # Building alongside live reads/writes avoids a long table write lock.
         with op.get_context().autocommit_block():
             for name, table, columns in INDEXES + PG_DATE_INDEXES:
-                op.create_index(name, table, columns, postgresql_concurrently=True)
+                # Completed indexes can be reused if an earlier online build
+                # was interrupted. Never accept an invalid partial index.
+                op.create_index(name, table, columns, postgresql_concurrently=True, if_not_exists=True)
+                valid = op.get_bind().scalar(sa.text('''SELECT i.indisvalid FROM pg_index i
+                    JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_namespace n ON n.oid=x.relnamespace
+                    JOIN pg_class t ON t.oid=i.indrelid
+                    WHERE n.nspname=current_schema() AND x.relname=:name AND t.relname=:table'''),
+                    {'name': name, 'table': table})
+                if valid is not True:
+                    raise RuntimeError(f'Query index is missing or invalid: {name}')
     else:
         for name, table, columns in INDEXES:
             op.create_index(name, table, columns)

@@ -204,6 +204,10 @@ def test_postgresql_on_demand_migration_preserves_existing_history(tmp_path, mon
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_runs WHERE id=:id'), {'id':direct_id}) == 1
         connection.execute(text('DELETE FROM ops_selection_runs WHERE id=:id'), {'id':direct_id})
     command.downgrade(config, '0003_collection_submission')
+    # Simulate an interrupted online upgrade that already built one index.
+    with engine.begin() as connection:
+        connection.execute(text('CREATE INDEX ix_ops_candidate_group_order '
+                                'ON ops_candidates (group_id, selected_at DESC, id)'))
     command.upgrade(config, 'head')
     with engine.connect() as connection:
         assert connection.scalar(text('SELECT count(*) FROM ops_selection_dispatches')) == 1
