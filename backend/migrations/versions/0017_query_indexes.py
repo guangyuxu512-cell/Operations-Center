@@ -14,12 +14,17 @@ INDEXES = (
     ('ix_ops_store_assign_group_shop_product', 'ops_store_product_assignments', ['group_id', 'platform_shop_id', 'product_id']),
 )
 
+PG_DATE_INDEXES = (
+    ('ix_ops_candidate_rank_begin', 'ops_candidates', [sa.text("replace(substr((selection_context -> 'actualDateRange' ->> 'beginDate'), 1, 10), '/', '-')")]),
+    ('ix_ops_candidate_rank_end', 'ops_candidates', [sa.text("replace(substr((selection_context -> 'actualDateRange' ->> 'endDate'), 1, 10), '/', '-')")]),
+)
+
 
 def upgrade():
     if op.get_bind().dialect.name == 'postgresql':
         # Building alongside live reads/writes avoids a long table write lock.
         with op.get_context().autocommit_block():
-            for name, table, columns in INDEXES:
+            for name, table, columns in INDEXES + PG_DATE_INDEXES:
                 op.create_index(name, table, columns, postgresql_concurrently=True)
     else:
         for name, table, columns in INDEXES:
@@ -28,9 +33,10 @@ def upgrade():
 
 def downgrade():
     if op.get_bind().dialect.name == 'postgresql':
-        with op.get_context().autocommit_block():
-            for name, table, _ in reversed(INDEXES):
-                op.drop_index(name, table_name=table, postgresql_concurrently=True)
+        # Downgrade must be transactional: a later protected-data migration
+        # may refuse the downgrade, and the indexes must then remain intact.
+        for name, table, _ in reversed(INDEXES + PG_DATE_INDEXES):
+            op.drop_index(name, table_name=table)
     else:
         for name, table, _ in reversed(INDEXES):
             op.drop_index(name, table_name=table)
