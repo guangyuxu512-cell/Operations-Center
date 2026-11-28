@@ -4,7 +4,7 @@ import hashlib
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -108,12 +108,17 @@ def create_direct_run(session: Session, settings: Settings, conditions: Strategy
     return run_read(row)
 
 
-def run_result(session: Session, run_id: str) -> dict:
+def run_result(session: Session, run_id: str, offset: int = 0, limit: int | None = None) -> dict:
     row = session.get(SelectionRun, run_id)
     if row is None:
         raise DomainError(404, '选品任务不存在')
-    items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id)
-                            .order_by(SelectionItem.rank.asc().nullslast(), SelectionItem.product_id)).all()
+    item_query = select(SelectionItem).where(SelectionItem.run_id == run_id).order_by(
+        SelectionItem.rank.asc().nullslast(), SelectionItem.product_id)
+    total = None
+    if limit is not None:
+        total = session.scalar(select(func.count()).select_from(SelectionItem).where(SelectionItem.run_id == run_id)) or 0
+        item_query = item_query.offset(offset).limit(limit)
+    items = session.scalars(item_query).all()
     errors = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
         SelectionDispatch.state == 'failed').order_by(SelectionDispatch.updated_at, SelectionDispatch.id)).all()
     ranks = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
@@ -124,13 +129,17 @@ def run_result(session: Session, run_id: str) -> dict:
     # The only alternate scope is the existing seven-day window shifted one day earlier.
     actual = min(ranges) if 0 < len(ranges) <= 2 else None
     date_range = {'beginDate': actual[0], 'endDate': actual[1]} if actual else None
-    return {**run_read(row), 'actualDateRange': date_range, 'errorDetails': [
+    result = {**run_read(row), 'actualDateRange': date_range, 'errorDetails': [
         {'operation': step.operation, 'code': step.error_code,
          'platformCode': step.result.get('platform_code') if isinstance(step.result, dict) else None}
         for step in errors], 'items': [
         {'productId': item.product_id, 'rank': item.rank, 'categoryPath': item.category_path,
          'rankData': item.rank_data, 'basicData': item.basic_data, 'basicState': item.basic_state}
         for item in items]}
+    if limit is not None:
+        result.update({'itemsTotal': total, 'itemsOffset': offset, 'itemsLimit': limit,
+                       'itemsHasMore': offset + len(items) < total})
+    return result
 
 
 def recent_runs(session: Session, limit: int = 30) -> dict:

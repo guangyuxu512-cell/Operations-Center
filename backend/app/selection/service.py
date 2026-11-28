@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
 from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, Strategy, SOURCE_GROUP_ID
-from app.selection.candidate_context import contexts_for_items, legacy_contexts
+from app.selection.candidate_context import contexts_for_items, legacy_contexts, possible_legacy_date_match
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
 from app.sourcing.models import SourceMatch, SourceOffer
@@ -240,10 +240,11 @@ class SelectionService:
         legacy_ids = []
         if ranking_date is not None:
             # Use the same authorized scope and historical projection as the displayed rows.
-            unlinked = list(self.session.scalars(self.repo.candidate_scope(principal.groups, group_id, start, end)
-                                                .where(Candidate.selection_context.is_(None))))
-            for index in range(0, len(unlinked), 500):
-                for candidate_id, context in legacy_contexts(self.session, unlinked[index:index + 500]).items():
+            unlinked = self.session.scalars(self.repo.candidate_scope(principal.groups, group_id, start, end)
+                .where(Candidate.platform == 'douyin', Candidate.selection_context.is_(None),
+                       possible_legacy_date_match(ranking_date.isoformat()))).yield_per(500)
+            def process(batch):
+                for candidate_id, context in legacy_contexts(self.session, batch).items():
                     actual = context.get('actualDateRange') or {}
                     try:
                         begin = date.fromisoformat(actual['beginDate'][:10].replace('/', '-'))
@@ -252,6 +253,14 @@ class SelectionService:
                         continue
                     if begin <= ranking_date <= end_date:
                         legacy_ids.append(candidate_id)
+            batch = []
+            for candidate in unlinked:
+                batch.append(candidate)
+                if len(batch) == 500:
+                    process(batch)
+                    batch = []
+            if batch:
+                process(batch)
         rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit,
                                            ranking_date.isoformat() if ranking_date else None, legacy_ids)
         return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}

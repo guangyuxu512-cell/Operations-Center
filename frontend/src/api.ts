@@ -98,6 +98,10 @@ export interface SelectionRun {
   errorCode: string | null
   createdAt: number
   items?: SelectionItem[]
+  itemsTotal?: number
+  itemsOffset?: number
+  itemsLimit?: number
+  itemsHasMore?: boolean
   actualDateRange?: { beginDate: string; endDate: string } | null
   errorDetails?: { operation: string; code: string | null; platformCode: string | number | null }[]
 }
@@ -235,7 +239,8 @@ export const api = {
     method: 'POST', body: JSON.stringify({ submissionKey, expectedVersion: strategy.version }),
   }),
   selectionRuns: () => request<{ items: SelectionRun[] }>('/api/v1/selection-runs'),
-  selectionRun: (id: string) => request<SelectionRun>(`/api/v1/selection-runs/${encodeURIComponent(id)}`),
+  selectionRun: (id: string, offset?: number, limit?: number) => request<SelectionRun>(
+    `/api/v1/selection-runs/${encodeURIComponent(id)}${limit === undefined ? '' : `?offset=${offset ?? 0}&limit=${limit}`}`),
   requestBasic: (productIds: string[], runId?: string, requestKey?: string, platformShopId?: string) =>
     request<SelectionBasicRequest>('/api/v1/selection-basic', {
       method: 'POST', body: JSON.stringify({ productIds, runId, requestKey, platformShopId }),

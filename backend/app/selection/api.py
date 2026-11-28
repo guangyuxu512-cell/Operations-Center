@@ -294,9 +294,13 @@ def get_categories(query_id: UUID, svc: Service,
 
 @router.get('/selection-runs/{run_id}')
 def get_run(run_id: UUID, svc: Service,
-        principal: Annotated[Principal, Depends(require_permission('selection.read'))]):
+        principal: Annotated[Principal, Depends(require_permission('selection.read'))],
+        offset: Annotated[int, Query(ge=0)] = 0,
+        limit: Annotated[int | None, Query(ge=1, le=200)] = None):
     svc.allow_strategies(principal)
-    return run_result(svc.session, str(run_id))
+    if offset and limit is None:
+        raise DomainError(422, '分页需要指定 limit')
+    return run_result(svc.session, str(run_id), offset, limit)
 
 
 @router.get('/selection-runs')

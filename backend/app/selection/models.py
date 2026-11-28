@@ -30,6 +30,7 @@ class Candidate(Base):
     __table_args__ = (
         UniqueConstraint("platform", "product_id", name="uq_candidate_source"),
         CheckConstraint("source_status IN ('pending', 'approved', 'rejected')", name="ck_source_status"),
+        Index('ix_ops_candidate_group_order', 'group_id', text('selected_at DESC'), 'id'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     platform: Mapped[str] = mapped_column(String(24), nullable=False)
@@ -135,7 +136,8 @@ class SelectionDispatch(Base):
 class SelectionItem(Base):
     __tablename__ = "ops_selection_items"
     __table_args__ = (UniqueConstraint("run_id", "product_id", name="uq_selection_run_product"),
-                      Index('ix_ops_selection_items_product_created', 'product_id', 'created_at'))
+                      Index('ix_ops_selection_items_product_created', 'product_id', 'created_at'),
+                      Index('ix_ops_selection_run_rank_product', 'run_id', 'rank', 'product_id'))
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     run_id: Mapped[str] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), nullable=False, index=True)
     product_id: Mapped[str] = mapped_column(String(32), nullable=False)

@@ -1,4 +1,5 @@
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, any_, bindparam, func, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from app.selection.models import Candidate, Group, Strategy
@@ -43,7 +44,10 @@ class Repository:
             end_date = func.replace(func.substr(actual['endDate'].as_string(), 1, 10), '/', '-')
             matches = and_(begin <= ranking_date, end_date >= ranking_date)
             if legacy_ids:
-                matches = or_(matches, Candidate.id.in_(legacy_ids))
+                legacy_match = (Candidate.id == any_(bindparam('legacy_ids', legacy_ids, type_=ARRAY(String)))
+                                if self.session.get_bind().dialect.name == 'postgresql'
+                                else Candidate.id.in_(legacy_ids))
+                matches = or_(matches, legacy_match)
             statement = statement.where(matches)
         total = self.session.scalar(select(func.count()).select_from(statement.subquery())) or 0
         rows = list(self.session.scalars(

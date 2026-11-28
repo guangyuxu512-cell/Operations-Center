@@ -155,6 +155,35 @@ it('结果可预览图片并仅对选中的商品获取上架时间和差评率'
   wrapper.unmount()
 })
 
+it('选品结果按页读取，切换页后清除选择', async () => {
+  const item = (productId: string) => ({ productId, rank: 1, categoryPath: [],
+    rankData: null, basicState: 'not_requested', basicData: null })
+  calls.selectionRun.mockImplementation(async (_id: string, offset: number, limit: number) => ({
+    runId:'run-1', strategyId:'strategy-1', state:'succeeded', errorCode:null, createdAt:1,
+    items: [item(offset === 0 ? '10001' : '10021')], itemsTotal:41, itemsOffset:offset, itemsLimit:limit,
+  }))
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '获取记录')!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '查看')!.trigger('click')
+  await flushPromises()
+  expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 0, 20)
+  const table = wrapper.findAllComponents(DataTable).find(component =>
+    (component.props('data') as { productId?: string }[]).some(row => row.productId === '10001'))!
+  table.vm.$emit('update:checkedRowKeys', ['10001'])
+  const pagination = wrapper.findAllComponents(NPagination).find(component => component.props('itemCount') === 41)!
+  pagination.vm.$emit('update:page', 2)
+  await flushPromises()
+  expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 20, 20)
+  expect(table.props('checkedRowKeys')).toEqual([])
+  expect(document.body.textContent).toContain('10021')
+  wrapper.unmount()
+})
+
 afterEach(() => {
   document.body.innerHTML = ''
   vi.clearAllMocks()

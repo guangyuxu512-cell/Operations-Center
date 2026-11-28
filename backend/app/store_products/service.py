@@ -274,7 +274,19 @@ def product_page(session: Session, shop_id: str, state: str | None, group_id: st
         query = query.where(StoreProduct.state == state)
     if group_id:
         query = query.where(StoreProductAssignment.group_id == group_id)
-    total = session.scalar(select(func.count()).select_from(query.subquery())) or 0
+    # Counting should not read large platform JSON or join group names for every row.
+    count_query = select(func.count()).select_from(StoreProduct).where(
+        StoreProduct.platform_shop_id == shop_id, StoreProduct.visible.is_(True))
+    if state == 'warehouse':
+        count_query = count_query.where(StoreProduct.state.in_(('offline', 'forbidden')))
+    elif state:
+        count_query = count_query.where(StoreProduct.state == state)
+    if group_id:
+        count_query = count_query.join(StoreProductAssignment,
+            (StoreProductAssignment.platform_shop_id == StoreProduct.platform_shop_id)
+            & (StoreProductAssignment.product_id == StoreProduct.product_id)).where(
+            StoreProductAssignment.group_id == group_id)
+    total = session.scalar(count_query) or 0
     rows = session.execute(query.order_by(StoreProduct.product_id, StoreProduct.state).offset(offset).limit(limit)).all()
     return {'items': [{'platformShopId': row.platform_shop_id, 'productId': row.product_id,
         'name': row.name, 'imageUrl': row.image_url, 'productUrl': row.product_url, 'state': row.state,
