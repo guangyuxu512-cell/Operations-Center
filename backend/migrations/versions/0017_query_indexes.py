@@ -18,16 +18,20 @@ PG_DATE_INDEXES = (
     ('ix_ops_candidate_rank_begin', 'ops_candidates', [sa.text("replace(substr((selection_context -> 'actualDateRange' ->> 'beginDate'), 1, 10), '/', '-')")]),
     ('ix_ops_candidate_rank_end', 'ops_candidates', [sa.text("replace(substr((selection_context -> 'actualDateRange' ->> 'endDate'), 1, 10), '/', '-')")]),
 )
+PG_LEGACY_INDEXES = (
+    ('ix_ops_candidate_unlinked_product', 'ops_candidates', ['platform', 'product_id', 'selected_at']),
+)
 
 
 def upgrade():
     if op.get_bind().dialect.name == 'postgresql':
         # Building alongside live reads/writes avoids a long table write lock.
         with op.get_context().autocommit_block():
-            for name, table, columns in INDEXES + PG_DATE_INDEXES:
+            for name, table, columns in INDEXES + PG_DATE_INDEXES + PG_LEGACY_INDEXES:
                 # Completed indexes can be reused if an earlier online build
                 # was interrupted. Never accept an invalid partial index.
-                op.create_index(name, table, columns, postgresql_concurrently=True, if_not_exists=True)
+                options = {'postgresql_where': sa.text('selection_context IS NULL')} if name == 'ix_ops_candidate_unlinked_product' else {}
+                op.create_index(name, table, columns, postgresql_concurrently=True, if_not_exists=True, **options)
                 valid = op.get_bind().scalar(sa.text('''SELECT i.indisvalid FROM pg_index i
                     JOIN pg_class x ON x.oid=i.indexrelid JOIN pg_namespace n ON n.oid=x.relnamespace
                     JOIN pg_class t ON t.oid=i.indrelid
@@ -44,7 +48,7 @@ def downgrade():
     if op.get_bind().dialect.name == 'postgresql':
         # Downgrade must be transactional: a later protected-data migration
         # may refuse the downgrade, and the indexes must then remain intact.
-        for name, table, _ in reversed(INDEXES + PG_DATE_INDEXES):
+        for name, table, _ in reversed(INDEXES + PG_DATE_INDEXES + PG_LEGACY_INDEXES):
             op.drop_index(name, table_name=table)
     else:
         for name, table, _ in reversed(INDEXES):
