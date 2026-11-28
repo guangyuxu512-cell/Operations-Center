@@ -176,19 +176,38 @@ def _apply_report(service, principal, worker, report, now):
             browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))
 
 
+def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: int):
+    """Use the per-window token to recover a changed local extension identity."""
+    matches = session.scalars(select(CollectionWorker).where(or_(
+        CollectionWorker.browser_id == body.browser_id, CollectionWorker.token_id == principal.token_id))
+        .order_by(CollectionWorker.browser_id).with_for_update()).all()
+    if len(matches) > 1 or (matches and matches[0].token_id != principal.token_id):
+        raise DomainError(409, '此 Token 或浏览器标识已绑定到其他窗口')
+    worker = matches[0] if matches else None
+    if worker is None:
+        return None
+    new_instance = worker.instance_id != body.instance_id
+    if new_instance and now-worker.last_seen < TTL_SECONDS:
+        raise DomainError(409, '此浏览器标识正在另一个窗口使用')
+    if worker.browser_id != body.browser_id and new_instance:
+        active = session.scalar(select(NativeCollectionJob).where(
+            NativeCollectionJob.browser_id == worker.browser_id,
+            NativeCollectionJob.state == 'running').with_for_update().limit(1))
+        if active:
+            terminal_report = (len(body.reports) == 1 and body.reports[0].task_id == active.task_id
+                               and body.reports[0].status in ('saved', 'failed', 'skipped'))
+            if not terminal_report:
+                raise DomainError(409, '原窗口有未确认的采集任务，请等待任务结果确认')
+    return worker
+
+
 def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync):
     _worker_allowed(principal)
     session, now = service.session, int(time.time())
     group_id = str(body.group_id) if body.group_id else None
     if group_id:
         service.group(principal, group_id)
-    matches = session.scalars(select(CollectionWorker).where(or_(
-        CollectionWorker.browser_id == body.browser_id, CollectionWorker.token_id == principal.token_id)).with_for_update()).all()
-    if len(matches) > 1 or (matches and (matches[0].browser_id != body.browser_id or matches[0].token_id != principal.token_id)):
-        raise DomainError(409, '此 Token 或浏览器标识已绑定到其他窗口')
-    worker = matches[0] if matches else None
-    if worker and worker.instance_id != body.instance_id and 0 <= now-worker.last_seen < TTL_SECONDS:
-        raise DomainError(409, '此浏览器标识正在另一个窗口使用')
+    worker = _bound_worker(session, principal, body, now)
     if worker is None:
         worker = CollectionWorker(browser_id=body.browser_id, token_id=principal.token_id,
             instance_id=body.instance_id, name=body.name or ('浏览器 ' + body.browser_id[-4:]),
@@ -239,4 +258,5 @@ def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync
     except IntegrityError:
         session.rollback()
         raise DomainError(409, '采集任务同步冲突，请重试') from None
-    return {'browserId':worker.browser_id, 'task':task, 'acknowledged':[report.task_id for report in body.reports]}
+    # The client checks its local ID; tasks and history keep the canonical server ID.
+    return {'browserId':body.browser_id, 'task':task, 'acknowledged':[report.task_id for report in body.reports]}

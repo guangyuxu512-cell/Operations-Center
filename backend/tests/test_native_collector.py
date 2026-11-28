@@ -1,4 +1,5 @@
 import secrets
+import time
 from pathlib import Path
 from uuid import uuid4
 
@@ -10,7 +11,7 @@ from sqlalchemy import create_engine, select, text
 
 from app.config import Settings
 from app.main import create_app
-from app.selection.models import CollectionSubmission, NativeCollectionJob
+from app.selection.models import CollectionSubmission, CollectionWorker, NativeCollectionJob, NativeCollectionReceipt
 
 
 def make_app(tmp_path):
@@ -116,6 +117,111 @@ def test_worker_token_binding_group_scope_and_retry(tmp_path):
         replay = client.post('/api/v1/collection/worker/sync',headers=legacy_scopes,json={**c,'reports':[failure]})
         assert replay.status_code == 200 and replay.json()['acknowledged'] == [task]
         assert replay.json()['task']['taskId'] == retry.json()['taskId']
+
+
+def test_recovered_local_identity_keeps_window_and_task_history(tmp_path):
+    app, admin = make_app(tmp_path)
+    with TestClient(app) as client:
+        token = issue(client, admin, 'window', ['collection.worker'])
+        other_token = issue(client, admin, 'other', ['collection.worker'])
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        old, other = worker_payload(), worker_payload()
+        other['name'] = 'other'
+        sync_url = '/api/v1/collection/worker/sync'
+        assert client.post(sync_url, headers=token, json=old).status_code == 200
+        assert client.post(sync_url, headers=other_token, json=other).status_code == 200
+        candidate = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':'123456789','groupId':group}).json()['candidateId']
+        url = f'/api/v1/candidates/{candidate}/collection'
+        old_task = client.post(url, headers=admin, json={'browserId':old['browserId']}).json()['taskId']
+        assert client.post(sync_url, headers=token, json=old).json()['task']['taskId'] == old_task
+        report = {'taskId':old_task, 'status':'saved', 'capture':sample_capture('123456789')}
+        assert client.post(sync_url, headers=token, json={**old,'reports':[report]}).json()['acknowledged'] == [old_task]
+        with app.state.database.sessions.begin() as db:
+            db.get(CollectionWorker,old['browserId']).last_seen = int(time.time())-100
+        restored = worker_payload()
+        restored['name'] = 'restored'
+        response = client.post(sync_url,headers=token,json=restored)
+        assert response.status_code == 200 and response.json()['browserId'] == restored['browserId']
+        windows = client.get('/api/v1/collection/windows',headers=admin).json()['items']
+        assert {w['browserId'] for w in windows} == {old['browserId'],other['browserId']}
+        assert next(w for w in windows if w['browserId']==old['browserId'])['name'] == 'restored'
+        assert next(w for w in windows if w['browserId']==other['browserId'])['name'] == 'other'
+        next_id = client.post('/api/v1/candidates',headers=admin,
+            json={'productId':'123456790','groupId':group}).json()['candidateId']
+        next_url = f'/api/v1/candidates/{next_id}/collection'
+        next_task = client.post(next_url,headers=admin,json={'browserId':old['browserId']}).json()['taskId']
+        assert client.post(sync_url,headers=other_token,json=other).json()['task'] is None
+        assert client.post(sync_url,headers=token,json=restored).json()['task']['taskId'] == next_task
+        next_report={'taskId':next_task,'status':'saved','capture':sample_capture('123456790')}
+        assert client.post(sync_url,headers=token,json={**restored,'reports':[next_report]}).json()['acknowledged'] == [next_task]
+        assert client.post(sync_url,headers=token,json={**restored,'reports':[next_report]}).json()['acknowledged'] == [next_task]
+        assert client.get(url,headers=admin).json()['itemStatus'] == 'saved'
+        with app.state.database.sessions() as db:
+            receipts=db.scalars(select(NativeCollectionReceipt)).all()
+            assert len(receipts)==2 and {r.browser_id for r in receipts}=={old['browserId']}
+            assert {r.browser_id for r in db.scalars(select(NativeCollectionJob)).all()}=={old['browserId']}
+
+
+def test_recovery_does_not_take_active_window_or_unconfirmed_task(tmp_path):
+    app, admin = make_app(tmp_path)
+    with TestClient(app) as client:
+        token = issue(client,admin,'window',['collection.worker'])
+        other_token = issue(client,admin,'other',['collection.worker'])
+        group=client.get('/api/v1/groups',headers=admin).json()['groups'][0]['groupId']
+        old, other, restored = worker_payload(), worker_payload(), worker_payload()
+        url='/api/v1/collection/worker/sync'
+        assert client.post(url,headers=token,json=old).status_code == 200
+        assert client.post(url,headers=other_token,json=other).status_code == 200
+        assert client.post(url,headers=token,json=restored).status_code == 409
+        candidate=client.post('/api/v1/candidates',headers=admin,
+            json={'productId':'123456789','groupId':group}).json()['candidateId']
+        task=client.post(f'/api/v1/candidates/{candidate}/collection',headers=admin,
+            json={'browserId':old['browserId']}).json()['taskId']
+        assert client.post(url,headers=token,json=old).json()['task']['taskId'] == task
+        with app.state.database.sessions.begin() as db:
+            db.get(CollectionWorker,old['browserId']).last_seen=int(time.time())-100
+        response=client.post(url,headers=token,json=restored)
+        assert response.status_code==409 and '未确认' in response.json()['detail']
+        with app.state.database.sessions() as db:
+            assert db.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id==task)).state=='running'
+        assert client.post(url,headers=token,json={**restored,'browserId':other['browserId']}).status_code==409
+        assert client.post(url,headers=other_token,json=other).status_code==200
+        report={'taskId':task,'status':'saved','capture':sample_capture('123456789')}
+        response=client.post(url,headers=token,json={**restored,'reports':[report]})
+        assert response.status_code==200 and response.json()['acknowledged']==[task]
+        assert client.post(url,headers=token,json=old).status_code==409
+
+
+@pytest.mark.parametrize('window_count',[20,50])
+def test_recovery_isolated_across_many_windows(tmp_path,window_count):
+    app, admin = make_app(tmp_path)
+    with TestClient(app) as client:
+        group=client.get('/api/v1/groups',headers=admin).json()['groups'][0]['groupId']
+        url='/api/v1/collection/worker/sync'
+        windows=[]
+        for index in range(window_count):
+            token=issue(client,admin,f'worker-{index}',['collection.worker'])
+            body=worker_payload();body['name']=f'window-{index}'
+            assert client.post(url,headers=token,json=body).status_code==200
+            windows.append((token,body))
+        with app.state.database.sessions.begin() as db:
+            db.get(CollectionWorker,windows[0][1]['browserId']).last_seen=int(time.time())-100
+        expected={}
+        for index in (0,1,window_count-1):
+            candidate=client.post('/api/v1/candidates',headers=admin,
+                json={'productId':str(100000000+index),'groupId':group}).json()['candidateId']
+            expected[index]=client.post(f'/api/v1/candidates/{candidate}/collection',headers=admin,
+                json={'browserId':windows[index][1]['browserId']}).json()['taskId']
+        new_body=worker_payload();new_body['name']='restored-window'
+        for index,body in ((0,new_body),(1,windows[1][1]),(window_count-1,windows[-1][1])):
+            response=client.post(url,headers=windows[index][0],json=body)
+            assert response.status_code==200 and response.json()['task']['taskId']==expected[index]
+        assert len({*expected.values()})==3
+        assert len(client.get('/api/v1/collection/windows',headers=admin).json()['items'])==window_count
+        with app.state.database.sessions() as db:
+            jobs=db.scalars(select(NativeCollectionJob)).all()
+            assert {j.browser_id for j in jobs}=={windows[i][1]['browserId'] for i in expected}
 
 
 def test_capture_rejects_extra_secrets_and_mismatched_product(tmp_path):
