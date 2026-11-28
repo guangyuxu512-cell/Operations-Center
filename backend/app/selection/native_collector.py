@@ -194,9 +194,8 @@ def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: in
             NativeCollectionJob.browser_id == worker.browser_id,
             NativeCollectionJob.state == 'running').with_for_update().limit(1))
         if active:
-            terminal_report = (len(body.reports) == 1 and body.reports[0].task_id == active.task_id
-                               and body.reports[0].status in ('saved', 'failed', 'skipped'))
-            if not terminal_report:
+            matching_report = len(body.reports) == 1 and body.reports[0].task_id == active.task_id
+            if not matching_report:
                 raise DomainError(409, '原窗口有未确认的采集任务，请等待任务结果确认')
     return worker
 
