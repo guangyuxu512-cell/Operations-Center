@@ -187,6 +187,13 @@ def test_recovery_does_not_take_active_window_or_unconfirmed_task(tmp_path):
             assert db.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id==task)).state=='running'
         assert client.post(url,headers=token,json={**restored,'browserId':other['browserId']}).status_code==409
         assert client.post(url,headers=other_token,json=other).status_code==200
+        wrong={'taskId':uuid4().hex,'status':'collecting'}
+        assert client.post(url,headers=token,json={**restored,'reports':[wrong]}).status_code==409
+        progress={'taskId':task,'status':'collecting'}
+        response=client.post(url,headers=token,json={**restored,'reports':[progress]})
+        assert response.status_code==200 and response.json()['task']['taskId']==task
+        assert response.json()['acknowledged']==[task]
+        assert client.post(url,headers=token,json=old).status_code==409
         report={'taskId':task,'status':'saved','capture':sample_capture('123456789')}
         response=client.post(url,headers=token,json={**restored,'reports':[report]})
         assert response.status_code==200 and response.json()['acknowledged']==[task]
