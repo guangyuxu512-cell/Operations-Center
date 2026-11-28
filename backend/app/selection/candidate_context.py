@@ -1,7 +1,7 @@
 """Project a candidate's real ranking filters and actual result dates."""
 from collections import defaultdict
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, exists, func, select
 from sqlalchemy.orm import Session
 
 from app.selection.models import Candidate, SelectionDispatch, SelectionItem, SelectionRun
@@ -75,3 +75,24 @@ def legacy_contexts(session: Session, candidates: list[Candidate]) -> dict[str, 
     items = session.scalars(select(SelectionItem).where(SelectionItem.id.in_([item_id for _, item_id in unique]))).all()
     projected = contexts_for_items(session, items, source='historical_match')
     return {candidate_id: projected[item_id] for candidate_id, item_id in unique if item_id in projected}
+
+
+def possible_legacy_date_match(ranking_date: str):
+    """Cheap superset; legacy_contexts still decides whether the match is unique.
+
+    A date can only be projected if a processed rank dispatch in an earlier
+    matching run covers it. Checking this first avoids loading unrelated old
+    candidates while retaining the exact historical ambiguity rules.
+    """
+    request = SelectionDispatch.request
+    begin = func.replace(func.substr(request['begin_date'].as_string(), 1, 10), '/', '-')
+    end = func.replace(func.substr(request['end_date'].as_string(), 1, 10), '/', '-')
+    # One run can contain thousands of rank pages. Collapse those pages before
+    # joining products, otherwise a large run creates a huge intermediate join.
+    eligible_runs = select(SelectionDispatch.run_id.label('run_id')).where(
+        SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'processed',
+        begin <= ranking_date, end >= ranking_date).distinct().subquery()
+    return exists(select(1).select_from(SelectionItem).join(
+        eligible_runs, eligible_runs.c.run_id == SelectionItem.run_id
+    ).where(SelectionItem.product_id == Candidate.product_id,
+            SelectionItem.created_at <= Candidate.selected_at).correlate(Candidate))

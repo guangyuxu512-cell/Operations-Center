@@ -1,4 +1,5 @@
-from sqlalchemy import and_, func, or_, select
+from sqlalchemy import String, and_, any_, bindparam, func, literal_column, or_, select
+from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
 from app.selection.models import Candidate, Group, Strategy
@@ -38,12 +39,21 @@ class Repository:
                    legacy_ids: list[str] | None = None):
         statement = self.candidate_scope(allowed, group_id, start, end)
         if ranking_date is not None:
-            actual = Candidate.selection_context['actualDateRange']
-            begin = func.replace(func.substr(actual['beginDate'].as_string(), 1, 10), '/', '-')
-            end_date = func.replace(func.substr(actual['endDate'].as_string(), 1, 10), '/', '-')
+            if self.session.get_bind().dialect.name == 'postgresql':
+                # Literal JSON paths and normalization match the expression indexes,
+                # including when PostgreSQL switches to generic prepared plans.
+                begin = literal_column("replace(substr((ops_candidates.selection_context -> 'actualDateRange' ->> 'beginDate'), 1, 10), '/', '-')", String())
+                end_date = literal_column("replace(substr((ops_candidates.selection_context -> 'actualDateRange' ->> 'endDate'), 1, 10), '/', '-')", String())
+            else:
+                actual = Candidate.selection_context['actualDateRange']
+                begin = func.replace(func.substr(actual['beginDate'].as_string(), 1, 10), '/', '-')
+                end_date = func.replace(func.substr(actual['endDate'].as_string(), 1, 10), '/', '-')
             matches = and_(begin <= ranking_date, end_date >= ranking_date)
             if legacy_ids:
-                matches = or_(matches, Candidate.id.in_(legacy_ids))
+                legacy_match = (Candidate.id == any_(bindparam('legacy_ids', legacy_ids, type_=ARRAY(String)))
+                                if self.session.get_bind().dialect.name == 'postgresql'
+                                else Candidate.id.in_(legacy_ids))
+                matches = or_(matches, legacy_match)
             statement = statement.where(matches)
         total = self.session.scalar(select(func.count()).select_from(statement.subquery())) or 0
         rows = list(self.session.scalars(

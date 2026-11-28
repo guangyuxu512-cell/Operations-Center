@@ -13,7 +13,7 @@ from app.database import Database
 from app.main import create_app
 from app.selection.center_client import EligibleShop
 from app.selection.execution import create_direct_run, recent_runs, run_result
-from app.selection.models import SelectionDispatch, SelectionRun, Strategy
+from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun, Strategy
 from app.selection.orchestrator import _advance
 from app.selection.schemas import StrategyConditions
 
@@ -50,6 +50,49 @@ def test_direct_api_does_not_create_strategy_and_is_idempotent(tmp_path):
         history = client.get('/api/v1/selection-runs', headers=admin).json()['items']
         assert len(history) == 2 and all(row['strategyName'] == '临时选品' for row in history)
         assert client.get('/api/v1/selection-runs/'+result['runId'], headers=admin).json()['items'] == []
+
+
+def test_run_result_pages_are_stable_and_unpaged_api_remains_compatible(tmp_path):
+    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'paging.db').as_posix()}",
+        state_dir=tmp_path, admin_token='a' * 40, recovery_key='b' * 40, local_schema=True,
+        selection_enabled=False)
+    with TestClient(create_app(settings)) as client:
+        admin = {'Authorization':'Bearer '+settings.admin_token}
+        run_id = str(uuid4())
+        with client.app.state.database.sessions.begin() as session:
+            session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), conditions={},
+                state='succeeded', created_at=1, updated_at=1))
+            session.flush()
+            for i in range(57):
+                product_id = str(10000 + i)
+                session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id=product_id,
+                    rank=i % 5 if i < 50 else None, rank_data={'product_info': {'id': product_id}},
+                    basic_state='not_requested', created_at=1))
+            for begin, end in [('2026/11/17','2026/11/23'), ('2026/11/18','2026/11/24'),
+                               ('2026/11/17','2026/11/23'), (123,'2026/11/24')]:
+                session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=str(uuid4()),
+                    local_shop_id='local', platform_shop_id='123', operation='rank', state='processed',
+                    request={'begin_date':begin, 'end_date':end}, result={'data':{}}, created_at=1, updated_at=1))
+        url = '/api/v1/selection-runs/' + run_id
+        legacy = client.get(url, headers=admin).json()
+        assert len(legacy['items']) == 57 and 'itemsTotal' not in legacy
+        assert legacy['actualDateRange'] == {'beginDate':'2026/11/17','endDate':'2026/11/23'}
+        pages = [client.get(url, headers=admin, params={'offset':offset, 'limit':20}).json()
+                 for offset in (0,20,40,60)]
+        assert [len(page['items']) for page in pages] == [20,20,17,0]
+        assert [page['itemsHasMore'] for page in pages] == [True,True,False,False]
+        assert all(page['itemsTotal'] == 57 and page['itemsLimit'] == 20 for page in pages)
+        assert [item for page in pages for item in page['items']] == legacy['items']
+        assert len({item['productId'] for page in pages for item in page['items']}) == 57
+        assert client.get(url, headers=admin, params={'limit':201}).status_code == 422
+        assert client.get(url, headers=admin, params={'offset':20}).status_code == 422
+        assert client.get(url, params={'limit':20}).status_code == 401
+        with client.app.state.database.sessions.begin() as session:
+            session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=str(uuid4()),
+                local_shop_id='local', platform_shop_id='123', operation='rank', state='processed',
+                request={'begin_date':'2026/11/19', 'end_date':'2026/11/25'},
+                result={'data':{}}, created_at=1, updated_at=1))
+        assert client.get(url, headers=admin, params={'limit':20}).json()['actualDateRange'] is None
 
 
 def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):

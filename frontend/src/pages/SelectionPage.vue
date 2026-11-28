@@ -43,6 +43,10 @@ const runsLoading = ref(false)
 const runsError = ref('')
 const detail = ref<SelectionRun | null>(null)
 const detailDialog = ref(false)
+const detailPage = ref(1)
+const detailPageSize = 20
+const detailLoading = ref(false)
+const detailError = ref('')
 const selectedItemKeys = ref<DataTableRowKey[]>([])
 const basicSubmitting = ref(false)
 let basicSubmission: { signature: string; key: string } | null = null
@@ -298,10 +302,12 @@ async function loadRuns() {
 
 async function openRun(id: string) {
   const current = ++detailRequest
+  detailPage.value = 1
   try {
-    const result = await api.selectionRun(id)
+    const result = await api.selectionRun(id, 0, detailPageSize)
     if (current !== detailRequest) return
     selectedItemKeys.value = []
+    detailError.value = ''
     detail.value = result
     detailDialog.value = true
   }
@@ -309,12 +315,29 @@ async function openRun(id: string) {
 }
 
 let detailPolling = false
+async function changeDetailPage(pageNumber: number) {
+  if (!detail.value || detailLoading.value) return
+  const id = detail.value.runId
+  const current = ++detailRequest
+  detailPage.value = pageNumber
+  selectedItemKeys.value = []
+  detailError.value = ''
+  detailLoading.value = true
+  detail.value = { ...detail.value, items: [] }
+  try {
+    const result = await api.selectionRun(id, (pageNumber - 1) * detailPageSize, detailPageSize)
+    if (current === detailRequest && detailDialog.value) detail.value = result
+  } catch (failure) {
+    if (current === detailRequest) detailError.value = failure instanceof Error ? failure.message : '加载失败'
+  } finally { if (current === detailRequest) detailLoading.value = false }
+}
+
 async function refreshRunDetail(id: string) {
-  if (detailPolling) return
+  if (detailPolling || detailLoading.value) return
   detailPolling = true
   const current = detailRequest
   try {
-    const result = await api.selectionRun(id)
+    const result = await api.selectionRun(id, (detailPage.value - 1) * detailPageSize, detailPageSize)
     if (current === detailRequest && detailDialog.value && detail.value?.runId === id) detail.value = result
   } catch { /* The next refresh will retry without clearing the displayed rows. */ }
   finally { detailPolling = false }
@@ -565,7 +588,7 @@ async function runStrategy(strategy: Strategy) {
 
 watch(page, () => { selectedKeys.value = []; void loadCandidates() })
 watch(detailDialog, visible => {
-  if (!visible) { detailRequest++; selectedItemKeys.value = []; basicSubmission = null }
+  if (!visible) { detailRequest++; selectedItemKeys.value = []; basicSubmission = null; detailLoading.value = false }
 })
 watch(activeTab, tab => { if (tab === 'candidates' && can('candidate.read')) void loadCandidates() })
 watch([activeTab, permissions], ([tab]) => {
@@ -699,9 +722,15 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
           :loading="basicSubmitting" @click="fetchSelectedBasic">获取基础信息</NButton>
       </div>
       <div class="detail-table">
-        <DataTable :columns="itemColumns" :data="detail?.items ?? []" :row-key="row => row.productId"
+        <DataTable :columns="itemColumns" :data="detail?.items ?? []" :row-key="row => row.productId" :loading="detailLoading"
           :checked-row-keys="selectedItemKeys" :scroll-x="900" viewport="fill" show-header-when-empty empty-description="暂无商品"
           @update:checked-row-keys="selectedItemKeys = $event" />
+      </div>
+      <div v-if="detailError" class="detail-error">{{ detailError }} <NButton text @click="changeDetailPage(detailPage)">重试</NButton></div>
+      <div class="pagination">
+        <span>共 {{ detail?.itemsTotal ?? detail?.items?.length ?? 0 }} 条</span>
+        <NPagination :page="detailPage" :page-size="detailPageSize" :item-count="detail?.itemsTotal ?? detail?.items?.length ?? 0"
+          :disabled="detailLoading" @update:page="changeDetailPage" />
       </div>
     </NModal>
     <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy"
