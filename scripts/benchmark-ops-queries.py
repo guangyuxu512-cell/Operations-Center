@@ -73,6 +73,15 @@ with engine.begin() as con:
           json_agg(json_build_object('product_info',json_build_object('id',
             (3800000000000000000::bigint+(r*25+k)*20)::text))))),1793000000,1793000000
       FROM generate_series(0,999) r CROSS JOIN generate_series(1,25) k GROUP BY r'''))
+    # A large run also has many rank-page receipts. The paged result endpoint
+    # must not deserialize their full bodies merely to determine the date.
+    con.execute(text('''INSERT INTO ops_selection_dispatches
+      (id,run_id,device_id,local_shop_id,platform_shop_id,operation,request,state,result,created_at,updated_at)
+      SELECT md5('main-dispatch-'||n)::uuid::text, '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000004', 'fixture-shop', '123', 'rank',
+        json_build_object('page_no',n,'begin_date','2026/11/10','end_date','2026/11/16'),
+        'processed',json_build_object('data',json_build_object('fixture_padding',repeat('x',2048))),
+        1793000000,1793000000 FROM generate_series(1,5000) n'''))
     con.execute(text('''INSERT INTO ops_store_product_groups(id,name,name_key,created_at)
       VALUES ('00000000-0000-4000-8000-000000000003','模拟分组','模拟分组',1793000000)'''))
     con.execute(text('''INSERT INTO ops_store_products

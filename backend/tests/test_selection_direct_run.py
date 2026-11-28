@@ -68,9 +68,15 @@ def test_run_result_pages_are_stable_and_unpaged_api_remains_compatible(tmp_path
                 session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id=product_id,
                     rank=i % 5 if i < 50 else None, rank_data={'product_info': {'id': product_id}},
                     basic_state='not_requested', created_at=1))
+            for begin, end in [('2026/11/17','2026/11/23'), ('2026/11/18','2026/11/24'),
+                               ('2026/11/17','2026/11/23'), (123,'2026/11/24')]:
+                session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=str(uuid4()),
+                    local_shop_id='local', platform_shop_id='123', operation='rank', state='processed',
+                    request={'begin_date':begin, 'end_date':end}, result={'data':{}}, created_at=1, updated_at=1))
         url = '/api/v1/selection-runs/' + run_id
         legacy = client.get(url, headers=admin).json()
         assert len(legacy['items']) == 57 and 'itemsTotal' not in legacy
+        assert legacy['actualDateRange'] == {'beginDate':'2026/11/17','endDate':'2026/11/23'}
         pages = [client.get(url, headers=admin, params={'offset':offset, 'limit':20}).json()
                  for offset in (0,20,40,60)]
         assert [len(page['items']) for page in pages] == [20,20,17,0]
@@ -81,6 +87,12 @@ def test_run_result_pages_are_stable_and_unpaged_api_remains_compatible(tmp_path
         assert client.get(url, headers=admin, params={'limit':201}).status_code == 422
         assert client.get(url, headers=admin, params={'offset':20}).status_code == 422
         assert client.get(url, params={'limit':20}).status_code == 401
+        with client.app.state.database.sessions.begin() as session:
+            session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=str(uuid4()),
+                local_shop_id='local', platform_shop_id='123', operation='rank', state='processed',
+                request={'begin_date':'2026/11/19', 'end_date':'2026/11/25'},
+                result={'data':{}}, created_at=1, updated_at=1))
+        assert client.get(url, headers=admin, params={'limit':20}).json()['actualDateRange'] is None
 
 
 def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):

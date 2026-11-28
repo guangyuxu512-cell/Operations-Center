@@ -121,11 +121,17 @@ def run_result(session: Session, run_id: str, offset: int = 0, limit: int | None
     items = session.scalars(item_query).all()
     errors = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
         SelectionDispatch.state == 'failed').order_by(SelectionDispatch.updated_at, SelectionDispatch.id)).all()
-    ranks = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
-        SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'processed')).all()
-    ranges = {(step.request.get('begin_date'), step.request.get('end_date')) for step in ranks
-              if isinstance(step.request, dict) and isinstance(step.request.get('begin_date'), str)
-              and isinstance(step.request.get('end_date'), str)}
+    request = SelectionDispatch.request
+    if session.get_bind().dialect.name == 'postgresql':
+        begin_is_string = func.json_typeof(request['begin_date']) == 'string'
+        end_is_string = func.json_typeof(request['end_date']) == 'string'
+    else:
+        begin_is_string = func.json_type(request, '$.begin_date') == 'text'
+        end_is_string = func.json_type(request, '$.end_date') == 'text'
+    ranges = set(session.execute(select(request['begin_date'].as_string(), request['end_date'].as_string())
+        .where(SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank',
+               SelectionDispatch.state == 'processed', begin_is_string, end_is_string)
+        .distinct().limit(3)).all())
     # The only alternate scope is the existing seven-day window shifted one day earlier.
     actual = min(ranges) if 0 < len(ranges) <= 2 else None
     date_range = {'beginDate': actual[0], 'endDate': actual[1]} if actual else None
