@@ -102,9 +102,11 @@ with engine.connect().execution_options(isolation_level='AUTOCOMMIT') as con:
             ('ops_candidates','ops_selection_items','ops_store_products','ops_store_product_assignments')}
 assert counts['ops_candidates']==counts['ops_selection_items']==counts['ops_store_products']==500000
 print('FIXTURE_READY '+json.dumps({'counts':counts,'seconds':round(time.perf_counter()-started,2)}),flush=True)
+server_env = dict(env, OPS_DATABASE_URL=url.update_query_dict(
+    {'options': '-csearch_path=' + schema + ' -cstatement_timeout=15000'}).render_as_string(hide_password=False))
 server = subprocess.Popen([sys.executable,'-m','uvicorn','app.main:app','--host','127.0.0.1',
                           '--port','18763','--no-access-log','--log-level','warning'],
-                         cwd=ROOT/'backend',env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+                         cwd=ROOT/'backend',env=server_env,stdout=subprocess.DEVNULL)
 
 def percentile(values, fraction):
     return round(sorted(values)[max(0,math.ceil(len(values)*fraction)-1)],1)
