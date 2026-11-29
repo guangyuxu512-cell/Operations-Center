@@ -111,6 +111,7 @@ def windows(service: SelectionService, principal: Principal):
         NativeCollectionJob.state == 'running', NativeCollectionJob.browser_id.is_not(None))).all())
     return {'items':[{'browserId':row.browser_id, 'name':row.name,
         'online':0 <= now-row.last_seen < TTL_SECONDS,
+        'hasActiveTask':row.browser_id in active,
         'state':('busy' if row.state == 'ready' and row.browser_id in active else row.state)
                 if 0 <= now-row.last_seen < TTL_SECONDS else 'offline',
         'groupId':row.group_id or '', 'groupName':groups.get(row.group_id, ''),
