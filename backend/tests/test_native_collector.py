@@ -62,6 +62,13 @@ def test_native_capture_writes_operations_and_preserves_legacy(tmp_path):
         claimed = client.post('/api/v1/collection/worker/sync',headers=worker,json=a)
         assert claimed.status_code == 200 and claimed.json()['task']['taskId'] == task_id
         assert client.get('/api/v1/collection/windows',headers=ai).json()['items'][0]['state'] == 'busy'
+        assert client.get('/api/v1/collection/windows',headers=ai).json()['items'][0]['hasActiveTask'] is True
+        with app.state.database.sessions.begin() as session:
+            session.get(CollectionWorker, a['browserId']).last_seen = 1
+        stale = client.get('/api/v1/collection/windows', headers=ai).json()['items'][0]
+        assert stale['online'] is False and stale['hasActiveTask'] is True
+        with app.state.database.sessions.begin() as session:
+            session.get(CollectionWorker, a['browserId']).last_seen = int(time.time())
         assert client.post('/api/v1/collection/worker/sync',headers=worker_b,json=b).json()['task'] is None
         report = {'taskId':task_id,'status':'saved','message':'已采集',
                   'capture':sample_capture('3839700432112975915')}
@@ -70,6 +77,8 @@ def test_native_capture_writes_operations_and_preserves_legacy(tmp_path):
         a['reports'] = [report]
         response = client.post('/api/v1/collection/worker/sync',headers=worker,json=a)
         assert response.status_code == 200 and response.json()['acknowledged'] == [task_id]
+        windows = client.get('/api/v1/collection/windows', headers=ai).json()['items']
+        assert next(row for row in windows if row['browserId'] == a['browserId'])['hasActiveTask'] is False
         assert client.post('/api/v1/collection/worker/sync',headers=worker,json=a).status_code == 200
         tampered = {**report, 'capture':{**report['capture'],'title':'不同数据'}}
         assert client.post('/api/v1/collection/worker/sync',headers=worker,json={**a,'reports':[tampered]}).status_code == 409
