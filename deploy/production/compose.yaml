@@ -9,6 +9,10 @@ services:
     environment:
       OPS_STATE_DIR: /app/state
       OPS_LOCAL_INIT_SCHEMA: "0"
+      # Release only after the direct-capable RPA and migration are verified.
+      OPS_DIRECT_RPA_ENABLED: "1"
+      OPS_LOCAL_SCHEDULE_ENABLED: "1"
+      OPS_CENTRAL_SCHEDULE_ENABLED: "0"
     volumes:
       - operations-state:/app/state
     healthcheck:
