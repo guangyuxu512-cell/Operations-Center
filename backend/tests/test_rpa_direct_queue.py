@@ -60,6 +60,40 @@ def test_direct_selection_claim_and_receipt_are_device_bound_and_idempotent(cont
         assert session.get(RpaTask, task_id).state == 'done'
 
 
+def test_signer_outage_retries_the_same_task_with_fenced_receipts(context):
+    client, app, device, token, task_id = _prepared(context)
+    headers = {'Authorization': f'Bearer {token}', 'X-Device-ID': device}
+    first = client.post('/internal/worker/v1/direct/claim', headers=headers).json()
+    assert first['direct_attempt'] == 1
+    first_headers = {**headers, 'X-Operations-Attempt': '1'}
+    url = f'/internal/worker/v1/direct/{task_id}/result'
+    failure = {'status': 'failed', 'result': {'kind': 'douyin.compass_selection'},
+               'error_code': 'SIGNER_UNAVAILABLE', 'error_message': '暂不可用'}
+    ack = client.post(url, headers=first_headers, json=failure)
+    assert ack.status_code == 200
+    assert client.post(url, headers=first_headers, json=failure).json() == ack.json()
+    assert client.post(url, headers=first_headers, json={**failure, 'error_message': 'changed'}).status_code == 409
+    with app.state.database.sessions.begin() as session:
+        task = session.get(RpaTask, task_id)
+        assert task.state == 'pending' and task.lease_until > task.updated_at
+        assert session.scalar(select(SelectionDispatch)).state == 'pending'
+    assert client.post('/internal/worker/v1/direct/claim', headers=headers).status_code == 204
+    with app.state.database.sessions.begin() as session:
+        session.get(RpaTask, task_id).lease_until = 0
+    second = client.post('/internal/worker/v1/direct/claim', headers=headers).json()
+    assert second['task_id'] == task_id and second['direct_attempt'] == 2
+    assert client.post(url, headers=first_headers, json=failure).json() == ack.json()
+    assert client.post(url, headers={**first_headers, 'Authorization': 'Bearer ' + secrets.token_urlsafe(40)},
+                       json=failure).status_code == 409
+    success = {'status': 'success', 'result': {'kind': 'douyin.compass_selection',
+        'operation': 'categories', 'platform_shop_id': '123', 'data': {'items': []}}}
+    assert client.post(url, headers={**headers, 'X-Operations-Attempt': '2'}, json=success).status_code == 200
+    assert client.post(url, headers=first_headers, json=failure).json() == ack.json()
+    with app.state.database.sessions() as session:
+        assert session.scalar(select(SelectionDispatch)).state == 'success'
+        assert session.get(RpaTask, task_id).state == 'done'
+
+
 def test_direct_claim_fails_closed_without_matching_center_device(context):
     client, app, device, token, _ = _prepared(context)
     app.state.center_transport = httpx.MockTransport(lambda request: httpx.Response(

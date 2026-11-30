@@ -1,5 +1,6 @@
 """Device-authenticated claim, renewal and receipt for Operations tasks."""
 import hashlib
+import hmac
 import re
 import time
 from datetime import UTC, datetime
@@ -9,9 +10,11 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import ValidationError
+from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
 from app.store_products.worker_delivery import apply_store_result
@@ -109,11 +112,33 @@ async def receive(task_id: UUID, request: Request, response: Response,
         raise HTTPException(422, '结果格式无效') from None
     digest = hashlib.sha256(body).hexdigest()
     try:
-        task = current(session, str(task_id), str(device_id), credential_hash, _attempt(attempt),
-                       allow_done=True, allow_expired=True)
-        if task.payload_sha256 is not None:
+        attempt_number = _attempt(attempt)
+        # Serialize duplicate receipts, even when the task has since been
+        # reassigned or a newer attempt is already running.
+        task = session.scalar(select(RpaTask).where(RpaTask.id == str(task_id)).with_for_update())
+        receipt = session.get(RpaRetryReceipt, (str(task_id), attempt_number))
+        if receipt is not None:
+            if (receipt.device_id != str(device_id)
+                    or not hmac.compare_digest(receipt.credential_hash, credential_hash)
+                    or not hmac.compare_digest(receipt.payload_sha256, digest)):
+                raise HTTPException(409, '结果与已有回执不一致')
+        else:
+            task = current(session, str(task_id), str(device_id), credential_hash, attempt_number,
+                           allow_done=True, allow_expired=True)
+        if receipt is not None:
+            pass
+        elif task.payload_sha256 is not None:
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
+        elif terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE':
+            # No platform request has occurred. Keep the same dispatch and
+            # shop; remember this receipt before safely making it claimable.
+            now = int(time.time())
+            delay = min(300, 15 * (2 ** min(attempt_number - 1, 5)))
+            session.add(RpaRetryReceipt(task_id=str(task_id), attempt=attempt_number,
+                device_id=str(device_id), credential_hash=credential_hash,
+                payload_sha256=digest, created_at=now))
+            task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, now + delay, now
         else:
             context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
                        'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
