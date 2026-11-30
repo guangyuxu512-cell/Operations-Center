@@ -72,7 +72,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         or_(earlier.created_at < RpaTask.created_at,
             and_(earlier.created_at == RpaTask.created_at, earlier.id < RpaTask.id))))
     candidates = session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
-        RpaTask.state == 'pending', ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
+        RpaTask.state == 'pending', or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
+        ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:
         running = session.scalar(select(RpaTask.id).where(RpaTask.platform_shop_id == task.platform_shop_id,

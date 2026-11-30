@@ -1,5 +1,5 @@
 """Persist only non-sensitive dispatch metadata and fenced receipts."""
-from sqlalchemy import CheckConstraint, Index, Integer, JSON, String, UniqueConstraint, text
+from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.selection.models import Base
@@ -37,3 +37,15 @@ class RpaTask(Base):
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
     finished_at: Mapped[int | None] = mapped_column(Integer)
+
+
+class RpaRetryReceipt(Base):
+    """Fence retry acknowledgements even after a newer attempt is claimed."""
+    __tablename__ = 'ops_rpa_retry_receipts'
+
+    task_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_rpa_tasks.id', ondelete='CASCADE'), primary_key=True)
+    attempt: Mapped[int] = mapped_column(Integer, primary_key=True)
+    device_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    credential_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
