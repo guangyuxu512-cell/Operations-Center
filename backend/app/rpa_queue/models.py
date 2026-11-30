@@ -1,0 +1,39 @@
+"""Persist only non-sensitive dispatch metadata and fenced receipts."""
+from sqlalchemy import CheckConstraint, Index, Integer, JSON, String, UniqueConstraint, text
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.selection.models import Base
+
+
+class RpaTask(Base):
+    __tablename__ = 'ops_rpa_tasks'
+    __table_args__ = (
+        UniqueConstraint('kind', 'dispatch_id', name='uq_ops_rpa_dispatch'),
+        CheckConstraint("kind IN ('selection', 'store')", name='ck_ops_rpa_kind'),
+        CheckConstraint("state IN ('pending', 'running', 'done')", name='ck_ops_rpa_state'),
+        Index('ix_ops_rpa_device_queue', 'device_id', 'state', 'created_at', 'id'),
+        Index('ix_ops_rpa_device_shop_queue', 'device_id', 'state', 'platform_shop_id', 'created_at', 'id'),
+        Index('ix_ops_rpa_state_lease', 'state', 'lease_until'),
+        Index('ix_ops_rpa_shop_recent', 'platform_shop_id', 'finished_at'),
+        Index('uq_ops_rpa_running_shop', 'platform_shop_id', unique=True,
+              sqlite_where=text("state = 'running'"), postgresql_where=text("state = 'running'")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    dispatch_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    device_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    local_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    platform_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
+    skill_id: Mapped[str] = mapped_column(String(200), nullable=False)
+    request: Mapped[dict] = mapped_column(JSON, nullable=False)
+    pace_scope: Mapped[str | None] = mapped_column(String(80))
+    page_key: Mapped[int | None] = mapped_column(Integer)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    attempt: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    credential_hash: Mapped[str | None] = mapped_column(String(64))
+    lease_until: Mapped[int | None] = mapped_column(Integer)
+    payload_sha256: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    finished_at: Mapped[int | None] = mapped_column(Integer)

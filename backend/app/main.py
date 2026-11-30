@@ -21,6 +21,10 @@ from app.sourcing.releases import router as sourcing_releases_router
 from app.store_products.api import router as store_products_router
 from app.store_products.worker_delivery import router as store_products_delivery_router
 from app.store_products.orchestrator import run_forever as store_product_dispatcher
+from app.rpa_queue import models as rpa_queue_models  # Register direct execution tables.
+from app.rpa_queue.api import router as direct_worker_router
+from app.rpa_queue.reconcile import run_forever as reconcile_direct_workers
+from app.selection.schedules import run_forever as run_selection_schedules
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -36,14 +40,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         dispatcher = None
         collection_sync = None
         store_sync = None
+        local_schedule = None
+        direct_reconcile = None
         if settings.selection_enabled:
             if not settings.center_origin or not settings.center_token or not settings.public_origin:
                 raise RuntimeError('Worker 选品连接未配置')
             if not 1 <= settings.shop_interval_seconds <= 3600:
                 raise RuntimeError('店铺请求间隔配置无效')
             dispatcher = asyncio.create_task(run_forever(app), name='operations-selection-dispatcher')
+            if settings.local_schedule_enabled:
+                local_schedule = asyncio.create_task(run_selection_schedules(app), name='operations-selection-scheduler')
         if settings.center_origin and settings.center_token and settings.public_origin:
             store_sync = asyncio.create_task(store_product_dispatcher(app), name='operations-store-product-dispatcher')
+            if settings.direct_rpa_enabled:
+                direct_reconcile = asyncio.create_task(reconcile_direct_workers(app), name='operations-direct-reconcile')
         if settings.collector_enabled and (settings.collector_submit_token or settings.collector_dispatch_token):
             collection_sync = asyncio.create_task(sync_collection_forever(app), name='operations-collection-sync')
         try:
@@ -53,6 +63,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 dispatcher.cancel()
                 with suppress(asyncio.CancelledError):
                     await dispatcher
+            if local_schedule is not None:
+                local_schedule.cancel()
+                with suppress(asyncio.CancelledError):
+                    await local_schedule
             if collection_sync is not None:
                 collection_sync.cancel()
                 with suppress(asyncio.CancelledError):
@@ -61,6 +75,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 store_sync.cancel()
                 with suppress(asyncio.CancelledError):
                     await store_sync
+            if direct_reconcile is not None:
+                direct_reconcile.cancel()
+                with suppress(asyncio.CancelledError):
+                    await direct_reconcile
             app.state.database.engine.dispose()
 
     app = FastAPI(title="运营中心", lifespan=lifespan)
@@ -74,6 +92,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(worker_delivery_router)
     app.include_router(store_products_router)
     app.include_router(store_products_delivery_router)
+    app.include_router(direct_worker_router)
 
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError):

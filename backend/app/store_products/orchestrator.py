@@ -17,10 +17,32 @@ logger = logging.getLogger(__name__)
 async def tick(app):
     center = CenterClient(app.state.settings, transport=getattr(app.state, 'center_transport', None))
     now = int(time.time())
+    if app.state.settings.direct_rpa_enabled:
+        from app.rpa_queue.service import enqueue
+        from app.store_products.service import STATES
+        with app.state.database.sessions.begin() as session:
+            rows = session.execute(select(StoreDispatch, StoreSync).join(StoreSync, StoreSync.id == StoreDispatch.sync_id)
+                .where(StoreDispatch.state == 'creating', StoreDispatch.updated_at <= now,
+                       StoreSync.state.in_(('queued', 'running')), StoreSync.execution_owner == 'direct')
+                .order_by(StoreDispatch.created_at, StoreDispatch.id).with_for_update(skip_locked=True).limit(20)).all()
+            for row, sync in rows:
+                params = {'correlation_id': row.id, 'sync_id': sync.id, 'operation': 'list',
+                          'state': row.product_state, 'page': row.page, 'page_size': sync.page_size}
+                if sync.include_platform_data:
+                    params['include_raw'] = True
+                task = enqueue(session, kind='store', dispatch_id=row.id, device_id=sync.device_id,
+                    local_shop_id=sync.local_shop_id, platform_shop_id=sync.platform_shop_id,
+                    request=params, pace_scope=f'store:{sync.id}',
+                    page_key=STATES.index(row.product_state) * 100001 + row.page)
+                row.center_task_id, row.state, row.updated_at = task.id, 'pending', now
+                sync.state, sync.updated_at = 'running', now
+    # A sync created before cutover keeps the original route for every page,
+    # including an uncertain submission or a retry after cutover.
     with app.state.database.sessions() as session:
         rows = session.execute(select(StoreDispatch, StoreSync).join(StoreSync, StoreSync.id == StoreDispatch.sync_id)
             .where(StoreDispatch.state == 'creating', StoreDispatch.updated_at <= now,
-                   StoreSync.state.in_(('queued', 'running'))).order_by(StoreDispatch.created_at).limit(20)).all()
+                   StoreSync.state.in_(('queued', 'running')), StoreSync.execution_owner == 'legacy')
+            .order_by(StoreDispatch.created_at).limit(20)).all()
         creating = [(row.id, run.id, run.device_id, run.local_shop_id, run.platform_shop_id, row.product_state,
                      row.page, run.page_size, run.include_platform_data)
                     for row, run in rows]
@@ -60,7 +82,8 @@ async def tick(app):
         pending = session.execute(select(StoreDispatch.id, StoreDispatch.center_task_id).join(
             StoreSync, StoreSync.id == StoreDispatch.sync_id).where(
             StoreDispatch.state == 'pending', StoreDispatch.updated_at <= now - 15,
-            StoreSync.state.in_(('queued', 'running'))).order_by(StoreDispatch.updated_at).limit(20)).all()
+            StoreSync.state.in_(('queued', 'running')), StoreSync.execution_owner == 'legacy')
+            .order_by(StoreDispatch.updated_at).limit(20)).all()
     for dispatch_id, task_id in pending:
         try:
             task = await center.task(task_id)

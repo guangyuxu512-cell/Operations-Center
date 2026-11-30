@@ -39,7 +39,7 @@ def _new_dispatch(session: Session, sync: StoreSync, state: str, page: int, *, a
     return row
 
 
-def start_sync(session: Session, shop, request_key: str) -> StoreSync:
+def start_sync(session: Session, shop, request_key: str, *, direct: bool = False) -> StoreSync:
     existing = session.scalar(select(StoreSync).where(StoreSync.request_key == request_key))
     if existing:
         if (existing.device_id, existing.local_shop_id, existing.platform_shop_id) != (
@@ -56,7 +56,7 @@ def start_sync(session: Session, shop, request_key: str) -> StoreSync:
                     local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id,
                     state='queued', created_at=now, updated_at=now,
                     page_size=100 if include_platform_data else PAGE_SIZE,
-                    include_platform_data=include_platform_data)
+                    include_platform_data=include_platform_data, execution_owner='direct' if direct else 'legacy')
     session.add(row)
     try:
         session.flush()

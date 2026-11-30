@@ -59,7 +59,8 @@ async def create_sync(body: SyncInput, request: Request, session: DatabaseSessio
               == (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
     if len(chosen) != 1:
         raise DomainError(409, '所选设备或店铺当前不可用')
-    return service.sync_view(service.start_sync(session, chosen[0], str(body.request_key)))
+    return service.sync_view(service.start_sync(session, chosen[0], str(body.request_key),
+                                                direct=settings.direct_rpa_enabled))
 
 
 @router.get('/store-product-syncs/{sync_id}')

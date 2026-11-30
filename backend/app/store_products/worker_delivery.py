@@ -17,6 +17,39 @@ from app.store_products.service import SKILL_ID, accept_page, fail_dispatch
 router = APIRouter(prefix='/internal/worker/v1', tags=['worker-store-product-results'])
 
 
+def apply_store_result(session: Session, task_id: UUID, device_id: UUID, context: dict,
+                       terminal: Terminal, digest: str) -> None:
+    """Apply one authenticated page within the caller's transaction."""
+    try:
+        result = MerchantResult.model_validate(terminal.result) if terminal.status == 'success' else None
+        if terminal.status == 'failed' and terminal.result is not None:
+            raise ValueError('unexpected failed result')
+    except (ValueError, ValidationError, RecursionError):
+        raise HTTPException(422, '商品结果格式无效') from None
+    if result and result.platform_shop_id != context['platform_shop_id']:
+        raise HTTPException(422, '商品结果与店铺不一致')
+    dispatch = session.scalar(select(StoreDispatch).where(StoreDispatch.id == context['correlation_id']).with_for_update())
+    if dispatch is None:
+        raise HTTPException(503, '商品任务登记尚未完成')
+    sync = session.scalar(select(StoreSync).where(StoreSync.id == dispatch.sync_id).with_for_update())
+    if (sync is None or sync.device_id != str(device_id) or sync.local_shop_id != context['local_shop_id']
+            or sync.platform_shop_id != context['platform_shop_id'] or dispatch.center_task_id not in (None, str(task_id))):
+        raise HTTPException(403, '设备或任务未获授权')
+    if dispatch.payload_sha256 is not None:
+        if dispatch.payload_sha256 != digest:
+            raise HTTPException(409, '商品回执与已有结果不一致')
+    else:
+        dispatch.center_task_id = str(task_id)
+        if dispatch.state != 'superseded':
+            if terminal.status == 'success':
+                accept_page(session, sync, dispatch, result.data.data)
+            elif sync.state in ('queued', 'running') and dispatch.state in ('creating', 'pending'):
+                fail_dispatch(session, sync, dispatch, terminal.error_code)
+            else:
+                raise HTTPException(409, '商品同步状态已变化')
+        dispatch.payload_sha256 = digest
+
+
 @router.post('/store-product-results/{task_id}')
 async def receive_store_products(task_id: UUID, request: Request, response: Response,
         session: Annotated[Session, Depends(_session)],
@@ -37,35 +70,11 @@ async def receive_store_products(task_id: UUID, request: Request, response: Resp
     try:
         terminal = Terminal.model_validate_json(body)
         _reject_sensitive_keys(terminal.result)
-        result = MerchantResult.model_validate(terminal.result) if terminal.status == 'success' else None
-        if terminal.status == 'failed' and terminal.result is not None:
-            raise ValueError('unexpected failed result')
     except (ValueError, ValidationError, RecursionError):
         raise HTTPException(422, '商品结果格式无效') from None
     context = await _context(request, task_id, authorization, device_id, skill_id=SKILL_ID, operations=('list',))
-    if result and result.platform_shop_id != context['platform_shop_id']:
-        raise HTTPException(422, '商品结果与店铺不一致')
-    dispatch = session.scalar(select(StoreDispatch).where(StoreDispatch.id == context['correlation_id']).with_for_update())
-    if dispatch is None:
-        raise HTTPException(503, '商品任务登记尚未完成')
-    sync = session.scalar(select(StoreSync).where(StoreSync.id == dispatch.sync_id).with_for_update())
-    if (sync is None or sync.device_id != str(device_id) or sync.local_shop_id != context['local_shop_id']
-            or sync.platform_shop_id != context['platform_shop_id'] or dispatch.center_task_id not in (None, str(task_id))):
-        raise HTTPException(403, '设备或任务未获授权')
     digest = sha256(body).hexdigest()
-    if dispatch.payload_sha256 is not None:
-        if dispatch.payload_sha256 != digest:
-            raise HTTPException(409, '商品回执与已有结果不一致')
-    else:
-        dispatch.center_task_id = str(task_id)
-        if dispatch.state != 'superseded':
-            if terminal.status == 'success':
-                accept_page(session, sync, dispatch, result.data.data)
-            elif sync.state in ('queued', 'running') and dispatch.state in ('creating', 'pending'):
-                fail_dispatch(session, sync, dispatch, terminal.error_code)
-            else:
-                raise HTTPException(409, '商品同步状态已变化')
-        dispatch.payload_sha256 = digest
-        session.commit()
+    apply_store_result(session, task_id, device_id, context, terminal, digest)
+    session.commit()
     response.headers['Cache-Control'] = 'no-store'
     return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}

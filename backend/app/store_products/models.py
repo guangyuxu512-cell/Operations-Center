@@ -50,6 +50,7 @@ class StoreSync(Base):
     local_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
     platform_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)
+    execution_owner: Mapped[str] = mapped_column(String(12), nullable=False, default='legacy', server_default='legacy')
     expected_total: Mapped[int | None] = mapped_column(Integer)
     error_code: Mapped[str | None] = mapped_column(String(64))
     page_size: Mapped[int] = mapped_column(Integer, nullable=False, default=20, server_default=text('20'))

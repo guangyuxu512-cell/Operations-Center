@@ -32,7 +32,7 @@ def run_read(row: SelectionRun) -> dict:
 
 
 def create_run(session: Session, settings: Settings, strategy_id: str, submission_key: str, expected_version: int,
-               *, end_date: date | None = None) -> dict:
+               *, end_date: date | None = None, commit: bool = True) -> dict:
     if not settings.selection_enabled:
         raise DomainError(503, 'Worker 选品尚未启用')
     existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
@@ -63,9 +63,14 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
         strategy_version=strategy.version, conditions=run_conditions, state='queued', created_at=now, updated_at=now)
     session.add(row)
     try:
-        session.commit()
+        if commit:
+            session.commit()
+        else:
+            session.flush()
     except IntegrityError:
         session.rollback()
+        if not commit:
+            raise
         existing = session.scalar(select(SelectionRun).where(SelectionRun.submission_key == submission_key))
         if (existing and existing.strategy_id == strategy_id and existing.strategy_version == expected_version
                 and existing.conditions.get('endDate') == (end_date.isoformat() if end_date else None)):
@@ -202,11 +207,13 @@ def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
 
 
 def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: dict, run_id: str | None = None,
-                 *, basic_request_id: str | None = None, commit: bool = True) -> SelectionDispatch:
+                 *, basic_request_id: str | None = None, commit: bool = True,
+                 direct: bool = False) -> SelectionDispatch:
     now, identifier = int(time.time()), str(uuid4())
     row = SelectionDispatch(id=identifier, run_id=run_id, basic_request_id=basic_request_id, device_id=shop.device_id,
         local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation=operation,
         request={**values, 'operation': operation, 'correlation_id': identifier}, state='creating',
+        execution_owner='direct' if direct else 'legacy',
         created_at=now, updated_at=now)
     session.add(row)
     if run_id and not basic_request_id:
@@ -269,7 +276,7 @@ async def create_categories(session: Session, settings: Settings, *, platform_sh
                        interval_max=settings.shop_interval_max_seconds, device_limit=settings.compass_basic_device_limit)
     if shop is None:
         raise DomainError(503, '可用店铺正在执行任务，请稍后重试')
-    row = new_dispatch(session, shop, 'categories', {})
+    row = new_dispatch(session, shop, 'categories', {}, direct=settings.direct_rpa_enabled)
     return {'queryId': row.id, 'state': row.state, 'data': None}
 
 
@@ -284,8 +291,28 @@ def categories_result(session: Session, query_id: str) -> dict:
 
 async def submit_creating_dispatches(app, center: CenterClient, *, exclude_ids=()) -> set[str]:
     """An uncertain POST is replayed with the same correlation ID, never a new task."""
+    identifiers = set()
+    if app.state.settings.direct_rpa_enabled:
+        from app.rpa_queue.service import enqueue
+        with app.state.database.sessions.begin() as session:
+            query = select(SelectionDispatch).where(SelectionDispatch.state == 'creating',
+                                                    SelectionDispatch.execution_owner == 'direct')
+            if exclude_ids:
+                query = query.where(SelectionDispatch.id.not_in(exclude_ids))
+            rows = session.scalars(query.order_by(SelectionDispatch.created_at, SelectionDispatch.id)
+                                   .with_for_update(skip_locked=True).limit(20)).all()
+            for row in rows:
+                scope = f'selection:{row.run_id}' if row.operation == 'rank' and row.run_id else None
+                page = row.request.get('page_no') if scope else None
+                task = enqueue(session, kind='selection', dispatch_id=row.id, device_id=row.device_id,
+                               local_shop_id=row.local_shop_id, platform_shop_id=row.platform_shop_id,
+                               request=dict(row.request), pace_scope=scope,
+                               page_key=page if type(page) is int else None)
+                row.center_task_id, row.state, row.updated_at = task.id, 'pending', int(time.time())
+                identifiers.add(row.id)
     with app.state.database.sessions() as session:
-        query = select(SelectionDispatch).where(SelectionDispatch.state == 'creating')
+        query = select(SelectionDispatch).where(SelectionDispatch.state == 'creating',
+                                                SelectionDispatch.execution_owner == 'legacy')
         if exclude_ids:
             query = query.where(SelectionDispatch.id.not_in(exclude_ids))
         rows = session.scalars(query.order_by(SelectionDispatch.created_at).limit(20)).all()
@@ -312,4 +339,4 @@ async def submit_creating_dispatches(app, center: CenterClient, *, exclude_ids=(
             elif not failure.retryable:
                 row.state, row.error_code = 'failed', failure.code
                 row.updated_at = int(time.time())
-    return {item[0] for item in values}
+    return identifiers | {item[0] for item in values}
