@@ -35,8 +35,8 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
     settings = request.app.state.settings
     return {"selectionExecution": bool(settings.selection_enabled and settings.center_origin
                                         and settings.center_token and settings.public_origin),
-            "centralSchedule": bool(settings.central_schedule_enabled and settings.center_origin
-                                    and settings.center_token and settings.center_team_id), "collector": bool(settings.collector_enabled and
+            "centralSchedule": bool(settings.local_schedule_enabled or (settings.central_schedule_enabled and settings.center_origin
+                                    and settings.center_token and settings.center_team_id)), "collector": bool(settings.collector_enabled and
                                          (settings.native_collector_enabled or (settings.collector_origin and
                                           (settings.collector_submit_token or settings.collector_dispatch_token)))),
             "collectorMultiWindow": bool(settings.collector_enabled and (settings.native_collector_enabled or
@@ -198,7 +198,10 @@ async def _center_schedule(request: Request, method: str, strategy_id: UUID, *, 
 @router.get('/strategies/{strategy_id}/schedule')
 async def strategy_schedule(strategy_id: UUID, request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
-    _schedule_strategy(svc, principal, strategy_id)
+    strategy = _schedule_strategy(svc, principal, strategy_id)
+    if request.app.state.settings.local_schedule_enabled:
+        from app.selection.schedules import read_schedule
+        return {'schedule': read_schedule(svc.session, strategy)}
     return await _center_schedule(request, 'GET', strategy_id)
 
 
@@ -210,6 +213,9 @@ async def update_strategy_schedule(strategy_id: UUID, body: ScheduleUpdate, requ
         raise DomainError(409, '请先启用策略')
     if body.enabled and not (strategy.conditions or {}).get('platformShopId'):
         raise DomainError(409, '请先为策略选择店铺')
+    if request.app.state.settings.local_schedule_enabled:
+        from app.selection.schedules import update_schedule
+        return {'schedule': update_schedule(svc.session, strategy, body)}
     return await _center_schedule(request, 'PUT', strategy_id,
         body={'name': strategy.name, **body.model_dump()})
 
@@ -218,6 +224,9 @@ async def update_strategy_schedule(strategy_id: UUID, body: ScheduleUpdate, requ
 async def strategy_schedule_runs(strategy_id: UUID, request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
     _schedule_strategy(svc, principal, strategy_id)
+    if request.app.state.settings.local_schedule_enabled:
+        from app.selection.schedules import list_runs
+        return {'items': list_runs(svc.session, str(strategy_id))}
     return await _center_schedule(request, 'GET', strategy_id, runs=True)
 
 
@@ -230,6 +239,10 @@ def scheduled_selection(body: ScheduledSubmission, request: Request, svc: Servic
         if existing.strategy_id != str(body.strategy_id) or existing.conditions.get('endDate') is not None:
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
+    if request.app.state.settings.local_schedule_enabled:
+        # Allow acknowledgement of an already accepted legacy submission,
+        # but never start a second run from the retired central scheduler.
+        raise DomainError(409, '原中控定时入口已停用')
     strategy = _schedule_strategy(svc, principal, body.strategy_id)
     if not strategy.enabled:
         raise DomainError(409, '策略已停用')

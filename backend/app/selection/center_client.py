@@ -88,6 +88,9 @@ class CenterClient:
 
     async def mapped_shops(self, *, include_unavailable: bool = True, skill_id: str = SKILL_ID,
                            require_compass: bool = True, minimum_worker=(0, 5, 9)) -> list[MappedShop]:
+        if self.settings.direct_rpa_enabled:
+            # Older execution runtimes cannot claim Operations-owned tasks.
+            minimum_worker = max(minimum_worker, (0, 5, 28))
         devices = []
         for page in range(1, 21):
             result = await self._request('GET', '/api/v1/devices', query={'page': page, 'page_size': 100})

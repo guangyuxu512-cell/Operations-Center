@@ -6,9 +6,9 @@
 
 AI 找货源调用方式见 [AI 找货源接口](docs/ai-sourcing-api.md)。新采集的商品和 SKU 从运营中心读取；AI 选择货源并填价后，才调用转入商品库接口。
 
-店铺商品管理及自建分组调用方式见 [AI 店铺商品接口](docs/ai-store-products-api.md)。店铺商品由 Worker 使用本机 RPA 会话只读获取，中控负责派发，不接收 Session。
+店铺商品管理及自建分组调用方式见 [AI 店铺商品接口](docs/ai-store-products-api.md)。店铺商品使用 RPA 本机店铺会话只读获取，不上传 Session。
 
-独立的选品与运营业务服务。调度由中控负责，店铺 Session 留在 Worker 所在电脑。
+独立的选品与运营业务服务。启用直连后，任务由运营中心管理并由 RPA 后台直接领取、回传；中控提供设备、店铺状态及设备身份校验。参见 [直连执行契约](docs/direct-rpa-execution.md)。
 
 采集窗口列表 `/api/v1/collection/windows` 的 `hasActiveTask` 标示该窗口是否仍有未完成的采集任务；心跳过期时该字段仍保留，供守护程序判断是否可以恢复对应比特窗口。
 
@@ -18,7 +18,7 @@ AI 找货源调用方式见 [AI 找货源接口](docs/ai-sourcing-api.md)。新�
 - 候选池支持单条或批量删除；采集未完成或结果待确认的候选不可删除，删除不会操作商品库。
 - 策略支持保存、编辑、启停和手动发起选品。先选择 Worker 映射的店铺，类目和榜单使用该店铺的本机会话；商品补充信息仍可分配给其他可用店铺。旧策略保留，未指定店铺的策略需先编辑选择店铺才能发起新任务；已在途任务按原规则完成。
 - 各分组的候选商品均可显式提交采集插件，采集插件按其现有配置接入商品库；保存候选或货源不会自动采集，该对接默认关闭。
-- 策略定时交由中控现有调度器执行，默认关闭；只触发新配置的计划，旧选品计划不会自动恢复。
+- 策略定时可由运营中心执行，默认关闭；切换时核对旧计划和在途任务，不会自动恢复停用计划。
 - 独立 Token 接口支持权限、分组范围、撤销及授权查看可恢复的 Token。统一 Token 管理前端尚未接入。
 - 不连接生产环境，不迁移旧记录，不修改中控的旧选品功能。
 
@@ -33,7 +33,7 @@ pnpm install --frozen-lockfile
 
 启动后端前，在当前进程安全设置 `OPS_ADMIN_TOKEN`（至少 32 字节）、`OPS_TOKEN_RECOVERY_KEY`（至少 32 字节）以及 `OPS_LOCAL_INIT_SCHEMA=1`。开发数据默认存放在项目的 `.runtime`；也可用 `OPS_STATE_DIR` 和 `OPS_DATABASE_URL` 指定独立位置。不要使用生产凭据作为本地测试数据。
 
-生产使用独立数据库和受保护的环境文件，先用迁移账号执行 Alembic，再以受限应用账号运行 `deploy/production/compose.yaml`。服务仅监听本机 18521；前端发布到现有域名的 `/operations/`，具体路由由中控反向代理提供。`OPS_SELECTION_ENABLED`、`OPS_CENTRAL_SCHEDULE_ENABLED` 和 `OPS_COLLECTOR_ENABLED` 默认关闭，分别在对应服务与授权验证后启用。
+生产使用独立数据库和受保护的环境文件，先用迁移账号执行 Alembic，再以受限应用账号运行 `deploy/production/compose.yaml`。服务仅监听本机 18521；前端发布到现有域名的 `/operations/`，具体路由由中控反向代理提供。`OPS_SELECTION_ENABLED`、`OPS_DIRECT_RPA_ENABLED`、`OPS_LOCAL_SCHEDULE_ENABLED`、`OPS_CENTRAL_SCHEDULE_ENABLED` 和 `OPS_COLLECTOR_ENABLED` 默认关闭，按发布顺序验证后启用。
 
 ```powershell
 cd backend

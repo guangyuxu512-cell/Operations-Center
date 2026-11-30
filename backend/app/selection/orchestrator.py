@@ -275,7 +275,8 @@ def _advance(session, settings, run_id, shops):
             return
         values = {key: scope[key] for key in ('industry_id', 'category_id', 'brand_type', 'price_bin',
                                                          'begin_date', 'end_date', 'date_type')}
-        new_dispatch(session, shop, 'rank', {**values, 'page_no': page}, run.id)
+        new_dispatch(session, shop, 'rank', {**values, 'page_no': page}, run.id,
+                     direct=settings.direct_rpa_enabled)
         return
 
     # Drain already claimed legacy basic work, but do not dispatch any new
@@ -375,7 +376,7 @@ def _advance_basic(session, settings, request_id, shops):
             waiting = True
             continue
         new_dispatch(session, shop, 'basic', {'product_id': item.product_id}, request.run_id,
-                     basic_request_id=request.id, commit=False)
+                     basic_request_id=request.id, commit=False, direct=settings.direct_rpa_enabled)
         # Fill the currently available device/shop slots in this dispatcher
         # pass. Waiting for the next three-second tick after every dispatch
         # can serialize real requests that finish in less than one tick.

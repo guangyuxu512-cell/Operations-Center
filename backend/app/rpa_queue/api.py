@@ -1,0 +1,135 @@
+"""Device-authenticated claim, renewal and receipt for Operations tasks."""
+import hashlib
+import re
+import time
+from datetime import UTC, datetime
+from typing import Annotated
+from uuid import UUID
+
+import httpx
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
+from pydantic import ValidationError
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.rpa_queue.service import QueueConflict, claim as claim_task, current, renew as renew_task
+from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
+from app.store_products.worker_delivery import apply_store_result
+
+
+router = APIRouter(prefix='/internal/worker/v1/direct', tags=['operations-direct-worker'])
+MAX_BODY = 10 * 1024 * 1024
+
+
+def _identity(authorization: str | None, device_header: str | None) -> tuple[UUID, str, str]:
+    if not authorization or not authorization.startswith('Bearer '):
+        raise HTTPException(401, '设备认证无效')
+    token = authorization[7:]
+    if not re.fullmatch(r'[A-Za-z0-9_-]{32,256}', token):
+        raise HTTPException(401, '设备认证无效')
+    try:
+        device_id = UUID(device_header or '')
+    except (ValueError, TypeError):
+        raise HTTPException(401, '设备认证无效') from None
+    return device_id, token, hashlib.sha256(token.encode('utf-8')).hexdigest()
+
+
+def _attempt(value: str | None) -> int:
+    if not value or not re.fullmatch(r'[1-9][0-9]{0,8}', value):
+        raise HTTPException(422, '任务尝试次数无效')
+    return int(value)
+
+
+async def _authenticate(request: Request, device_id: UUID, token: str) -> None:
+    try:
+        origin = _safe_origin(request.app.state.settings.center_origin)
+        transport = getattr(request.app.state, 'center_transport', None)
+        async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False, transport=transport) as client:
+            response = await client.get(origin + '/api/v1/worker/provisioning',
+                headers={'Authorization': f'Bearer {token}', 'Cache-Control': 'no-store'})
+        if response.status_code in (401, 403, 404):
+            raise HTTPException(403, '设备未获授权')
+        if response.status_code != 200 or 'no-store' not in response.headers.get('cache-control', '').lower():
+            raise HTTPException(503, '设备身份暂不可用')
+        payload = response.json()
+        if (not isinstance(payload, dict) or payload.get('device_id') != str(device_id)
+                or payload.get('device_enabled') is not True):
+            raise HTTPException(403, '设备未获授权')
+    except HTTPException:
+        raise
+    except (httpx.HTTPError, OSError, ValueError, TypeError):
+        raise HTTPException(503, '设备身份暂不可用') from None
+
+
+@router.post('/claim')
+async def claim(request: Request, response: Response, session: Annotated[Session, Depends(_session)],
+                authorization: str | None = Header(default=None),
+                device: str | None = Header(default=None, alias='X-Device-ID')):
+    if not request.app.state.settings.direct_rpa_enabled:
+        raise HTTPException(404, '接口不存在')
+    device_id, token, digest = _identity(authorization, device)
+    await _authenticate(request, device_id, token)
+    task = claim_task(session, str(device_id), digest)
+    session.commit()
+    response.headers['Cache-Control'] = 'no-store'
+    return task if task else Response(status_code=204, headers={'Cache-Control': 'no-store'})
+
+
+@router.post('/{task_id}/renew')
+async def renew(task_id: UUID, response: Response, session: Annotated[Session, Depends(_session)],
+                authorization: str | None = Header(default=None),
+                device: str | None = Header(default=None, alias='X-Device-ID'),
+                attempt: str | None = Header(default=None, alias='X-Operations-Attempt')):
+    device_id, _, digest = _identity(authorization, device)
+    try:
+        until = renew_task(session, str(task_id), str(device_id), digest, _attempt(attempt))
+        session.commit()
+    except QueueConflict:
+        raise HTTPException(409, '任务已失效') from None
+    response.headers['Cache-Control'] = 'no-store'
+    return {'lease_until': datetime.fromtimestamp(until, UTC).isoformat()}
+
+
+@router.post('/{task_id}/result')
+async def receive(task_id: UUID, request: Request, response: Response,
+                  session: Annotated[Session, Depends(_session)],
+                  authorization: str | None = Header(default=None),
+                  device: str | None = Header(default=None, alias='X-Device-ID'),
+                  attempt: str | None = Header(default=None, alias='X-Operations-Attempt')):
+    device_id, _, credential_hash = _identity(authorization, device)
+    body = bytearray()
+    async for chunk in request.stream():
+        body.extend(chunk)
+        if len(body) > MAX_BODY:
+            raise HTTPException(413, '结果过大')
+    try:
+        terminal = Terminal.model_validate_json(body)
+        _reject_sensitive_keys(terminal.result)
+    except (ValueError, ValidationError, RecursionError):
+        raise HTTPException(422, '结果格式无效') from None
+    digest = hashlib.sha256(body).hexdigest()
+    try:
+        task = current(session, str(task_id), str(device_id), credential_hash, _attempt(attempt),
+                       allow_done=True, allow_expired=True)
+        if task.payload_sha256 is not None:
+            if task.payload_sha256 != digest:
+                raise HTTPException(409, '结果与已有回执不一致')
+        else:
+            context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
+                       'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
+            if task.kind == 'selection':
+                apply_selection_result(session, task_id, device_id, context, terminal, digest)
+            elif task.kind == 'store':
+                apply_store_result(session, task_id, device_id, context, terminal, digest)
+            else:
+                raise HTTPException(409, '任务类型无效')
+            task.state, task.payload_sha256 = 'done', digest
+            task.finished_at = task.updated_at = int(time.time())
+        session.commit()
+    except QueueConflict:
+        raise HTTPException(409, '任务已失效') from None
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(409, '任务回执冲突') from None
+    response.headers['Cache-Control'] = 'no-store'
+    return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}

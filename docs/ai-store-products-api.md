@@ -6,7 +6,7 @@
 
 ## 读取店铺与同步
 
-1. `GET /store-product-shops`：返回 `shops`，每项含 `deviceId`、`deviceName`、`localShopId`、`platformShopId`、`shopName`、`available` 和不可用原因。店铺来自 Worker 的本机映射，抖店商品读取不要求罗盘会话有效。
+1. `GET /store-product-shops`：返回 `shops`，每项含 `deviceId`、`deviceName`、`localShopId`、`platformShopId`、`shopName`、`available` 和不可用原因。店铺来自 RPA 的本机映射，抖店商品读取不要求罗盘会话有效。启用直连后，仅支持具备对应技能、执行端版本不低于 0.5.28 的在线设备。
 2. 选一项 `available=true` 的店铺，`POST /store-product-syncs`：
 
    ```json

@@ -101,6 +101,52 @@ def _session(request: Request):
         yield session
 
 
+def apply_selection_result(session: Session, task_id: UUID, device_id: UUID, context: dict,
+                           terminal: Terminal, digest: str) -> None:
+    """Apply a verified receipt; the caller owns the encompassing transaction."""
+    result = terminal.result
+    if terminal.status == 'success' and (
+            result is None or set(result) != {'kind', 'operation', 'platform_shop_id', 'data'}
+            or result['kind'] != 'douyin.compass_selection' or result['operation'] != context['operation']
+            or result['platform_shop_id'] != context['platform_shop_id'] or not isinstance(result['data'], dict)):
+        raise HTTPException(422, '选品结果与任务不一致')
+    if terminal.status == 'failed' and result is not None:
+        if (set(result) - {'kind', 'http_status', 'platform_code'}
+                or result.get('kind') != 'douyin.compass_selection'):
+            raise HTTPException(422, '选品失败结果无效')
+        code = result.get('platform_code')
+        if code is not None and not (type(code) is int or isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', code)):
+            raise HTTPException(422, '选品失败结果无效')
+    dispatch = session.scalar(select(SelectionDispatch).where(
+        SelectionDispatch.id == context['correlation_id']).with_for_update())
+    if dispatch is None:
+        # Task creation can finish before the creating transaction commits.
+        raise HTTPException(503, '选品任务登记尚未完成')
+    if (dispatch.device_id != str(device_id) or dispatch.local_shop_id != context['local_shop_id']
+            or dispatch.platform_shop_id != context['platform_shop_id'] or dispatch.operation != context['operation']
+            or dispatch.center_task_id not in (None, str(task_id))):
+        raise HTTPException(403, '设备或任务未获授权')
+    if dispatch.payload_sha256 is not None:
+        if dispatch.payload_sha256 != digest:
+            raise HTTPException(409, '选品回执与已有结果不一致')
+    else:
+        if dispatch.state not in ('creating', 'pending', 'running'):
+            raise HTTPException(409, '选品任务状态已变化')
+        dispatch.center_task_id = str(task_id)
+        dispatch.state = terminal.status
+        dispatch.result = result
+        dispatch.payload_sha256 = digest
+        dispatch.error_code = terminal.error_code
+        # Retain only this reviewed, fixed signal. Arbitrary platform or Worker
+        # messages remain discarded and never become an automatic retry rule.
+        permission_denied = (terminal.status == 'failed' and context['operation'] == 'basic'
+            and terminal.error_code == 'PLATFORM_BUSINESS_REJECTED'
+            and isinstance(result, dict) and str(result.get('platform_code')) == '600002'
+            and terminal.error_message == '平台返回无权限')
+        dispatch.error_message = ('平台返回无权限' if permission_denied else '设备选品未完成') if terminal.status == 'failed' else None
+        dispatch.updated_at = int(time.time())
+
+
 @router.post('/selection-results/{task_id}')
 async def receive_selection_result(task_id: UUID, request: Request, response: Response,
         session: Annotated[Session, Depends(_session)],
@@ -124,52 +170,12 @@ async def receive_selection_result(task_id: UUID, request: Request, response: Re
     except (ValueError, ValidationError, RecursionError):
         raise HTTPException(422, '选品结果格式无效') from None
     context = await _context(request, task_id, authorization, device_id)
-    result = terminal.result
-    if terminal.status == 'success' and (
-            result is None or set(result) != {'kind', 'operation', 'platform_shop_id', 'data'}
-            or result['kind'] != 'douyin.compass_selection' or result['operation'] != context['operation']
-            or result['platform_shop_id'] != context['platform_shop_id'] or not isinstance(result['data'], dict)):
-        raise HTTPException(422, '选品结果与任务不一致')
-    if terminal.status == 'failed' and result is not None:
-        if (set(result) - {'kind', 'http_status', 'platform_code'}
-                or result.get('kind') != 'douyin.compass_selection'):
-            raise HTTPException(422, '选品失败结果无效')
-        code = result.get('platform_code')
-        if code is not None and not (type(code) is int or isinstance(code, str) and re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', code)):
-            raise HTTPException(422, '选品失败结果无效')
-    dispatch = session.scalar(select(SelectionDispatch).where(
-        SelectionDispatch.id == context['correlation_id']).with_for_update())
-    if dispatch is None:
-        # Task creation can finish before the creating transaction commits.
-        raise HTTPException(503, '选品任务登记尚未完成')
-    if (dispatch.device_id != str(device_id) or dispatch.local_shop_id != context['local_shop_id']
-            or dispatch.platform_shop_id != context['platform_shop_id'] or dispatch.operation != context['operation']
-            or dispatch.center_task_id not in (None, str(task_id))):
-        raise HTTPException(403, '设备或任务未获授权')
     digest = sha256(body).hexdigest()
-    if dispatch.payload_sha256 is not None:
-        if dispatch.payload_sha256 != digest:
-            raise HTTPException(409, '选品回执与已有结果不一致')
-    else:
-        if dispatch.state not in ('creating', 'pending', 'running'):
-            raise HTTPException(409, '选品任务状态已变化')
-        dispatch.center_task_id = str(task_id)
-        dispatch.state = terminal.status
-        dispatch.result = result
-        dispatch.payload_sha256 = digest
-        dispatch.error_code = terminal.error_code
-        # Retain only this reviewed, fixed signal. Arbitrary platform or Worker
-        # messages remain discarded and never become an automatic retry rule.
-        permission_denied = (terminal.status == 'failed' and context['operation'] == 'basic'
-            and terminal.error_code == 'PLATFORM_BUSINESS_REJECTED'
-            and isinstance(result, dict) and str(result.get('platform_code')) == '600002'
-            and terminal.error_message == '平台返回无权限')
-        dispatch.error_message = ('平台返回无权限' if permission_denied else '设备选品未完成') if terminal.status == 'failed' else None
-        dispatch.updated_at = int(time.time())
-        try:
-            session.commit()
-        except IntegrityError:
-            session.rollback()
-            raise HTTPException(409, '选品任务已关联其他回执') from None
+    try:
+        apply_selection_result(session, task_id, device_id, context, terminal, digest)
+        session.commit()
+    except IntegrityError:
+        session.rollback()
+        raise HTTPException(409, '选品任务已关联其他回执') from None
     response.headers['Cache-Control'] = 'no-store'
     return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}

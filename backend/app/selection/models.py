@@ -60,6 +60,40 @@ class Strategy(Base):
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class SelectionSchedule(Base):
+    __tablename__ = 'ops_selection_schedules'
+    __table_args__ = (
+        UniqueConstraint('strategy_id', name='uq_ops_schedule_strategy'),
+        CheckConstraint("kind IN ('daily', 'hourly')", name='ck_ops_schedule_kind'),
+        Index('ix_ops_schedule_due', 'enabled', 'next_run_at'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    strategy_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_strategies.id', ondelete='RESTRICT'), nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    local_time: Mapped[str | None] = mapped_column(String(5))
+    interval_hours: Mapped[int | None] = mapped_column(Integer)
+    next_run_at: Mapped[int | None] = mapped_column(Integer)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionScheduleRun(Base):
+    __tablename__ = 'ops_selection_schedule_runs'
+    __table_args__ = (
+        UniqueConstraint('schedule_id', 'scheduled_for', name='uq_ops_schedule_occurrence'),
+        UniqueConstraint('submission_key', name='uq_ops_schedule_submission'),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    schedule_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_selection_schedules.id', ondelete='RESTRICT'), nullable=False, index=True)
+    scheduled_for: Mapped[int] = mapped_column(Integer, nullable=False)
+    submission_key: Mapped[str] = mapped_column(String(36), nullable=False)
+    state: Mapped[str] = mapped_column(String(16), nullable=False)
+    operations_run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_selection_runs.id', ondelete='RESTRICT'))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class SelectionRun(Base):
     __tablename__ = "ops_selection_runs"
     __table_args__ = (UniqueConstraint("submission_key", name="uq_selection_submission"),)
@@ -119,6 +153,7 @@ class SelectionDispatch(Base):
     run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), index=True)
     basic_request_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_selection_basic_requests.id', ondelete='RESTRICT'), index=True)
     center_task_id: Mapped[str | None] = mapped_column(String(36))
+    execution_owner: Mapped[str] = mapped_column(String(12), nullable=False, default='legacy', server_default='legacy')
     device_id: Mapped[str] = mapped_column(String(36), nullable=False)
     local_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
     platform_shop_id: Mapped[str] = mapped_column(String(160), nullable=False)
