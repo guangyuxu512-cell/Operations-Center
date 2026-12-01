@@ -1,5 +1,6 @@
 import hashlib
 import json
+from types import SimpleNamespace
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
@@ -8,6 +9,96 @@ import pytest
 from app.selection.models import CapturedProduct, NativeCollectionJob
 from app.sourcing.models import SourcingJob
 from test_sourcing import candidate, setup_app
+
+
+@pytest.mark.parametrize('failure', ['VERIFICATION_REQUIRED', 'SESSION_EXPIRED', 'NO_AVAILABLE_ACCOUNT'])
+def test_verification_waits_for_fresh_local_session_and_resumes_same_job(tmp_path, monkeypatch, failure):
+    from app.sourcing import jobs, presence
+    now = [2_000_000_000]
+    clock = SimpleNamespace(time=lambda: now[0])
+    monkeypatch.setattr(jobs, 'time', clock)
+    monkeypatch.setattr(presence, 'time', clock)
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, group = candidate(client, admin)
+        submission = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=submission, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate_id, submission_id=submission,
+                payload_sha256='a'*64, captured_at=1, payload={'productId':'123456789',
+                    'mainImages':['https://images.example.test/main.jpg'], 'skus':[]}))
+        token = client.post('/api/v1/tokens', headers=admin, json={'name':'worker',
+            'permissions':['sourcing.worker'], 'groupIds':[group]}).json()['token']
+        worker = {'Authorization':'Bearer ' + token}
+        installation, slot, account = str(uuid4()), str(uuid4()), str(uuid4())
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing/jobs'
+        request = {'operation':'search'}
+        job = client.post(prefix, headers=admin, json=request).json()
+        claim_url = '/api/v1/sourcing/worker/claim'
+        claimed = client.post(claim_url, headers=worker, json={'slotId':slot}).json()['job']
+        report_url = '/api/v1/sourcing/worker/jobs/' + job['jobId'] + '/result'
+        report = {'slotId':slot, 'leaseId':claimed['leaseId'], 'status':'failed', 'errorCode':failure}
+        assert client.post(report_url, headers=worker, json=report).json() == {'acknowledged':True}
+        assert client.post(report_url, headers=worker, json=report).json() == {'acknowledged':True}
+        waiting = client.get(prefix+'/'+job['jobId'], headers=admin).json()
+        expected_attempts = 0 if failure == 'NO_AVAILABLE_ACCOUNT' else 1
+        assert waiting['state'] == 'queued' and waiting['waitingReason'] == failure and waiting['attempts'] == expected_attempts
+        assert client.post(prefix, headers=admin, json=request).json()['jobId'] == job['jobId']
+        assert client.post(claim_url, headers=worker, json={'slotId':slot}).json()['job'] is None
+
+        # A blocked job must not prevent independent queued jobs from running.
+        other = client.post(prefix, headers=admin, json={'operation':'detail','offerId':'123456789'}).json()
+        next_job = client.post(claim_url, headers=worker, json={'slotId':slot}).json()['job']
+        assert next_job['jobId'] == other['jobId']
+        assert client.post('/api/v1/sourcing/worker/jobs/'+other['jobId']+'/result', headers=worker,
+            json={'slotId':slot,'leaseId':next_job['leaseId'],'status':'failed','errorCode':'PLATFORM_PAGE_TIMEOUT'}).status_code == 200
+        assert client.get(prefix+'/'+other['jobId'], headers=admin).json()['state'] == 'failed'
+
+        now[0] += 61
+        body = {'installationId':installation, 'deviceName':'test', 'appVersion':'0.1.15', 'accounts':[
+            {'accountId':account, 'name':'test', 'sessionStatus':'needs_verification',
+             'sessionCheckedAt':now[0], 'workStatus':'idle'}]}
+        presence_url = '/api/v1/sourcing/worker/presence'
+        assert client.put(presence_url, headers=worker, json=body).status_code == 204
+        claim = {'slotId':slot, 'installationId':installation}
+        assert client.post(claim_url, headers=worker, json=claim).json()['job'] is None
+        body['accounts'][0].update(sessionStatus='valid', sessionCheckedAt=now[0]-61)
+        assert client.put(presence_url, headers=worker, json=body).status_code == 204
+        assert client.post(claim_url, headers=worker, json=claim).json()['job'] is None
+        body['accounts'][0]['sessionCheckedAt'] = now[0]
+        assert client.put(presence_url, headers=worker, json=body).status_code == 204
+        assert client.post(claim_url, headers=worker, json={'slotId':slot, 'installationId':str(uuid4())}).json()['job'] is None
+        assert client.post(claim_url, headers=worker, json={'slotId':slot}).json()['job'] is None
+        now[0] += 91
+        assert client.post(claim_url, headers=worker, json=claim).json()['job'] is None
+        body['accounts'][0]['sessionCheckedAt'] = now[0] + 1
+        assert client.put(presence_url, headers=worker, json=body).status_code == 204
+        assert client.post(claim_url, headers=worker, json=claim).json()['job'] is None
+        body['accounts'][0]['sessionCheckedAt'] = now[0]
+        assert client.put(presence_url, headers=worker, json=body).status_code == 204
+        resumed = client.post(claim_url, headers=worker, json=claim).json()['job']
+        assert resumed['jobId'] == job['jobId'] and resumed['attempts'] == expected_attempts + 1
+        assert resumed['leaseId'] != claimed['leaseId'] and resumed['errorCode'] is None
+        assert client.post(report_url, headers=worker, json=report).status_code == 404
+        if failure == 'SESSION_EXPIRED':
+            repeated = {'slotId':slot,'leaseId':resumed['leaseId'], 'status':'failed','errorCode':failure}
+            assert client.post(report_url, headers=worker, json=repeated).status_code == 200
+            now[0] += 61
+            body['accounts'][0]['sessionCheckedAt'] = now[0]
+            assert client.put(presence_url, headers=worker, json=body).status_code == 204
+            final = client.post(claim_url, headers=worker, json=claim).json()['job']
+            assert final['jobId'] == job['jobId'] and final['attempts'] == 3
+            repeated['leaseId'] = final['leaseId']
+            assert client.post(report_url, headers=worker, json=repeated).status_code == 200
+            result = client.get(prefix+'/'+job['jobId'], headers=admin).json()
+            assert result['state'] == 'failed' and result['errorCode'] == failure
+            assert client.post(claim_url, headers=worker, json=claim).json()['job'] is None
+        else:
+            assert client.post(report_url, headers=worker, json={'slotId':slot,'leaseId':resumed['leaseId'],
+                'status':'success','result':{'offers':[]}}).json() == {'acknowledged':True}
+            assert client.get(prefix+'/'+job['jobId'], headers=admin).json()['state'] == 'success'
 
 
 def test_ai_and_independent_account_worker_exchange_search_and_detail(tmp_path):
