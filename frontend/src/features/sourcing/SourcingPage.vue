@@ -6,6 +6,7 @@ import type { DataTableColumns } from 'naive-ui'
 
 import { api, type Candidate, type Capabilities } from '@/api'
 import DataTable from '@/shared/components/DataTable.vue'
+import { imageRequestProps } from '@/shared/components/product-image'
 import { collectionLabels } from '@/features/collection/status'
 import { sourcingApi, type AiSourcingDraft, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
 import SkuImage from './SkuImage.vue'
@@ -296,7 +297,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     <div v-if="error" class="panel error">{{ error }} <NButton text type="primary" @click="initialize(candidateId)">重试</NButton></div>
     <template v-else-if="workspace">
       <div class="overview panel">
-        <NImage v-if="product?.imageUrl || workspace.candidate.imageUrl" :src="product?.imageUrl || workspace.candidate.imageUrl || ''" :width="56" :height="56" object-fit="cover" />
+        <NImage v-if="product?.imageUrl || workspace.candidate.imageUrl" :src="product?.imageUrl || workspace.candidate.imageUrl || ''" :width="56" :height="56" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
         <div><strong>{{ product?.title || workspace.candidate.productId }}</strong><div v-if="embedded" class="muted">商品 ID：{{ workspace.candidate.productId }}</div><div class="muted">{{ workspace.candidate.categoryPath.join(' / ') || '—' }}</div>
           <div v-if="can('collection.read')" class="muted">{{ workspace.candidate.collection ? (collectionLabels[workspace.candidate.collection.itemStatus || ''] || collectionLabels[workspace.candidate.collection.state] || workspace.candidate.collection.state) : '未提交采集' }}</div></div>
         <NSpace class="overview__actions">
@@ -309,7 +310,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
         <div class="panel-title"><strong>候选货源</strong><NButton v-if="can('candidate.source')" size="small" type="primary" @click="openOffer()">添加货源</NButton></div>
         <div class="offer-list">
           <div v-for="offer in workspace.offers" :key="offer.offerId" class="offer-card">
-            <NImage v-if="offer.imageUrl" :src="offer.imageUrl" :width="42" :height="42" object-fit="cover" />
+            <NImage v-if="offer.imageUrl" :src="offer.imageUrl" :width="42" :height="42" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
             <div class="offer-card__body">
               <a v-if="safeLink(offer.url)" :href="safeLink(offer.url) || ''" target="_blank" rel="noopener noreferrer">{{ offer.title || platformLabel(offer.platform) + '货源' }}</a>
               <span v-else>链接无效</span>

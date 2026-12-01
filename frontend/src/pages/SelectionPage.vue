@@ -9,7 +9,7 @@ import { api, type Candidate, type Capabilities, type CapturedProduct, type Coll
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
-import { renderProductImage } from '@/shared/components/product-image'
+import { imageRequestProps, renderProductImage } from '@/shared/components/product-image'
 import { collectionLabels } from '@/features/collection/status'
 import SourcingPage from '@/features/sourcing/SourcingPage.vue'
 import StrategyDialog from './StrategyDialog.vue'
@@ -687,12 +687,12 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <template v-if="captureProduct">
         <p>{{ captureProduct.title || captureProduct.productId }}</p>
         <p>商品主图（{{ captureProduct.mainImages.length }}）</p>
-        <NSpace><NImage v-for="url in captureProduct.mainImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" /></NSpace>
+        <NSpace><NImage v-for="url in captureProduct.mainImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ ...imageRequestProps, loading: 'lazy' }" :previewed-img-props="imageRequestProps" object-fit="cover" /></NSpace>
         <p>商品详情图（{{ captureProduct.detailImages.length }}）</p>
-        <NSpace><NImage v-for="url in captureProduct.detailImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" /></NSpace>
+        <NSpace><NImage v-for="url in captureProduct.detailImages" :key="url" :src="url" :width="64" :height="64" :img-props="{ ...imageRequestProps, loading: 'lazy' }" :previewed-img-props="imageRequestProps" object-fit="cover" /></NSpace>
         <p>SKU（{{ captureProduct.skus.length }}）</p>
         <div v-for="(sku, index) in captureProduct.skus" :key="sku.skuId || index" style="display:flex;align-items:center;gap:12px;margin:8px 0">
-          <NImage v-if="sku.image" :src="sku.image" :width="56" :height="56" :img-props="{ loading: 'lazy', referrerpolicy: 'no-referrer' }" object-fit="cover" />
+          <NImage v-if="sku.image" :src="sku.image" :width="56" :height="56" :img-props="{ ...imageRequestProps, loading: 'lazy' }" :previewed-img-props="imageRequestProps" object-fit="cover" />
           <span v-else style="width:56px;color:#999">无图片</span>
           <span>{{ sku.specs.map(spec => `${spec.name || '规格'}：${spec.value || '未取得'}`).join(' / ') || '规格未取得' }}</span>
           <span style="color:#888">¥{{ sku.price }} · 库存 {{ sku.stock }}（预设）</span>
