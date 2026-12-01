@@ -16,6 +16,7 @@ from app.selection.service import DomainError
 from app.sourcing.models import SourceMatch, SourceOffer, SourcingDraft, SourcingJob, SourcingTransfer
 from app.sourcing.schemas import OfferInput
 from app.sourcing.sku_codes import with_merchant_codes
+from app.sourcing.supplier_images import supplier_sku_images
 
 
 Money = Annotated[Decimal, Field(gt=0, le=9999999999, max_digits=12, decimal_places=2)]
@@ -217,6 +218,7 @@ def read(svc, principal, candidate_id):
         SourceMatch.library_product_id == 'operations:' + candidate_id)
         .order_by(SourceMatch.created_at, SourceMatch.id).execution_options(populate_existing=True)).all()
     offers_by_id = {offer.id:offer for offer in offers}
+    images = supplier_sku_images(svc.session, candidate_id, matches, offers)
     results = []
     for sku in row.payload.get('skus', []):
         available = [match for match in matches if match.sku_id == sku['skuId']
@@ -225,10 +227,11 @@ def read(svc, principal, candidate_id):
         info = (chosen.ai_info or {}) if chosen else {}
         status = 'matched' if chosen and info.get('supplierSkuId') else (
             sku.get('status') if sku.get('status') != 'matched' else 'uncertain')
-        options = [{**match_read(match), 'offerUrl':offers_by_id[match.offer_id].url}
+        options = [{**match_read(match, images.get(match.id)), 'offerUrl':offers_by_id[match.offer_id].url}
                    for match in available if match.offer_id in offers_by_id]
         results.append({'skuId':sku['skuId'], 'merchantCode':codes.get(sku['skuId']), 'status':status,
             'supplierSkuId':info.get('supplierSkuId'), 'supplierSpec':chosen.source_spec if chosen else None,
+            'supplierSkuImageUrl':images.get(chosen.id) if chosen else None,
             'offerUrl':offers_by_id[chosen.offer_id].url if chosen and chosen.offer_id in offers_by_id else None,
             'unitPrice':str(chosen.unit_price) if chosen and chosen.unit_price is not None else None,
             'shipping':str(chosen.shipping) if chosen and chosen.shipping is not None else None,

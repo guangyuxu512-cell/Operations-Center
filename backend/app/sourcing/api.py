@@ -16,6 +16,7 @@ from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
 from app.sourcing.models import SourceMatch, SourceOffer
 from app.sourcing.product_library import image as product_image
+from app.sourcing.supplier_images import supplier_sku_images
 from app.selection.service import DomainError
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['sourcing'])
@@ -44,11 +45,13 @@ def sku_sourcing(merchant_code: str, svc: Service, principal: Reader):
     if len(keys) != 1:
         raise DomainError(409, 'SKU 编码存在重复，请先核对')
     candidate_id, sku_id = next(iter(keys))
+    images = supplier_sku_images(svc.session, candidate_id, [entry.SourceMatch for entry in rows],
+                                 [entry.SourceOffer for entry in rows])
     matches = []
     for entry in rows:
         match = entry.SourceMatch
         stale = (entry.payload_sha256 is None or (match.ai_info or {}).get('captureVersion') != entry.payload_sha256)
-        matches.append({**service.match_read(match), 'offer':service.offer_read(entry.SourceOffer), 'stale':stale})
+        matches.append({**service.match_read(match, images.get(match.id)), 'offer':service.offer_read(entry.SourceOffer), 'stale':stale})
     selected = next((item for item in matches if item['selected'] and not item['stale']), None)
     return {'candidateId':candidate_id, 'skuId':sku_id, 'merchantCode':merchant_code,
             'selected':selected, 'candidates':matches}

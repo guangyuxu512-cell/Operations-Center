@@ -8,11 +8,12 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
 from app.sourcing.models import SourcingJob
 from app.sourcing.sku_codes import with_merchant_codes
+from app.sourcing.supplier_images import supplier_sku_images
 from app.selection.service import DomainError
 from test_sourcing import candidate, setup_app
 
@@ -33,7 +34,7 @@ def seed_capture(client, candidate_id):
                 operation='detail', offer_id=offer, state='success', attempts=1, created_at=1, updated_at=1,
                 result={'offerId':offer, 'priceSource':'dropship_selector',
                     'skus':[{'skuId':f'{offer}-{i}', 'spec':f'货源颜色{i}', 'unitPrice':'8.50',
-                             'imageUrl':f'https://img.alicdn.com/{i}.jpg'} for i in range(5)]}))
+                             'imageUrl':f'https://img.alicdn.com/{offer}-{i}.jpg'} for i in range(5)]}))
 
 
 def body():
@@ -82,6 +83,69 @@ def test_manual_price_change_does_not_claim_to_be_platform_verified(tmp_path):
         assert response.status_code == 200 and response.json()['priceSource'] == 'manual'
         code = response.json()['merchantCode']
         assert client.get('/api/v1/sourcing/sku/'+code, headers=admin).json()['selected']['priceSource'] == 'manual'
+
+
+def test_supplier_images_require_the_same_offer_version_sku_spec_and_permission(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, group = candidate(client, admin, legacy=False)
+        seed_capture(client, candidate_id)
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        assert client.put(prefix+'/ai-draft', headers=admin, json=body()).status_code == 200
+        # A newer detail from another capture must not replace the matched image.
+        # A newer receipt with a mismatched spec or an unsafe image must not
+        # fall back to an older image and appear to be the current SKU.
+        with app.state.database.sessions.begin() as session:
+            for offer, version, sku_id, spec, image in [
+                ('123450001', 'a'*64, '123450001-0', '其他规格', 'https://img.alicdn.com/wrong.jpg'),
+                ('123450002', 'a'*64, '123450002-0', '货源颜色0', 'https://example.test/not-1688.jpg'),
+                ('123450003', 'b'*64, '123450003-2', '货源颜色2', 'https://img.alicdn.com/other-version.jpg'),
+            ]:
+                session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256=version,
+                    operation='detail', offer_id=offer, state='success', attempts=1, created_at=10, updated_at=10,
+                    result={'skus':[{'skuId':sku_id, 'spec':spec, 'imageUrl':image}]}))
+        matches = client.get(prefix, headers=admin).json()['matches']
+        selected = next(x for x in matches if x['skuId']=='sku-0' and x['selected'])
+        alternative = next(x for x in matches if x['skuId']=='sku-0' and not x['selected'])
+        third_offer = next(x for x in matches if x['skuId']=='sku-2' and x['selected'])
+        assert selected['supplierSkuImageUrl'] is None
+        assert alternative['supplierSkuImageUrl'] is None
+        assert third_offer['supplierSkuImageUrl'] == 'https://img.alicdn.com/123450003-2.jpg'
+        limited = client.post('/api/v1/tokens', headers=admin, json={'name':'仅候选读取',
+            'permissions':['candidate.read'], 'groupIds':[group]}).json()['token']
+        limited_view = client.get(prefix, headers={'Authorization':'Bearer '+limited})
+        assert limited_view.status_code == 200
+        assert all(x['supplierSkuImageUrl'] is None for x in limited_view.json()['matches'])
+
+
+def test_supplier_images_batch_many_offers_with_identical_sku_ids(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, admin, legacy=False)
+        with app.state.database.sessions.begin() as session:
+            offers, matches = [], []
+            for index in range(205):
+                offer_id = str(100000000 + index)
+                offers.append(SimpleNamespace(id=offer_id, platform='1688',
+                    url=f'https://detail.1688.com/offer/{offer_id}.html'))
+                matches.append(SimpleNamespace(id=f'match-{index}', offer_id=offer_id, source_spec='白色',
+                    ai_info={'captureVersion':'a'*64, 'supplierSkuId':'shared-sku'}))
+                session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
+                    operation='detail', offer_id=offer_id, state='success', attempts=1, created_at=1, updated_at=1,
+                    result={'skus':[{'skuId':'shared-sku', 'spec':'白色',
+                                     'imageUrl':f'https://img.alicdn.com/{offer_id}.jpg'}]}))
+        queries = []
+        def count_jobs(_conn, _cursor, statement, _parameters, _context, _many):
+            if 'ops_sourcing_jobs' in statement.lower(): queries.append(statement)
+        event.listen(app.state.database.engine, 'before_cursor_execute', count_jobs)
+        try:
+            with app.state.database.session() as session:
+                images = supplier_sku_images(session, candidate_id, matches, offers)
+        finally:
+            event.remove(app.state.database.engine, 'before_cursor_execute', count_jobs)
+        assert len(queries) == 2 and len(images) == 205
+        assert all(images[f'match-{index}'] == f'https://img.alicdn.com/{100000000 + index}.jpg'
+                   for index in range(205))
 
 
 def test_migration_preserves_existing_links_and_refuses_to_drop_ai_metadata(tmp_path, monkeypatch):
@@ -151,10 +215,16 @@ def test_multiple_suppliers_and_sku_codes_share_workspace_and_transfer(tmp_path)
         assert len(workspace['offers']) == 3 and len(workspace['matches']) == 10
         assert sum(match['selected'] for match in workspace['matches']) == 5
         assert {offer['aiScore'] for offer in workspace['offers']} == {95,94,93}
+        assert all(match['supplierSkuImageUrl'] == f"https://img.alicdn.com/{match['supplierSkuId']}.jpg"
+                   for match in workspace['matches'])
+        assert draft['skus'][0]['supplierSkuImageUrl'] == 'https://img.alicdn.com/123450001-0.jpg'
+        assert {item['supplierSkuImageUrl'] for item in draft['skus'][0]['candidates']} == {
+            'https://img.alicdn.com/123450001-0.jpg', 'https://img.alicdn.com/123450002-0.jpg'}
         alt = next(match for match in workspace['matches'] if match['skuId'] == 'sku-0' and not match['selected'])
         lookup = client.get('/api/v1/sourcing/sku/'+codes[0], headers=admin)
         assert lookup.status_code == 200 and len(lookup.json()['candidates']) == 2
         assert lookup.json()['selected']['supplierSkuId'].startswith('123450001')
+        assert lookup.json()['selected']['supplierSkuImageUrl'] == 'https://img.alicdn.com/123450001-0.jpg'
         limited = client.post('/api/v1/tokens', headers=admin, json={'name':'SKU 查看',
             'permissions':['candidate.read','collection.read'], 'groupIds':[group_id]}).json()['token']
         assert client.get('/api/v1/sourcing/sku/'+codes[0], headers={'Authorization':'Bearer '+limited}).status_code == 200
@@ -166,6 +236,7 @@ def test_multiple_suppliers_and_sku_codes_share_workspace_and_transfer(tmp_path)
         assert client.patch(prefix+'/matches/'+alt['matchId']+'/selection', headers=admin, json={'selected':True}).status_code == 200
         updated = client.get(prefix+'/ai-draft', headers=admin).json()
         assert updated['skus'][0]['supplierSkuId'] == alt['supplierSkuId']
+        assert updated['skus'][0]['supplierSkuImageUrl'] == 'https://img.alicdn.com/123450002-0.jpg'
         assert updated['skus'][0]['offerUrl'].endswith('/123450002.html') and updated['ready']
         assert client.get('/api/v1/sourcing/sku/'+codes[0], headers=admin).json()['selected']['supplierSkuId'] == alt['supplierSkuId']
         price = client.patch(prefix+'/skus/sku-0/sale-price', headers=admin,

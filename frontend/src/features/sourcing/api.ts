@@ -28,6 +28,7 @@ export interface SkuMatch {
   priceRecordedAt: number | null
   selected: boolean
   supplierSkuId?: string | null
+  supplierSkuImageUrl?: string | null
   aiScore?: number | null
   reason?: string
   captureVersion?: string | null
@@ -52,6 +53,7 @@ export interface AiSkuDecision {
   merchantCode?: string | null
   status: 'matched' | 'uncertain' | 'not_found'
   supplierSkuId: string | null
+  supplierSkuImageUrl?: string | null
   supplierSpec: string | null
   unitPrice: string | null
   shipping: string | null
