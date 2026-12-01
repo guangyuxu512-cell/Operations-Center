@@ -6,6 +6,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 from threading import Event
+from types import SimpleNamespace
 from uuid import uuid4
 
 import httpx
@@ -90,6 +91,56 @@ def test_concurrent_account_slots_do_not_claim_the_same_job(tmp_path, sourcing_d
         assert all(response.status_code in (200, 409) for response in same_slot)
         claimed = [response.json()['job']['jobId'] for response in same_slot if response.status_code == 200]
         assert claimed and len(set(claimed)) == 1
+
+
+def test_recovered_job_is_claimed_once_across_concurrent_slots(tmp_path, sourcing_database_url, monkeypatch):
+    from app.sourcing import jobs, presence
+    now = [2_000_000_000]
+    clock = SimpleNamespace(time=lambda: now[0])
+    monkeypatch.setattr(jobs, 'time', clock)
+    monkeypatch.setattr(presence, 'time', clock)
+    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
+                        recovery_key=secrets.token_urlsafe(40))
+    app = create_app(settings)
+    admin = {'Authorization':'Bearer ' + settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        token = client.post('/api/v1/tokens', headers=admin, json={'name':'worker',
+            'permissions':['sourcing.worker'], 'groupIds':[group]}).json()['token']
+        worker = {'Authorization':'Bearer ' + token}
+        candidate_id = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':'123456789','groupId':group}).json()['candidateId']
+        submission = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=submission, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate_id, submission_id=submission,
+                payload_sha256='a'*64, captured_at=1, payload={'productId':'123456789',
+                    'mainImages':['https://images.example.test/main.jpg'], 'skus':[]}))
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing/jobs'
+        job = client.post(prefix, headers=admin, json={'operation':'search'}).json()
+        first_slot = str(uuid4())
+        first = client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':first_slot}).json()['job']
+        assert client.post('/api/v1/sourcing/worker/jobs/'+job['jobId']+'/result', headers=worker,
+            json={'slotId':first_slot, 'leaseId':first['leaseId'], 'status':'failed',
+                  'errorCode':'VERIFICATION_REQUIRED'}).status_code == 200
+        now[0] += 61
+        installation = str(uuid4())
+        assert client.put('/api/v1/sourcing/worker/presence', headers=worker, json={
+            'installationId':installation, 'deviceName':'test', 'appVersion':'0.1.15',
+            'accounts':[{'accountId':str(uuid4()), 'name':'test', 'sessionStatus':'valid',
+                'sessionCheckedAt':now[0], 'workStatus':'idle'}]}).status_code == 204
+        gate = Barrier(2)
+        def claim(slot):
+            gate.wait()
+            return client.post('/api/v1/sourcing/worker/claim', headers=worker,
+                               json={'slotId':slot, 'installationId':installation})
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            responses = list(pool.map(claim, [str(uuid4()), str(uuid4())]))
+        assert all(response.status_code == 200 for response in responses)
+        claimed = [response.json()['job'] for response in responses if response.json()['job'] is not None]
+        assert len(claimed) == 1 and claimed[0]['jobId'] == job['jobId'] and claimed[0]['attempts'] == 2
 
 
 def test_concurrent_sku_searches_keep_sources_separate_and_deduplicate(tmp_path, sourcing_database_url):

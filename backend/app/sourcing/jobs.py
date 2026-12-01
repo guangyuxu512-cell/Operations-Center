@@ -21,11 +21,14 @@ from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import search_image
-from app.sourcing.models import SourcingJob
+from app.sourcing.models import SourcingAgentPresence, SourcingJob
 
 router = APIRouter(prefix='/api/v1', tags=['sourcing-worker'])
 LEASE_SECONDS = 600
 MAX_ATTEMPTS = 3
+PRESENCE_SECONDS = 90
+VERIFICATION_RETRY_DELAY = 60
+VERIFICATION_ERRORS = frozenset({'VERIFICATION_REQUIRED', 'SESSION_EXPIRED'})
 
 
 class JobInput(Input):
@@ -146,6 +149,7 @@ class DetailResult(Input):
 
 class ClaimInput(Input):
     slot_id: UUID = Field(alias='slotId')
+    installation_id: UUID | None = Field(default=None, alias='installationId')
 
 
 class ResultInput(Input):
@@ -173,6 +177,11 @@ def _view(job):
     result = {'jobId':job.id, 'candidateId':job.candidate_id, 'captureVersion':job.capture_sha256,
             'operation':job.operation, 'offerId':job.offer_id, 'state':job.state,
             'result':job.result, 'errorCode':job.error_code, 'attempts':job.attempts}
+    # Existing AI callers can continue polling queued/running.  The additional
+    # field explains why this particular queued job cannot run yet.
+    if job.state == 'waiting':
+        result['state'] = 'queued'
+        result['waitingReason'] = job.error_code
     if job.source_sku_id is not None:
         result['skuId'] = job.source_sku_id
     if job.source_image_url is not None:
@@ -202,7 +211,7 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
         SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
         SourcingJob.offer_id == body.offer_id, SourcingJob.source_sku_id == body.sku_id,
         SourcingJob.source_image_url == source_image_url,
-        SourcingJob.state.in_(['queued', 'running']))
+        SourcingJob.state.in_(['queued', 'running', 'waiting']))
         .order_by(SourcingJob.created_at.desc()))
     if existing:
         return _view(existing)
@@ -232,8 +241,25 @@ def get_job(candidate_id: UUID, job_id: UUID, svc: Service,
 def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
     _worker(principal)
     now, slot = int(time.time()), str(body.slot_id)
+    # A fresh observation belongs to the specific installation making the
+    # claim.  An identity probe made before the failure is not evidence that
+    # the account has recovered from it.
+    recovered_at = None
+    if body.installation_id is not None:
+        presence = svc.session.get(SourcingAgentPresence, {
+            'worker_token_id': principal.token_id, 'installation_id': str(body.installation_id),
+        })
+        if presence is not None and now - PRESENCE_SECONDS <= presence.last_seen_at <= now + 300:
+            observations = [item.get('sessionCheckedAt') for item in presence.accounts
+                if isinstance(item, dict) and item.get('sessionStatus') == 'valid'
+                and isinstance(item.get('sessionCheckedAt'), int)
+                and not isinstance(item.get('sessionCheckedAt'), bool)
+                and item['sessionCheckedAt'] <= now]
+            if observations:
+                recovered_at = min(max(observations), presence.last_seen_at, now - VERIFICATION_RETRY_DELAY)
+    waiting_ready = and_(SourcingJob.state == 'waiting', SourcingJob.updated_at < recovered_at) if recovered_at is not None else False
     query = (select(SourcingJob, Candidate).join(Candidate, Candidate.id == SourcingJob.candidate_id)
-        .where(or_(SourcingJob.state == 'queued', and_(SourcingJob.state == 'running',
+        .where(or_(SourcingJob.state == 'queued', waiting_ready, and_(SourcingJob.state == 'running',
             or_(SourcingJob.lease_until < now, and_(SourcingJob.worker_token_id == principal.token_id,
                 SourcingJob.worker_slot == slot))))))
     if principal.groups is not None:
@@ -270,6 +296,7 @@ def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depend
             svc.commit()
             return {'job':None}
         job.state, job.worker_token_id, job.worker_slot = 'running', principal.token_id, slot
+        job.error_code = job.result_sha256 = None
         job.lease_id, job.lease_until, job.attempts, job.updated_at = str(uuid4()), now + LEASE_SECONDS, job.attempts + 1, now
         try:
             svc.session.commit()
@@ -319,12 +346,14 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
         raise DomainError(409, '货源结果与任务不一致')
     digest = hashlib.sha256(json.dumps({'status':body.status, 'result':result, 'errorCode':body.error_code},
         ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-    if job.state in ('success', 'failed'):
+    if job.state in ('success', 'failed', 'waiting'):
         if job.result_sha256 != digest:
             raise DomainError(409, '重复回传结果不一致')
         return {'acknowledged':True}
     if job.state != 'running' or job.lease_until is None or job.lease_until < now:
         raise DomainError(409, '货源任务租约已过期')
-    job.state, job.result, job.error_code, job.result_sha256, job.updated_at = body.status, result, body.error_code, digest, now
+    state = ('waiting' if body.status == 'failed' and body.error_code in VERIFICATION_ERRORS
+             and job.attempts < MAX_ATTEMPTS else body.status)
+    job.state, job.result, job.error_code, job.result_sha256, job.updated_at = state, result, body.error_code, digest, now
     svc.commit()
     return {'acknowledged':True}
