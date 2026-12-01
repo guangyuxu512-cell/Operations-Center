@@ -191,6 +191,24 @@ it('显示商品 SKU 和货源链接，读取页面不会提交采集', async ()
   wrapper.unmount()
 })
 
+it('货源和 SKU 图片及放大预览不向图片服务器发送页面来源', async () => {
+  const imageUrl = 'https://cbu01.alicdn.com/img/offer.jpg'
+  calls.workspace.mockResolvedValue({ ...view, offers: [{ ...source, platform: '1688', imageUrl }] })
+  calls.product.mockResolvedValue({ state: 'available', product: { ...product, imageUrl } })
+  const wrapper = mountPage({ embedded: true, candidateId: 'candidate-1' })
+  await flushPromises()
+
+  const offerImage = wrapper.get('.offer-card img')
+  expect(offerImage.attributes('referrerpolicy')).toBe('no-referrer')
+  expect(wrapper.get('.overview img').attributes('referrerpolicy')).toBe('no-referrer')
+  expect(wrapper.get('.sku-image img').attributes('referrerpolicy')).toBe('no-referrer')
+
+  await offerImage.trigger('click')
+  await flushPromises()
+  expect(document.querySelector<HTMLImageElement>('.n-image-preview')?.getAttribute('referrerpolicy')).toBe('no-referrer')
+  wrapper.unmount()
+})
+
 it('商品库不可用时仍可先保存货源链接', async () => {
   calls.product.mockRejectedValue(new Error('商品库暂时无法连接'))
   const wrapper = mountPage()

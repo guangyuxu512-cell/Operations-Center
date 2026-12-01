@@ -428,7 +428,7 @@ it('候选池预览图片并按需获取上架时间和差评率', async () => {
   }) })
   const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
-  expect(document.querySelector('img[src="https://example.test/product.png"]')).not.toBeNull()
+  expect(document.querySelector('img[src="https://example.test/product.png"]')?.getAttribute('referrerpolicy')).toBe('no-referrer')
   expect(wrapper.text()).toContain('未获取')
   wrapper.findComponent(DataTable).vm.$emit('update:checkedRowKeys', ['c1'])
   await flushPromises()
@@ -480,7 +480,10 @@ it('运营中心采集资料可查看 SKU 和图片，缺失 SKU 图不补主图
   expect(calls.collectionCapture).toHaveBeenCalledWith('c1')
   expect(document.body.textContent).toContain('颜色：蓝色')
   expect(document.body.textContent).toContain('无图片')
-  expect(document.querySelector('img[src="https://example.test/main.jpg"]')).not.toBeNull()
+  const image = document.querySelector<HTMLImageElement>('img[src="https://example.test/main.jpg"]')!
+  expect(image.getAttribute('referrerpolicy')).toBe('no-referrer')
+  image.click(); await flushPromises()
+  expect(document.querySelector<HTMLImageElement>('.n-image-preview')?.getAttribute('referrerpolicy')).toBe('no-referrer')
   wrapper.unmount()
 })
 

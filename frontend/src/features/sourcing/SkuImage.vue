@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { NImage } from 'naive-ui'
+import { imageRequestProps } from '@/shared/components/product-image'
 import { sourcingApi } from './api'
 
 const props = defineProps<{ candidateId: string; url: string | null; position: number | null }>()
@@ -27,7 +28,7 @@ onBeforeUnmount(() => { observer?.disconnect(); clear() })
 
 <template>
   <span ref="root" class="sku-image">
-    <NImage v-if="url || localUrl" :src="url || localUrl || ''" :width="44" :height="44" object-fit="cover" />
+    <NImage v-if="url || localUrl" :src="url || localUrl || ''" :width="44" :height="44" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
     <span v-else>—</span>
   </span>
 </template>
