@@ -662,7 +662,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         viewport="fill" show-header-when-empty empty-description="暂无获取记录" @retry="loadRuns" />
     </section>
 
-    <NModal v-model:show="sourcingDialog" preset="card" title="货源匹配" class="sourcing-modal">
+    <NModal v-model:show="sourcingDialog" preset="card" title="货源匹配" class="sourcing-modal" :close-on-esc="false">
       <SourcingPage v-if="sourcingDialog && sourcingCandidateId" :candidate-id="sourcingCandidateId" embedded
         :initial-permissions="[...permissions]" :initial-capabilities="capabilities" @candidate-update="updateSourcingCandidate" />
     </NModal>

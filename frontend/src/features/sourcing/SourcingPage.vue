@@ -376,7 +376,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
       <NFormItem label="运费（元）"><NInput v-model:value="matchForm.shipping" placeholder="未知可留空" /></NFormItem>
       <template #action><NSpace><NButton @click="matchModal = false">取消</NButton><NButton type="primary" :loading="matchSaving" :disabled="!matchForm.sourceSpec.trim() || !matchOfferId" @click="saveMatch">保存</NButton></NSpace></template>
     </NModal>
-    <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal">
+    <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal" :close-on-esc="false">
       <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="1050" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
     </NModal>
     <NModal v-model:show="priceModal" preset="dialog" title="修改销售价">

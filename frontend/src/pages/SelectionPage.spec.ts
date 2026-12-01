@@ -287,6 +287,7 @@ it('货源匹配在弹窗中更新当前行，关闭后不重新加载候选列�
   await flushPromises()
   const sourcing = wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '货源匹配')!
   expect(sourcing.props('show')).toBe(true)
+  expect(sourcing.props('closeOnEsc')).toBe(false)
   expect(document.querySelector<HTMLButtonElement>('[data-test="update-source"]')).not.toBeNull()
   document.querySelector<HTMLButtonElement>('[data-test="update-source"]')!.click()
   await flushPromises()

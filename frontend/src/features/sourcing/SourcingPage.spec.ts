@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { NConfigProvider, NDialogProvider, NMessageProvider } from 'naive-ui'
+import { NConfigProvider, NDialogProvider, NMessageProvider, NModal } from 'naive-ui'
 import { defineComponent, h, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import SourcingPage from './SourcingPage.vue'
@@ -111,6 +111,7 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   expect(document.querySelector<HTMLImageElement>('.n-image-preview')?.getAttribute('referrerpolicy')).toBe('no-referrer')
   await wrapper.findAll('button').find(button => button.text() === '备选 1')!.trigger('click')
   await flushPromises()
+  expect(wrapper.findAllComponents(NModal).find(modal => String(modal.props('title')).startsWith('SKU 备选货源'))?.props('closeOnEsc')).toBe(false)
   expect(document.body.textContent).toContain('白色两件')
   expect(document.body.textContent).toContain('91 分')
   const alternatives = [...document.querySelectorAll<HTMLImageElement>('.alternatives-modal img[alt="货源 SKU 图片"]')]
