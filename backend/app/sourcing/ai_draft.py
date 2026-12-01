@@ -172,7 +172,7 @@ def _detail(svc, candidate_id, version, offer, cache):
     return cache[offer_id]
 
 
-def _validate_choice(detail, choice, captured_sku):
+def _validate_choice(detail, choice):
     if detail is None:
         # Other platforms can be supplied by an AI or a human. Their prices
         # remain explicitly unverified rather than being attributed to 1688.
@@ -183,9 +183,6 @@ def _validate_choice(detail, choice, captured_sku):
     if source.get('spec') != choice.supplier_spec:
         raise DomainError(409, '货源规格名称与已读取的 SKU 不一致')
     if choice.selected:
-        has_image = captured_sku.get('image') or any(spec.get('image') for spec in captured_sku.get('specs', []) if isinstance(spec, dict))
-        if not has_image or not source.get('imageUrl'):
-            raise DomainError(409, 'SKU 图片不足，不能确认匹配')
         if source.get('stock') == 0:
             raise DomainError(409, '匹配的货源 SKU 当前无库存')
     if choice.unit_price is not None and (detail.get('priceSource') != 'dropship_selector'
@@ -283,7 +280,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
     for item in body.skus:
         for choice in _choices(body, item):
             detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache)
-            _validate_choice(detail, choice, original_by_id[item.sku_id])
+            _validate_choice(detail, choice)
     now = int(time.time())
     existing_offers = {offer.url:offer for offer in svc.session.scalars(
         select(SourceOffer).where(SourceOffer.candidate_id == candidate_id)).all()}

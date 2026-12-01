@@ -125,6 +125,21 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   wrapper.unmount()
 })
 
+it('多个长标题货源保留完整名称并显示 SKU 对应表', async () => {
+  const title = '不粘平底炒锅加厚带盖家用燃气电磁炉通用'.repeat(4)
+  calls.workspace.mockResolvedValue({ ...view, offers: Array.from({ length: 8 }, (_, i) => ({
+    ...source, offerId: 'offer-' + i, title: title + i, aiScore: 95,
+  })) })
+  const wrapper = mountPage({ embedded: true, candidateId: 'candidate-1' })
+  await flushPromises()
+  const links = wrapper.findAll('.offer-card__title')
+  expect(links.length).toBe(8)
+  expect(links[0].attributes('title')).toBe(title + '0')
+  expect(wrapper.text()).toContain('SKU 对应明细')
+  expect(wrapper.text()).toContain('白色两只装')
+  wrapper.unmount()
+})
+
 it('采集资料变化时不把旧草稿显示成已匹配', async () => {
   calls.aiDraft.mockResolvedValue({ captureVersion: 'a'.repeat(64), stale: true, updatedAt: 1,
     offerUrl: 'https://detail.1688.com/offer/123456789.html', ready: true, skus: [

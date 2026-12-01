@@ -325,12 +325,12 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
           <div v-for="offer in workspace.offers" :key="offer.offerId" class="offer-card">
             <NImage v-if="offer.imageUrl" :src="offer.imageUrl" :width="42" :height="42" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
             <div class="offer-card__body">
-              <a v-if="safeLink(offer.url)" :href="safeLink(offer.url) || ''" target="_blank" rel="noopener noreferrer">{{ offer.title || platformLabel(offer.platform) + '货源' }}</a>
+              <a v-if="safeLink(offer.url)" class="offer-card__title" :title="offer.title || platformLabel(offer.platform) + '货源'" :href="safeLink(offer.url) || ''" target="_blank" rel="noopener noreferrer">{{ offer.title || platformLabel(offer.platform) + '货源' }}</a>
               <span v-else>链接无效</span>
               <div class="muted">{{ platformLabel(offer.platform) }} · {{ new Set(workspace.matches.filter(match => match.offerId === offer.offerId).map(match => match.skuId)).size }} 个 SKU</div>
             </div>
             <span v-if="offer.aiScore != null" class="offer-score">AI {{ offer.aiScore }} 分</span>
-            <NSpace v-if="can('candidate.source')" size="small">
+            <NSpace v-if="can('candidate.source')" class="offer-card__actions" size="small">
               <NButton text type="primary" @click="openOffer(offer)">编辑</NButton>
               <NPopconfirm @positive-click="removeOffer(offer)"><template #trigger><NButton text type="error">删除</NButton></template>删除该链接及其 SKU 对应关系？</NPopconfirm>
             </NSpace>
@@ -400,10 +400,13 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 .overview { justify-content: flex-start; }
 .overview__actions { margin-left: auto; }
 .offers-panel { flex-shrink: 0; }
-.offer-list { display: flex; gap: var(--space-3); overflow-x: auto; padding-bottom: var(--space-1); }
-.offer-card { display: flex; min-width: 260px; align-items: center; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); }
-.offer-card__body { min-width: 0; flex: 1; overflow-wrap: anywhere; }
-.offer-score { white-space: nowrap; color: var(--color-primary); }
+.offer-list { display: flex; gap: var(--space-3); overflow-x: auto; overflow-y: hidden; padding-bottom: var(--space-1); }
+.offer-card { display: flex; flex: 0 0 350px; min-width: 0; max-width: 100%; align-items: center; gap: var(--space-3); padding: var(--space-3); border: 1px solid var(--border-subtle); border-radius: var(--radius-card); }
+.offer-card__body { min-width: 0; flex: 1 1 0; }
+.offer-card__title { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
+.offer-card__body > .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.offer-score, .offer-card__actions { flex-shrink: 0; white-space: nowrap; }
+.offer-score { color: var(--color-primary); }
 .sourcing-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-shrink: 0; }
 :global(.alternatives-modal) { display: flex; width: min(1100px, 94vw); height: min(540px, 82vh); flex-direction: column; }
 :global(.alternatives-modal > .n-card-content) { display: flex; min-height: 0; flex: 1; flex-direction: column; }
