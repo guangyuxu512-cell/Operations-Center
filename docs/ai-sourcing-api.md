@@ -87,6 +87,8 @@ AI 查看原商品和候选图片、标题及代发区间后，可以对多个�
 
 `GET /api/v1/candidates/{candidateId}/sourcing/ai-draft` 和
 `GET /api/v1/candidates/{candidateId}/sourcing` 读取同一套链接与对应关系。
+1688 对应关系中的 `supplierSkuImageUrl` 是该货源 SKU 的规格图片；选中项和备选项各自返回，
+没有可确认的图片时为 `null`。图片按货源、采集版本、SKU 和规格核对，不用商品主图代替。
 可用已有 `PATCH .../sourcing/matches/{matchId}/selection` 切换选用货源；
 `PATCH .../sourcing/skus/{skuId}/sale-price` 用
 `{"captureVersion":"<采集版本>","salePrice":"20.00"}` 修改转库前售价。

@@ -9,6 +9,7 @@ from app.selection.service import DomainError, SelectionService
 from app.sourcing.models import SourceMatch, SourceOffer, SourcingTransfer
 from app.sourcing.product_library import product
 from app.sourcing.schemas import MatchEdit, MatchInput, OfferInput
+from app.sourcing.supplier_images import supplier_sku_images
 
 
 def offer_read(row: SourceOffer):
@@ -18,7 +19,7 @@ def offer_read(row: SourceOffer):
             'createdAt': row.created_at, 'updatedAt': row.updated_at}
 
 
-def match_read(row: SourceMatch):
+def match_read(row: SourceMatch, supplier_sku_image_url=None):
     ai = row.ai_info if isinstance(row.ai_info, dict) else {}
     goods_cost = row.unit_price * row.quantity if row.unit_price is not None else None
     total_cost = goods_cost + row.shipping if goods_cost is not None and row.shipping is not None else None
@@ -28,7 +29,8 @@ def match_read(row: SourceMatch):
             'shipping': str(row.shipping) if row.shipping is not None else None, 'priceRecordedAt': row.price_recorded_at,
             'goodsCost': format(goods_cost, '.2f') if goods_cost is not None else None,
             'totalCost': format(total_cost, '.2f') if total_cost is not None else None,
-            'selected': row.selected, 'supplierSkuId': ai.get('supplierSkuId'), 'aiScore': ai.get('aiScore'),
+            'selected': row.selected, 'supplierSkuId': ai.get('supplierSkuId'),
+            'supplierSkuImageUrl': supplier_sku_image_url, 'aiScore': ai.get('aiScore'),
             'reason': ai.get('reason', ''), 'captureVersion': ai.get('captureVersion'), 'priceSource': ai.get('priceSource'),
             'createdAt': row.created_at, 'updatedAt': row.updated_at}
 
@@ -39,8 +41,9 @@ def workspace(svc: SelectionService, principal: Principal, candidate_id: str):
                                  .order_by(SourceOffer.created_at, SourceOffer.id)).all()
     matches = svc.session.scalars(select(SourceMatch).where(SourceMatch.candidate_id == candidate.id)
                                   .order_by(SourceMatch.created_at, SourceMatch.id)).all()
+    images = supplier_sku_images(svc.session, candidate.id, matches, offers) if principal.has('collection.read') else {}
     return {'candidate': svc.candidate_view(candidate, principal), 'offers': [offer_read(row) for row in offers],
-            'matches': [match_read(row) for row in matches],
+            'matches': [match_read(row, images.get(row.id)) for row in matches],
             'previousSource': {'status': candidate.source_status, 'reference': candidate.source_reference,
                                'note': candidate.source_note}}
 

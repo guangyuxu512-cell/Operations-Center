@@ -4,7 +4,7 @@ import { NImage } from 'naive-ui'
 import { imageRequestProps } from '@/shared/components/product-image'
 import { sourcingApi } from './api'
 
-const props = defineProps<{ candidateId: string; url: string | null; position: number | null }>()
+const props = defineProps<{ candidateId: string; url: string | null; position: number | null; alt?: string }>()
 const root = ref<HTMLElement | null>(null), localUrl = ref<string | null>(null)
 let observer: IntersectionObserver | null = null, generation = 0
 function clear() { generation++; if (localUrl.value) URL.revokeObjectURL(localUrl.value); localUrl.value = null }
@@ -28,7 +28,7 @@ onBeforeUnmount(() => { observer?.disconnect(); clear() })
 
 <template>
   <span ref="root" class="sku-image">
-    <NImage v-if="url || localUrl" :src="url || localUrl || ''" :width="44" :height="44" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
+    <NImage v-if="url || localUrl" :src="url || localUrl || ''" :alt="alt || 'SKU 图片'" :width="44" :height="44" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
     <span v-else>—</span>
   </span>
 </template>

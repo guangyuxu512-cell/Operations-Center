@@ -84,9 +84,11 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   const first = { ...source, aiScore: 98 }
   const match = { matchId:'match-1', offerId:'offer-1', libraryProductId:'manual:12345678', skuId:'sku-1',
     skuName:'白色两只装', sourceSpec:'白色', unitPrice:'8.50', quantity:1, shipping:null, goodsCost:'8.50',
-    totalCost:null, priceRecordedAt:1, selected:true, supplierSkuId:'source-1', aiScore:98, priceSource:'dropship_selector' }
+    totalCost:null, priceRecordedAt:1, selected:true, supplierSkuId:'source-1', aiScore:98, priceSource:'dropship_selector',
+    supplierSkuImageUrl:'https://img.alicdn.com/supplier-a.jpg' }
   calls.workspace.mockResolvedValue({ ...view, offers:[first, second], matches:[
-    match, { ...match, matchId:'match-2', offerId:'offer-2', selected:false, sourceSpec:'白色两件', aiScore:91 },
+    match, { ...match, matchId:'match-2', offerId:'offer-2', selected:false, sourceSpec:'白色两件', aiScore:91,
+      supplierSkuImageUrl:'https://img.alicdn.com/supplier-b.jpg' },
   ] })
   calls.product.mockResolvedValue({ state:'available', product:{ ...product, skus:[
     { ...product.skus[0], merchantCode:'SY123' }, product.skus[1],
@@ -101,10 +103,20 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   expect(wrapper.text()).toContain('AI 98 分')
   expect(wrapper.text()).toContain('AI 94 分')
   expect(wrapper.text()).toContain('代发 ¥8.50')
+  const selectedImage = wrapper.get('img[alt="货源 SKU 图片"]')
+  expect(selectedImage.attributes('src')).toBe('https://img.alicdn.com/supplier-a.jpg')
+  expect(selectedImage.attributes('referrerpolicy')).toBe('no-referrer')
+  await selectedImage.trigger('click')
+  await flushPromises()
+  expect(document.querySelector<HTMLImageElement>('.n-image-preview')?.getAttribute('referrerpolicy')).toBe('no-referrer')
   await wrapper.findAll('button').find(button => button.text() === '备选 1')!.trigger('click')
   await flushPromises()
   expect(document.body.textContent).toContain('白色两件')
   expect(document.body.textContent).toContain('91 分')
+  const alternatives = [...document.querySelectorAll<HTMLImageElement>('.alternatives-modal img[alt="货源 SKU 图片"]')]
+  expect(alternatives.map(image => image.getAttribute('src')).sort()).toEqual([
+    'https://img.alicdn.com/supplier-a.jpg', 'https://img.alicdn.com/supplier-b.jpg',
+  ])
   ;[...document.querySelectorAll<HTMLButtonElement>('.alternatives-modal button')]
     .find(button => button.textContent?.trim() === '选用')!.click()
   await flushPromises()

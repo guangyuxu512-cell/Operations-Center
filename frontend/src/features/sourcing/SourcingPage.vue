@@ -225,6 +225,14 @@ async function transferProduct() {
   finally { transferring.value = false }
 }
 
+function sourceSpecCell(spec: string | null | undefined, imageUrl: string | null | undefined) {
+  if (!spec && !imageUrl) return '—'
+  return h('div', { class: 'sku-cell' }, [
+    h(SkuImage, { candidateId: candidateId.value, url: imageUrl ?? null, position: null, alt: '货源 SKU 图片' }),
+    h('span', spec || '—'),
+  ])
+}
+
 const skuColumns = computed<DataTableColumns<Sku>>(() => [
   { title: '商品 SKU', key: 'name', minWidth: 200, render: row => h('div', { class: 'sku-cell' }, [
     h(SkuImage, { candidateId: candidateId.value, url: row.imageUrl, position: row.imageIndex }),
@@ -243,7 +251,11 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     return h('div', [h('div', status), ...(match?.aiScore != null ? [h('div', { class: 'muted' }, match.aiScore + ' 分')] : []),
       ...(ai?.reason ? [h('div', { class: 'muted' }, ai.reason)] : [])])
   } },
-  { title: '货源规格', key: 'spec', minWidth: 130, render: row => selectedMatch(row)?.sourceSpec || aiSkuById.value.get(row.skuId)?.supplierSpec || '—' },
+  { title: '货源规格', key: 'spec', minWidth: 180, render: row => {
+    const match = selectedMatch(row), ai = aiSkuById.value.get(row.skuId)
+    return match ? sourceSpecCell(match.sourceSpec, match.supplierSkuImageUrl)
+      : sourceSpecCell(ai?.supplierSpec, ai?.supplierSkuImageUrl)
+  } },
   { title: '货源价', key: 'unitPrice', width: 105, render: row => {
     const match = selectedMatch(row), price = match?.unitPrice ?? aiSkuById.value.get(row.skuId)?.unitPrice
     return price == null ? '—' : (match?.priceSource === 'dropship_selector' ? '代发 ¥' : '参考 ¥') + price
@@ -271,7 +283,8 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     const offer = offerById.value.get(row.offerId), link = safeLink(offer?.url)
     return offer && link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, offer.title || platformLabel(offer.platform)) : '—'
   } },
-  { title: '货源规格', key: 'sourceSpec', minWidth: 130 },
+  { title: '货源规格', key: 'sourceSpec', minWidth: 180,
+    render: row => sourceSpecCell(row.sourceSpec, row.supplierSkuImageUrl) },
   { title: 'AI 评分', key: 'aiScore', width: 90, render: row => row.aiScore == null ? '—' : row.aiScore + ' 分' },
   { title: '采购费用', key: 'price', width: 190, render: row => h('div', [
     h('div', row.unitPrice == null ? '单价未知' : `¥${row.unitPrice} × ${row.quantity} = ¥${row.goodsCost}`),
