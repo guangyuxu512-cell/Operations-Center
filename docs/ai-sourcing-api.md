@@ -51,9 +51,10 @@ AI 可先用 `GET /api/v1/candidates/{candidateId}/capture` 读取采集资料�
 
 使用返回的 `jobId` 轮询 `GET /api/v1/candidates/{candidateId}/sourcing/jobs/{jobId}`。
 当 `state` 为 `queued` 且返回 `waitingReason: "VERIFICATION_REQUIRED"` 或
-`"SESSION_EXPIRED"` 时，任务正在等待相应账号恢复；继续查询原 `jobId`，不要新建重复任务。
+`"SESSION_EXPIRED"` 或 `"NO_AVAILABLE_ACCOUNT"` 时，任务正在等待可用账号；继续查询原 `jobId`，不要新建重复任务。
 1688 采集程序 0.1.15 起，会在本机账号重新确认后尝试领取原任务；单任务总执行次数最多 3 次，
-仍未恢复时返回 `failed` 和原错误码。旧版采集程序不能自动领取此类等待任务；部署前已经失败的任务
+仍未恢复时返回 `failed` 和原错误码。没有可用账号而未执行平台请求，不消耗平台执行次数。
+旧版采集程序不能自动领取此类等待任务；部署前已经失败的任务
 也不会自动重跑。页面超时、网络错误和其他业务错误不视作会话失效。
 一次图搜最多返回 10 条；这个数字不是候选货源总数的限制。成功结果的每个 `offer` 中，
 `monthlyDropshipText` 和 `sevenDayDropshipText` 分别是 1688 显示的月代发和 7 天代发原文，

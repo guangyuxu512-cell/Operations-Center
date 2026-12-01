@@ -11,7 +11,7 @@ from app.sourcing.models import SourcingJob
 from test_sourcing import candidate, setup_app
 
 
-@pytest.mark.parametrize('failure', ['VERIFICATION_REQUIRED', 'SESSION_EXPIRED'])
+@pytest.mark.parametrize('failure', ['VERIFICATION_REQUIRED', 'SESSION_EXPIRED', 'NO_AVAILABLE_ACCOUNT'])
 def test_verification_waits_for_fresh_local_session_and_resumes_same_job(tmp_path, monkeypatch, failure):
     from app.sourcing import jobs, presence
     now = [2_000_000_000]
@@ -43,7 +43,8 @@ def test_verification_waits_for_fresh_local_session_and_resumes_same_job(tmp_pat
         assert client.post(report_url, headers=worker, json=report).json() == {'acknowledged':True}
         assert client.post(report_url, headers=worker, json=report).json() == {'acknowledged':True}
         waiting = client.get(prefix+'/'+job['jobId'], headers=admin).json()
-        assert waiting['state'] == 'queued' and waiting['waitingReason'] == failure and waiting['attempts'] == 1
+        expected_attempts = 0 if failure == 'NO_AVAILABLE_ACCOUNT' else 1
+        assert waiting['state'] == 'queued' and waiting['waitingReason'] == failure and waiting['attempts'] == expected_attempts
         assert client.post(prefix, headers=admin, json=request).json()['jobId'] == job['jobId']
         assert client.post(claim_url, headers=worker, json={'slotId':slot}).json()['job'] is None
 
@@ -78,7 +79,7 @@ def test_verification_waits_for_fresh_local_session_and_resumes_same_job(tmp_pat
         body['accounts'][0]['sessionCheckedAt'] = now[0]
         assert client.put(presence_url, headers=worker, json=body).status_code == 204
         resumed = client.post(claim_url, headers=worker, json=claim).json()['job']
-        assert resumed['jobId'] == job['jobId'] and resumed['attempts'] == 2
+        assert resumed['jobId'] == job['jobId'] and resumed['attempts'] == expected_attempts + 1
         assert resumed['leaseId'] != claimed['leaseId'] and resumed['errorCode'] is None
         assert client.post(report_url, headers=worker, json=report).status_code == 404
         if failure == 'SESSION_EXPIRED':

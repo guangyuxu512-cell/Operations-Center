@@ -29,6 +29,7 @@ MAX_ATTEMPTS = 3
 PRESENCE_SECONDS = 90
 VERIFICATION_RETRY_DELAY = 60
 VERIFICATION_ERRORS = frozenset({'VERIFICATION_REQUIRED', 'SESSION_EXPIRED'})
+WAITABLE_ERRORS = VERIFICATION_ERRORS | {'NO_AVAILABLE_ACCOUNT'}
 
 
 class JobInput(Input):
@@ -352,8 +353,12 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
         return {'acknowledged':True}
     if job.state != 'running' or job.lease_until is None or job.lease_until < now:
         raise DomainError(409, '货源任务租约已过期')
-    state = ('waiting' if body.status == 'failed' and body.error_code in VERIFICATION_ERRORS
-             and job.attempts < MAX_ATTEMPTS else body.status)
+    no_account = body.status == 'failed' and body.error_code == 'NO_AVAILABLE_ACCOUNT'
+    state = ('waiting' if body.status == 'failed' and body.error_code in WAITABLE_ERRORS
+             and (no_account or job.attempts < MAX_ATTEMPTS) else body.status)
+    if no_account:
+        # The worker never reached the platform, so do not consume a platform attempt.
+        job.attempts = max(0, job.attempts - 1)
     job.state, job.result, job.error_code, job.result_sha256, job.updated_at = state, result, body.error_code, digest, now
     svc.commit()
     return {'acknowledged':True}
