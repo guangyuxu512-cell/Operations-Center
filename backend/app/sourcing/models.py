@@ -73,6 +73,8 @@ class SourcingJob(Base):
     capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     operation: Mapped[str] = mapped_column(String(16), nullable=False)
     offer_id: Mapped[str | None] = mapped_column(String(30))
+    source_sku_id: Mapped[str | None] = mapped_column(String(200))
+    source_image_url: Mapped[str | None] = mapped_column(String(4096))
     state: Mapped[str] = mapped_column(String(16), nullable=False)
     worker_token_id: Mapped[str | None] = mapped_column(String(32))
     worker_slot: Mapped[str | None] = mapped_column(String(36))

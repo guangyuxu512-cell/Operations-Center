@@ -92,6 +92,58 @@ def test_concurrent_account_slots_do_not_claim_the_same_job(tmp_path, sourcing_d
         assert claimed and len(set(claimed)) == 1
 
 
+def test_concurrent_sku_searches_keep_sources_separate_and_deduplicate(tmp_path, sourcing_database_url):
+    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
+                        recovery_key=secrets.token_urlsafe(40))
+    app = create_app(settings)
+    admin = {'Authorization':'Bearer ' + settings.admin_token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        worker_token = client.post('/api/v1/tokens', headers=admin, json={'name':'test-worker',
+            'permissions':['sourcing.worker'], 'groupIds':[group]}).json()['token']
+        worker = {'Authorization':'Bearer ' + worker_token}
+        product_id = '5' + str(uuid4().int)[:18]
+        candidate = client.post('/api/v1/candidates', headers=admin,
+            json={'productId':product_id,'groupId':group}).json()['candidateId']
+        submission_id = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=submission_id, candidate_id=candidate, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate, submission_id=submission_id,
+                payload_sha256='a'*64, captured_at=1, payload={'productId':product_id,
+                    'mainImages':['https://images.example.test/main.jpg','https://images.example.test/main-2.jpg'], 'skus':[
+                        {'skuId':'red','image':'https://images.example.test/red.jpg','specs':[{'value':'红'}]},
+                        {'skuId':'blue','image':'https://images.example.test/blue.jpg','specs':[{'value':'蓝'}]},
+                    ]}))
+        endpoint = f'/api/v1/candidates/{candidate}/sourcing/jobs'
+        inputs = [{'skuId':'red'}]*3 + [{'skuId':'blue'}]*3 + [{},
+            {'imageUrl':'https://images.example.test/main-2.jpg'}, {'imageUrl':'https://images.example.test/main-2.jpg'}]
+        gate = Barrier(len(inputs))
+        def submit(choice):
+            gate.wait()
+            return client.post(endpoint, headers=admin, json={'operation':'search', **choice})
+        with ThreadPoolExecutor(max_workers=len(inputs)) as pool:
+            created = list(pool.map(submit, inputs))
+        assert all(response.status_code == 202 for response in created)
+        job_ids = [response.json()['jobId'] for response in created]
+        assert len(set(job_ids[:3])) == 1 and len(set(job_ids[3:6])) == 1
+        assert job_ids[7] == job_ids[8]
+        assert len({job_ids[0],job_ids[3],job_ids[6],job_ids[7]}) == 4
+
+        gate = Barrier(4)
+        def claim(_):
+            gate.wait()
+            return client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':str(uuid4())})
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(claim, range(4)))
+        assert all(response.status_code == 200 for response in results)
+        claims = [response.json()['job'] for response in results]
+        assert {row['jobId'] for row in claims} == {job_ids[0],job_ids[3],job_ids[6],job_ids[7]}
+        paths = {job_ids[0]:'red.jpg', job_ids[3]:'blue.jpg', job_ids[6]:'main.jpg', job_ids[7]:'main-2.jpg'}
+        assert all(row['imageUrl'].endswith('/'+paths[row['jobId']]) for row in claims)
+
+
 def test_concurrent_transfers_write_one_product(tmp_path, sourcing_database_url):
     database_url = sourcing_database_url
     token_file = tmp_path / 'product-write.token'

@@ -32,6 +32,23 @@
 {"operation":"search"}
 ```
 
+AI 可先用 `GET /api/v1/candidates/{candidateId}/capture` 读取采集资料，再通过 `imageUrl` 指定任意一张已采集的主图、详情图或 SKU 图片：
+
+```json
+{"operation":"search","imageUrl":"<采集资料里的图片地址>"}
+```
+
+也可以使用原商品 `product.skus[].skuId` 指定对应 SKU：
+
+```json
+{"operation":"search","skuId":"<采集商品的SKU ID>"}
+```
+
+指定的 SKU 必须属于当前商品且已采集到图片；一个 SKU 有多张不同图片时，同时传 `skuId` 和所选 `imageUrl`。
+指定的图片必须属于当前商品的采集资料，并且传入 SKU 时必须属于该 SKU；找不到 SKU 返回 404，缺图、图片不匹配或多图未指定时返回 409，不会自动改用其他图片。
+不同图片或不同 SKU 的搜索任务分别排队，完全相同的在途请求复用同一任务；回执会包含指定的 `skuId` 和 `imageUrl`。
+1688 采集程序 0.1.13 起，所有选中的图片均使用全图搜索，不裁剪为自动识别主体。旧调用不传图片时仍使用第一张主图，已有任务不受影响。
+
 使用返回的 `jobId` 轮询 `GET /api/v1/candidates/{candidateId}/sourcing/jobs/{jobId}`。
 一次图搜最多返回 10 条；这个数字不是候选货源总数的限制。成功结果的每个 `offer` 中，
 `monthlyDropshipText` 和 `sevenDayDropshipText` 分别是 1688 显示的月代发和 7 天代发原文，

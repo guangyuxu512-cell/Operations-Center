@@ -17,8 +17,10 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
 from app.selection.models import Candidate, CapturedProduct
+from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.schemas import Input
 from app.selection.service import DomainError
+from app.sourcing.captured_product import search_image
 from app.sourcing.models import SourcingJob
 
 router = APIRouter(prefix='/api/v1', tags=['sourcing-worker'])
@@ -30,6 +32,10 @@ class JobInput(Input):
     operation: Literal['search', 'detail']
     offer_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^\d{5,30}$', alias='offerId')]
     offer_url: Annotated[StrictStr | None, Field(default=None, max_length=4096, alias='offerUrl')]
+    sku_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=200, alias='skuId')]
+    image_url: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=4096, alias='imageUrl')]
+
+    _image = field_validator('image_url')(validate_image_url)
 
     @model_validator(mode='after')
     def operation_matches_offer(self):
@@ -49,6 +55,8 @@ class JobInput(Input):
         self.offer_id = self.offer_id or url_id
         if (self.operation == 'detail') != (self.offer_id is not None):
             raise ValueError('货源详情需要商品 ID 或链接')
+        if self.operation != 'search' and (self.sku_id is not None or self.image_url is not None):
+            raise ValueError('指定采集图片仅用于图搜')
         return self
 
 
@@ -162,9 +170,14 @@ def _worker(principal):
 
 
 def _view(job):
-    return {'jobId':job.id, 'candidateId':job.candidate_id, 'captureVersion':job.capture_sha256,
+    result = {'jobId':job.id, 'candidateId':job.candidate_id, 'captureVersion':job.capture_sha256,
             'operation':job.operation, 'offerId':job.offer_id, 'state':job.state,
             'result':job.result, 'errorCode':job.error_code, 'attempts':job.attempts}
+    if job.source_sku_id is not None:
+        result['skuId'] = job.source_sku_id
+    if job.source_image_url is not None:
+        result['imageUrl'] = job.source_image_url
+    return result
 
 
 @router.post('/candidates/{candidate_id}/sourcing/jobs', status_code=202)
@@ -176,18 +189,28 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
     capture = svc.session.get(CapturedProduct, candidate.id)
     if capture is None:
         raise DomainError(409, '请先采集商品到运营中心')
-    images = capture.payload.get('mainImages') if isinstance(capture.payload, dict) else None
-    if not isinstance(images, list) or not images or not isinstance(images[0], str):
-        raise DomainError(409, '采集商品缺少主图')
+    source_image_url = None
+    if body.operation == 'search':
+        selected_image = search_image(svc.session, candidate, body.sku_id, body.image_url)
+        if body.sku_id is not None or body.image_url is not None:
+            source_image_url = selected_image
+    else:
+        images = capture.payload.get('mainImages') if isinstance(capture.payload, dict) else None
+        if not isinstance(images, list) or not images or not isinstance(images[0], str):
+            raise DomainError(409, '采集商品缺少主图')
     existing = svc.session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
         SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
-        SourcingJob.offer_id == body.offer_id, SourcingJob.state.in_(['queued', 'running']))
+        SourcingJob.offer_id == body.offer_id, SourcingJob.source_sku_id == body.sku_id,
+        SourcingJob.source_image_url == source_image_url,
+        SourcingJob.state.in_(['queued', 'running']))
         .order_by(SourcingJob.created_at.desc()))
     if existing:
         return _view(existing)
     now = int(time.time())
     job = SourcingJob(id=str(uuid4()), candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
-        operation=body.operation, offer_id=body.offer_id, state='queued', attempts=0, created_at=now, updated_at=now)
+        operation=body.operation, offer_id=body.offer_id, source_sku_id=body.sku_id,
+        source_image_url=source_image_url,
+        state='queued', attempts=0, created_at=now, updated_at=now)
     svc.session.add(job)
     svc.commit()
     return _view(job)
@@ -258,9 +281,20 @@ def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depend
         job.state, job.error_code, job.updated_at = 'failed', 'CAPTURE_CHANGED', now
         svc.commit()
         return {'job':None}
+    image = None
+    if job.operation == 'search':
+        if job.source_sku_id is None and job.source_image_url is None:
+            image = capture.payload['mainImages'][0]
+        else:
+            candidate = svc.session.get(Candidate, job.candidate_id)
+            try:
+                image = search_image(svc.session, candidate, job.source_sku_id, job.source_image_url)
+            except DomainError:
+                job.state, job.error_code, job.updated_at = 'failed', 'SOURCE_IMAGE_UNAVAILABLE', now
+                svc.commit()
+                return {'job':None}
     data = _view(job)
-    data.update({'leaseId':job.lease_id, 'leaseUntil':job.lease_until,
-                 'imageUrl':capture.payload['mainImages'][0] if job.operation == 'search' else None})
+    data.update({'leaseId':job.lease_id, 'leaseUntil':job.lease_until, 'imageUrl':image})
     return {'job':data}
 
 

@@ -3,6 +3,7 @@ import json
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
+import pytest
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
 from app.sourcing.models import SourcingJob
@@ -112,3 +113,110 @@ def test_detail_accepts_independent_1688_offer_without_search(tmp_path):
             assert client.post(prefix, headers=admin, json=invalid).status_code == 422
         assert client.post(prefix, json={'operation':'detail', 'offerId':'987654321'}).status_code == 401
         assert not calls
+
+
+def test_search_can_target_each_captured_sku_without_changing_main_search(tmp_path):
+    app, admin, calls = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, group = candidate(client, admin)
+        submission_id = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=submission_id, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate_id, submission_id=submission_id,
+                payload_sha256='a'*64, captured_at=1, payload={'productId':'123456789',
+                    'title':'测试商品', 'mainImages':['https://images.example.test/main.jpg', 'https://images.example.test/main-2.jpg'],
+                    'detailImages':['https://images.example.test/detail.jpg'], 'skus':[
+                        {'skuId':'red', 'image':'https://images.example.test/red.jpg', 'specs':[{'value':'红色'}]},
+                        {'skuId':'blue', 'specs':[{'value':'蓝色','image':'https://images.example.test/blue.jpg'}]},
+                        {'skuId':'', 'image':'https://images.example.test/green.jpg', 'specs':[{'value':'绿色'}]},
+                        {'skuId':'no-image', 'specs':[{'value':'无图'}]},
+                        {'skuId':'multi', 'image':'https://images.example.test/multi.jpg',
+                         'specs':[{'value':'多图','image':'https://images.example.test/multi-2.jpg'}]},
+                    ]}))
+        captured = client.get(f'/api/v1/candidates/{candidate_id}/capture', headers=admin).json()['product']
+        generated_id = captured['skus'][2]['skuId']
+        assert generated_id.startswith('local-')
+        token = client.post('/api/v1/tokens', headers=admin, json={'name':'1688 worker',
+            'permissions':['sourcing.worker'], 'groupIds':[group]}).json()['token']
+        worker = {'Authorization':'Bearer ' + token}
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing/jobs'
+        requests = [
+            {'operation':'search'},
+            {'operation':'search','imageUrl':'https://images.example.test/main-2.jpg'},
+            {'operation':'search','imageUrl':'https://images.example.test/detail.jpg'},
+            *[{'operation':'search','skuId':sku} for sku in ('red','blue',generated_id)],
+            {'operation':'search','skuId':'multi','imageUrl':'https://images.example.test/multi-2.jpg'},
+            {'operation':'search','imageUrl':'https://images.example.test/red.jpg'},
+        ]
+        jobs = [client.post(prefix, headers=admin, json=body) for body in requests]
+        assert all(response.status_code == 202 for response in jobs)
+        ids = [response.json()['jobId'] for response in jobs]
+        assert len(set(ids)) == len(requests)
+        assert 'skuId' not in jobs[0].json()
+        assert client.post(prefix, headers=admin, json=requests[1]).json()['jobId'] == ids[1]
+        assert client.post(prefix, headers=admin, json=requests[3]).json()['jobId'] == ids[3]
+        assert client.post(prefix, headers=admin, json={'operation':'search','skuId':'unknown'}).status_code == 404
+        missing = client.post(prefix, headers=admin, json={'operation':'search','skuId':'no-image'})
+        assert missing.status_code == 409 and '没有采集到图片' in missing.json()['detail']
+        ambiguous = client.post(prefix, headers=admin, json={'operation':'search','skuId':'multi'})
+        assert ambiguous.status_code == 409 and '多张图片' in ambiguous.json()['detail']
+        assert client.post(prefix, headers=admin, json={'operation':'search','skuId':'red',
+            'imageUrl':'https://images.example.test/blue.jpg'}).status_code == 409
+        assert client.post(prefix, headers=admin, json={'operation':'search',
+            'imageUrl':'https://images.example.test/not-captured.jpg'}).status_code == 409
+        assert client.post(prefix, headers=admin, json={'operation':'search',
+            'imageUrl':'http://images.example.test/red.jpg'}).status_code == 422
+        assert client.post(prefix, headers=admin, json={'operation':'search','skuId':''}).status_code == 422
+        assert client.post(prefix, headers=admin, json={'operation':'detail','offerId':'123456789','skuId':'red'}).status_code == 422
+        assert client.post(prefix, headers=admin, json={'operation':'detail','offerId':'123456789',
+            'imageUrl':'https://images.example.test/red.jpg'}).status_code == 422
+
+        expected = dict(zip(ids, ['main.jpg','main-2.jpg','detail.jpg','red.jpg','blue.jpg','green.jpg','multi-2.jpg','red.jpg']))
+        claims = []
+        for _ in requests:
+            slot = str(uuid4())
+            claimed = client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':slot}).json()['job']
+            assert claimed['imageUrl'].endswith('/' + expected[claimed['jobId']])
+            claims.append((slot, claimed))
+        assert {claim['jobId'] for _, claim in claims} == set(ids)
+        assert client.post(prefix, headers=admin, json=requests[3]).json()['jobId'] == ids[3]
+        for slot, claimed in claims:
+            body = {'slotId':slot, 'leaseId':claimed['leaseId'], 'status':'success', 'result':{'offers':[]}}
+            assert client.post('/api/v1/sourcing/worker/jobs/'+claimed['jobId']+'/result', headers=worker, json=body).status_code == 200
+            got = client.get(prefix+'/'+claimed['jobId'], headers=admin).json()
+            assert got['result'] == {'offers':[]} and got.get('skuId') == claimed.get('skuId')
+        assert not calls
+
+
+@pytest.mark.parametrize(('capture_changed', 'error_code'), [
+    (False, 'SOURCE_IMAGE_UNAVAILABLE'),
+    (True, 'CAPTURE_CHANGED'),
+])
+def test_missing_sku_image_at_claim_fails_without_falling_back_to_main(tmp_path, capture_changed, error_code):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, group = candidate(client, admin)
+        submission_id = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(NativeCollectionJob(id=submission_id, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            session.flush()
+            session.add(CapturedProduct(candidate_id=candidate_id, submission_id=submission_id,
+                payload_sha256='a'*64, captured_at=1, payload={'productId':'123456789',
+                    'mainImages':['https://images.example.test/main.jpg'], 'skus':[
+                        {'skuId':'red','image':'https://images.example.test/red.jpg','specs':[{'value':'红色'}]}]}))
+        token = client.post('/api/v1/tokens', headers=admin, json={'name':'1688 worker',
+            'permissions':['sourcing.worker'], 'groupIds':[group]}).json()['token']
+        worker = {'Authorization':'Bearer ' + token}
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing/jobs'
+        job = client.post(prefix, headers=admin, json={'operation':'search','skuId':'red'}).json()
+        with app.state.database.sessions.begin() as session:
+            capture = session.get(CapturedProduct, candidate_id)
+            capture.payload = {**capture.payload, 'skus':[{'skuId':'red','specs':[{'value':'红色'}]}]}
+            if capture_changed:
+                capture.payload_sha256 = 'b'*64
+        assert client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':str(uuid4())}).json()['job'] is None
+        result = client.get(prefix+'/'+job['jobId'], headers=admin).json()
+        assert result['state'] == 'failed' and result['errorCode'] == error_code
