@@ -1,8 +1,11 @@
+import hashlib
+import json
 from uuid import uuid4
 
 from fastapi.testclient import TestClient
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
+from app.sourcing.models import SourcingJob
 from test_sourcing import candidate, setup_app
 
 
@@ -38,7 +41,33 @@ def test_ai_and_independent_account_worker_exchange_search_and_detail(tmp_path):
         assert client.post(result_url, headers=worker, json=report).json()['acknowledged'] is True
         assert client.post(result_url, headers=worker, json=report).json()['acknowledged'] is True
         assert client.post(result_url, headers=worker, json={**report, 'result':{'offers':[]}}).status_code == 409
-        assert client.get(prefix+'/'+created['jobId'], headers=admin).json()['result']['offers'][0]['offerId'] == '123456789'
+        assert client.get(prefix+'/'+created['jobId'], headers=admin).json()['result'] == report['result']
+        legacy_digest = hashlib.sha256(json.dumps({'status':'success', 'result':report['result'], 'errorCode':None},
+            ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with app.state.database.session() as session:
+            assert session.get(SourcingJob, created['jobId']).result_sha256 == legacy_digest
+
+        # New ranges stay attached to their own offer; unknown values stay unknown.
+        search = client.post(prefix, headers=admin, json={'operation':'search'}).json()
+        claimed = client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':slot}).json()['job']
+        assert claimed['jobId'] == search['jobId']
+        new_report = {'slotId':slot, 'leaseId':claimed['leaseId'], 'status':'success', 'result':{'offers':[
+            {'offerId':'123456789', 'title':'A', 'imageUrl':None,
+             'monthlyDropshipText':'月代发900+', 'sevenDayDropshipText':'7天代发100内'},
+            {'offerId':'987654321', 'title':'B', 'imageUrl':None,
+             'monthlyDropshipText':'月代发100内', 'sevenDayDropshipText':'7天代发500+'},
+            {'offerId':'111111111', 'title':'C', 'imageUrl':None,
+             'monthlyDropshipText':None, 'sevenDayDropshipText':None},
+        ]}}
+        new_url = '/api/v1/sourcing/worker/jobs/'+search['jobId']+'/result'
+        bad_offer = {**new_report['result']['offers'][0], 'monthlyDropshipText':900}
+        assert client.post(new_url, headers=worker, json={**new_report, 'result':{'offers':[bad_offer]}}).status_code == 422
+        bad_offer = {**new_report['result']['offers'][0], 'unexpected':True}
+        assert client.post(new_url, headers=worker, json={**new_report, 'result':{'offers':[bad_offer]}}).status_code == 422
+        assert client.post(new_url, headers=worker, json=new_report).json()['acknowledged'] is True
+        assert client.post(new_url, headers=worker, json=new_report).json()['acknowledged'] is True
+        assert client.get(prefix+'/'+search['jobId'], headers=admin).json()['result'] == new_report['result']
+
         detail = client.post(prefix, headers=admin, json={'operation':'detail','offerId':'123456789'}).json()
         claimed = client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':slot}).json()['job']
         assert claimed['jobId'] == detail['jobId']

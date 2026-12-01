@@ -74,6 +74,8 @@ class SearchOffer(Input):
     offer_id: Annotated[StrictStr, Field(pattern=r'^\d{5,30}$', alias='offerId')]
     title: Annotated[StrictStr, Field(default='', max_length=500)]
     image_url: str | None = Field(default=None, alias='imageUrl')
+    monthly_dropship_text: Annotated[StrictStr | None, Field(default=None, max_length=64, alias='monthlyDropshipText')]
+    seven_day_dropship_text: Annotated[StrictStr | None, Field(default=None, max_length=64, alias='sevenDayDropshipText')]
     _valid_image = field_validator('image_url')(_image)
 
 
@@ -86,6 +88,19 @@ class SearchResult(Input):
         if len(ids) != len(set(ids)):
             raise ValueError('货源商品重复')
         return self
+
+
+def _search_result(value: dict) -> dict:
+    validated = SearchResult.model_validate(value)
+    result = validated.model_dump(mode='json', by_alias=True)
+    # Old workers did not send these optional fields. Keep their canonical result
+    # unchanged so a replay still matches receipts recorded before this change.
+    for offer, stored in zip(validated.offers, result['offers'], strict=True):
+        for field, alias in [('monthly_dropship_text', 'monthlyDropshipText'),
+                             ('seven_day_dropship_text', 'sevenDayDropshipText')]:
+            if field not in offer.model_fields_set:
+                stored.pop(alias, None)
+    return result
 
 
 class SupplierSku(Input):
@@ -262,8 +277,8 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
     if capture is None or capture.payload_sha256 != job.capture_sha256:
         raise DomainError(409, '采集资料已变化')
     try:
-        result = ((SearchResult if job.operation == 'search' else DetailResult).model_validate(body.result)
-                  .model_dump(mode='json', by_alias=True)) if body.status == 'success' else None
+        result = (_search_result(body.result) if job.operation == 'search' else
+                  DetailResult.model_validate(body.result).model_dump(mode='json', by_alias=True)) if body.status == 'success' else None
     except (ValidationError, TypeError, ValueError):
         raise DomainError(422, '货源结果格式无效') from None
     if job.operation == 'detail' and result is not None and result.get('offerId') != job.offer_id:
