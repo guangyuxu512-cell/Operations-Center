@@ -6,7 +6,7 @@ import SourcingPage from './SourcingPage.vue'
 
 const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), aiDraft: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
   deleteOffer: vi.fn(), addMatch: vi.fn(), editMatch: vi.fn(), selectMatch: vi.fn(), deleteMatch: vi.fn(), skuImage: vi.fn(),
-  salePrice: vi.fn(), pricing: vi.fn(), savePricing: vi.fn(), transfer: vi.fn(),
+  pricing: vi.fn(), savePricing: vi.fn(), transfer: vi.fn(),
   permissions: vi.fn(), capabilities: vi.fn(), submitCollection: vi.fn(), collectionStatus: vi.fn(), push: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { candidateId: 'candidate-1' } }),
   useRouter: () => ({ push: calls.push }) }))
@@ -15,7 +15,7 @@ vi.mock('@/api', () => ({ api: { permissions: calls.permissions, capabilities: c
 vi.mock('./api', () => ({ sourcingApi: { workspace: calls.workspace, product: calls.product, aiDraft: calls.aiDraft, addOffer: calls.addOffer,
   editOffer: calls.editOffer, deleteOffer: calls.deleteOffer, addMatch: calls.addMatch, editMatch: calls.editMatch,
   selectMatch: calls.selectMatch, deleteMatch: calls.deleteMatch, skuImage: calls.skuImage,
-  salePrice: calls.salePrice, pricing: calls.pricing, savePricing: calls.savePricing, transfer: calls.transfer } }))
+  pricing: calls.pricing, savePricing: calls.savePricing, transfer: calls.transfer } }))
 
 const source = { offerId: 'offer-1', candidateId: 'candidate-1', platform: 'pinduoduo',
   url: 'https://pdd.example.test/item', title: '拼多多货源', createdAt: 1, updatedAt: 1 }
@@ -56,6 +56,7 @@ it('在同一弹窗内切换 SKU 的定价，保留对应表和编码', async ()
     skuId, merchantCode:skuId === 'sku-1' ? 'SYCF000001' : 'SYCF000002', captureVersion:version, version:0 }))
   const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
   await flushPromises()
+  expect(wrapper.findAll('button').filter(button => button.text() === '上货价')).toHaveLength(0)
   const priceButtons = () => wrapper.findAll('button').filter(button => button.text() === '定价')
   await priceButtons()[0].trigger('click')
   await flushPromises()
@@ -241,7 +242,7 @@ it('没有采集读取权限时不请求 AI 草稿', async () => {
   wrapper.unmount()
 })
 
-it('为具体 SKU 保存货源规格，价格和数量', async () => {
+it('为具体 SKU 保存货源规格、价格和手填运费', async () => {
   const wrapper = mountPage()
   await flushPromises()
   await wrapper.findAll('button').find(button => button.text() === '对应货源')!.trigger('click')
@@ -251,12 +252,13 @@ it('为具体 SKU 保存货源规格，价格和数量', async () => {
   const set = (input: HTMLInputElement, value: string) => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })) }
   set(formInput('货源规格'), '白色两只装')
   set(formInput('货源单价'), '12.50')
+  set(formInput('运费（元）'), '3.50')
   await flushPromises()
   ;[...document.querySelectorAll<HTMLButtonElement>('.n-dialog button')].find(button => button.textContent?.trim() === '保存')!.click()
   await flushPromises()
   expect(calls.addMatch).toHaveBeenCalledWith('candidate-1', 'offer-1', {
     libraryProductId: 'manual:12345678', skuId: 'sku-1', sourceSpec: '白色两只装',
-    unitPrice: '12.50', quantity: 1, shipping: null,
+    unitPrice: '12.50', quantity: 1, shipping: '3.50',
   })
   wrapper.unmount()
 })

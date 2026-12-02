@@ -121,9 +121,6 @@ export const sourcingApi = {
   savePricing: (candidateId: string, skuId: string, data: PricingPlanInput) =>
     request<PricingPlan>(`${root(candidateId)}/skus/${encoded(skuId)}/pricing-plan`,
       { method: 'PUT', body: JSON.stringify(data) }),
-  salePrice: (candidateId: string, skuId: string, captureVersion: string, salePrice: string | null) =>
-    request<AiSourcingDraft>(`${root(candidateId)}/skus/${encoded(skuId)}/sale-price`,
-      { method: 'PATCH', body: JSON.stringify({ captureVersion, salePrice }) }),
   transfer: (candidateId: string, groupId: string | null = null) =>
     request<{ status: string; productId: string }>(`${root(candidateId)}/transfer`,
       { method: 'POST', body: JSON.stringify({ groupId }) }),
