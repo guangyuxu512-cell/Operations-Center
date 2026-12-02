@@ -2,6 +2,7 @@ from dataclasses import dataclass, field
 import os
 import re
 from pathlib import Path
+from uuid import UUID
 
 
 @dataclass(frozen=True)
@@ -19,6 +20,7 @@ class Settings:
     central_schedule_enabled: bool = False
     direct_rpa_enabled: bool = False
     native_workstation_operations_enabled: bool = False
+    native_workstation_only_devices: tuple[str, ...] = ()
     local_schedule_enabled: bool = False
     shop_interval_seconds: int = 30
     shop_interval_max_seconds: int = 60
@@ -44,6 +46,13 @@ def settings_from_environment() -> Settings:
                              if code.strip())
     if any(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', code) is None for code in permission_codes):
         raise ValueError('invalid verified Compass permission code')
+    native_devices_raw = os.environ.get('OPS_NATIVE_WORKSTATION_ONLY_DEVICES', '').strip()
+    try:
+        native_devices = tuple(str(UUID(value.strip())) for value in native_devices_raw.split(',')) if native_devices_raw else ()
+        if len(native_devices) > 500 or len(set(native_devices)) != len(native_devices):
+            raise ValueError
+    except ValueError:
+        raise ValueError('invalid native workstation device list') from None
     return Settings(
         database_url=os.environ.get("OPS_DATABASE_URL", default_database),
         state_dir=state,
@@ -58,6 +67,7 @@ def settings_from_environment() -> Settings:
         central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
         direct_rpa_enabled=os.environ.get("OPS_DIRECT_RPA_ENABLED") == "1",
         native_workstation_operations_enabled=os.environ.get("OPS_NATIVE_WORKSTATION_OPERATIONS_ENABLED") == "1",
+        native_workstation_only_devices=native_devices,
         local_schedule_enabled=os.environ.get("OPS_LOCAL_SCHEDULE_ENABLED") == "1",
         shop_interval_seconds=max(30, min(60, int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "30")))),
         shop_interval_max_seconds=60,

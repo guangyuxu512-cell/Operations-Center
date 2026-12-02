@@ -117,7 +117,12 @@ class CenterClient:
                 device_id = str(UUID(device['device_id']))
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            kinds = ('workstation', 'worker') if self.settings.native_workstation_operations_enabled else ('worker',)
+            if not self.settings.native_workstation_operations_enabled:
+                kinds = ('worker',)
+            elif device_id in self.settings.native_workstation_only_devices:
+                kinds = ('workstation',)
+            else:
+                kinds = ('workstation', 'worker')
             for kind in kinds:
                 runtime = device.get('workstation_runtime' if kind == 'workstation' else 'worker_runtime')
                 if kind == 'workstation' and not isinstance(runtime, dict):
