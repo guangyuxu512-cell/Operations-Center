@@ -104,7 +104,8 @@ class SelectionRun(Base):
     strategy_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_strategies.id", ondelete="RESTRICT"))
     strategy_version: Mapped[int | None] = mapped_column(Integer)
     conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
-    target_group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='RESTRICT'))
+    # Historical runs retain the group identity after that group is removed.
+    target_group_id: Mapped[str | None] = mapped_column(String(36))
     writeback_state: Mapped[str] = mapped_column(String(24), nullable=False, default='disabled', server_default='disabled')
     writeback_written: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
     writeback_dup: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')

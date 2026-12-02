@@ -60,11 +60,20 @@ def test_postgres_upgrade_preserves_terminal_and_existing_data(tmp_path, monkeyp
             group = db.scalar(text('SELECT id FROM ops_groups LIMIT 1'))
             db.execute(text("INSERT INTO ops_candidates(id,platform,product_id,category_path,group_id,source_status,"
                 "selected_at,updated_at) VALUES ('existing','douyin','123456789','[]',:g,'rejected',1,2)"),{'g':group})
+        command.upgrade(config,'0025_reporting_outbox')
+        with engine.begin() as db:
+            db.execute(text("INSERT INTO ops_groups(id,name,name_key,purpose,created_at) "
+                            "VALUES ('old-target','历史分组','历史分组','custom',1)"))
+            db.execute(text("INSERT INTO ops_selection_runs(id,submission_key,conditions,target_group_id,writeback_state,"
+                "state,created_at,updated_at) VALUES ('run','submission','{}','old-target','completed','succeeded',1,1)"))
         command.upgrade(config,'head')
         with engine.connect() as db:
             assert db.scalar(text("SELECT reason FROM ops_candidate_terminals WHERE product_id='123456789'")) == 'rejected'
             assert db.scalar(text("SELECT COUNT(*) FROM ops_candidates WHERE id='existing'")) == 1
             assert db.scalar(text("SELECT COUNT(*) FROM ops_reporting_group_snapshots")) == 0
+        with engine.begin() as db:
+            db.execute(text("DELETE FROM ops_groups WHERE id='old-target'"))
+            assert db.scalar(text("SELECT target_group_id FROM ops_selection_runs WHERE id='run'")) == 'old-target'
     finally:
         engine.dispose()
         with admin.begin() as db:

@@ -75,3 +75,33 @@ def test_strategy_auto_writeback_defaults_off_and_group_scope(tmp_path):
         assert client.post('/api/v1/strategies',headers=scoped,json=invalid).status_code == 422
         assert len(client.get('/api/v1/strategies',headers=scoped).json()['items']) == 1
         assert client.get('/api/v1/strategies',headers=scoped,params={'targetGroupId':source}).status_code == 404
+
+
+def test_group_deletion_protects_active_strategy_and_run_but_keeps_finished_history(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        groups = client.get('/api/v1/groups',headers=admin).json()['groups']
+        ready = next(x['groupId'] for x in groups if x['purpose']=='ready')
+        group = client.post('/api/v1/groups',headers=admin,json={'name':'临时分组','purpose':'custom'}).json()['groupId']
+        conditions = {'platformShopId':'123','industryId':'7','categoryIds':['101']}
+        strategy = client.post('/api/v1/strategies',headers=admin,json={
+            'name':'临时策略','conditions':conditions,'targetGroupId':group,'autoWriteback':True}).json()
+        blocked = client.delete('/api/v1/groups/'+group,headers=admin)
+        assert blocked.status_code == 409 and '策略' in blocked.text
+        updated = client.put('/api/v1/strategies/'+strategy['strategyId'],headers=admin,json={
+            'name':'临时策略','conditions':conditions,'targetGroupId':ready,'autoWriteback':True,
+            'expectedVersion':strategy['version']})
+        assert updated.status_code == 200
+        run_id = str(uuid4())
+        with app.state.database.sessions.begin() as session:
+            session.add(SelectionRun(id=run_id,submission_key=str(uuid4()),strategy_id=strategy['strategyId'],
+                strategy_version=1,conditions=conditions,target_group_id=group,writeback_state='pending',
+                state='queued',created_at=1,updated_at=1))
+        blocked = client.delete('/api/v1/groups/'+group,headers=admin)
+        assert blocked.status_code == 409 and '任务' in blocked.text
+        with app.state.database.sessions.begin() as session:
+            run = session.get(SelectionRun,run_id)
+            run.state,run.writeback_state = 'succeeded','completed'
+        assert client.delete('/api/v1/groups/'+group,headers=admin).status_code == 204
+        with app.state.database.sessions() as session:
+            assert session.get(SelectionRun,run_id).target_group_id == group

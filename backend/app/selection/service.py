@@ -221,10 +221,21 @@ class SelectionService:
         return {"groupId": row.id, "name": row.name, "purpose": row.purpose, "productCount": count}
 
     def delete_group(self, principal: Principal, group_id: str):
-        row = self.group(principal, group_id)
+        row = self.session.scalar(select(Group).where(Group.id == group_id).with_for_update())
+        if row is None or not accessible(principal, group_id):
+            raise DomainError(404, '分组不存在')
         count = self.session.scalar(select(func.count()).select_from(Candidate).where(Candidate.group_id == row.id))
         if count:
             raise DomainError(409, "分组内还有商品，请先移动商品")
+        assigned = self.session.scalar(select(Strategy.id).where(
+            func.coalesce(Strategy.target_group_id, READY_GROUP_ID) == row.id).limit(1))
+        if assigned:
+            raise DomainError(409, '分组仍被选品策略使用，请先调整策略')
+        active = self.session.scalar(select(SelectionRun.id).where(SelectionRun.target_group_id == row.id,
+            (SelectionRun.state.in_(('queued', 'running'))) |
+            (SelectionRun.writeback_state.in_(('pending', 'running', 'partial')))).limit(1))
+        if active:
+            raise DomainError(409, '分组仍有未完成的选品入池任务')
         self.session.delete(row)
         self.commit()
 
