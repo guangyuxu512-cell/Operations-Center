@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpace, NSplit, NTag, useMessage } from 'naive-ui'
+import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NScrollbar, NSelect, NSpace, NSplit, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 
 import { api, type Candidate, type Capabilities } from '@/api'
@@ -354,14 +354,14 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
         <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
         <div v-if="productError" class="muted">{{ productError }}</div>
         <div v-else-if="productState === 'not_found'" class="muted">暂无采集商品</div>
-        <NSplit v-else-if="pricingSku" direction="vertical" :default-size="0.35" :min="0.2" :max="0.7" style="flex: 1; min-height: 0">
+        <NSplit v-else-if="pricingSku" direction="vertical" :default-size="0.3" :min="0.18" :max="0.7" style="flex: 1; min-height: 0">
           <template #1><DataTable :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading"
             :row-key="row => (row as Sku).skuId" :scroll-x="1120" viewport="fill" style="height: 100%" empty-description="暂无 SKU" /></template>
-          <template #2><PricePlanPanel :candidate-id="candidateId" :sku-id="pricingSku.skuId" :sku-name="pricingSku.name"
+          <template #2><NScrollbar style="height: 100%" content-style="height: 100%"><PricePlanPanel :candidate-id="candidateId" :sku-id="pricingSku.skuId" :sku-name="pricingSku.name"
             :merchant-code="pricingSku.merchantCode || null" :writable="can('candidate.source')"
             :current-listing-price="aiSkuById.get(pricingSku.skuId)?.salePrice ?? null"
             :supplier-cost="selectedMatch(pricingSku)?.totalCost ?? null"
-            @close="pricingSku = null" @saved="loadAiDraft()" /></template>
+            @close="pricingSku = null" @saved="loadAiDraft()" /></NScrollbar></template>
         </NSplit>
         <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="1120" viewport="fill" empty-description="暂无 SKU" />
       </section>
@@ -432,7 +432,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 :deep(.sku-cell) { display: flex; align-items: center; gap: var(--space-2); }
 :deep(.sku-cell__body) { min-width: 0; }
 :deep(.sku-cell__clamp) { display: -webkit-box; overflow: hidden; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow-wrap: anywhere; }
-.pricing-overview { flex-shrink: 0; }
+.pricing-overview { flex-shrink: 0; padding-block: var(--space-2); }
 @media (max-width: 1000px) { .overview { flex-wrap: wrap; } }
 @media (max-width: 700px) {
   .sourcing-page { height: auto; min-height: 100%; }
