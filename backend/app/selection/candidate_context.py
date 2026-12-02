@@ -15,35 +15,40 @@ def contexts_for_items(session: Session, items: list[SelectionItem], *, source: 
         select(SelectionRun).where(SelectionRun.id.in_({item.run_id for item in items}))).all()}
     if not runs:
         return {}
-    dispatches = defaultdict(list)
+    dates = defaultdict(set)
     for row in session.scalars(select(SelectionDispatch).where(
             SelectionDispatch.run_id.in_(list(runs)), SelectionDispatch.operation == 'rank',
             SelectionDispatch.state == 'processed')).all():
-        dispatches[row.run_id].append(row)
+        request = row.request if isinstance(row.request, dict) else {}
+        begin, end = request.get('begin_date'), request.get('end_date')
+        if not isinstance(begin, str) or not isinstance(end, str):
+            continue
+        result = row.result if isinstance(row.result, dict) else {}
+        data = result.get('data') if isinstance(result.get('data'), dict) else {}
+        products = data.get('data_result') if isinstance(data.get('data_result'), list) else []
+        for product in products:
+            info = product.get('product_info') if isinstance(product, dict) else None
+            product_id = info.get('id') if isinstance(info, dict) else None
+            if isinstance(product_id, str):
+                dates[(row.run_id, product_id)].add((begin, end))
 
-    contexts = {}
-    for item in items:
-        run = runs.get(item.run_id)
-        if not run or not isinstance(run.conditions, dict):
+    valid_conditions = {}
+    for run in runs.values():
+        if not isinstance(run.conditions, dict):
             continue
         raw = dict(run.conditions)
         raw.pop('endDate', None)
         try:
-            conditions = StrategyConditions.model_validate(raw)
+            valid_conditions[run.id] = StrategyConditions.model_validate(raw)
         except ValueError:
             continue
-        scopes = set()
-        for dispatch in dispatches[item.run_id]:
-            result = dispatch.result if isinstance(dispatch.result, dict) else {}
-            data = result.get('data') if isinstance(result.get('data'), dict) else {}
-            products = data.get('data_result') if isinstance(data.get('data_result'), list) else []
-            if not any(isinstance(row, dict) and isinstance(row.get('product_info'), dict)
-                       and row['product_info'].get('id') == item.product_id for row in products):
-                continue
-            request = dispatch.request if isinstance(dispatch.request, dict) else {}
-            begin, end = request.get('begin_date'), request.get('end_date')
-            if isinstance(begin, str) and isinstance(end, str):
-                scopes.add((begin, end))
+
+    contexts = {}
+    for item in items:
+        conditions = valid_conditions.get(item.run_id)
+        if conditions is None:
+            continue
+        scopes = dates.get((item.run_id, item.product_id), set())
         actual = next(iter(scopes)) if len(scopes) == 1 else None
         contexts[item.id] = {
             'selectionRunId': item.run_id,

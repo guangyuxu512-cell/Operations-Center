@@ -103,6 +103,16 @@ def _apply(row: CollectionSubmission, value, product_id: str):
     row.error_code, row.updated_at = None, int(time.time())
 
 
+def _report_result(session, candidate, row):
+    if row.item_status not in ('saved', 'failed', 'skipped') or not row.collector_task_id:
+        return
+    from app.reporting.events import item_result
+    state = {'saved':'completed', 'failed':'failed', 'skipped':'paused'}[row.item_status]
+    item_result(session, candidate, 'collection.' + row.item_status,
+                'collection:' + row.collector_task_id + ':' + row.item_status,
+                status=state, detail={'relayMode':row.relay_mode, 'itemStatus':row.item_status})
+
+
 async def _new_task_mode(settings: Settings, browser_id, group_id, transport):
     if not settings.collector_dispatch_token:
         if browser_id or group_id:
@@ -175,6 +185,7 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
             session.commit()
         raise
     _apply(row, value, candidate.product_id)
+    _report_result(session, candidate, row)
     try:
         session.commit()
     except IntegrityError:
@@ -209,6 +220,7 @@ async def status(service: SelectionService, principal: Principal, candidate_id: 
         if row.state == 'completed':
             return _read(row)
         _apply(row, value, candidate.product_id)
+        _report_result(service.session, candidate, row)
         service.session.commit()
     return _read(row)
 

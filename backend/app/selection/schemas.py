@@ -100,6 +100,8 @@ class StrategyCreate(Input):
     name: str = Field(min_length=1, max_length=120)
     conditions: StrategyConditions
     enabled: bool = Field(default=True, strict=True)
+    target_group_id: UUID | None = Field(default=None, alias='targetGroupId')
+    auto_writeback: bool = Field(default=False, strict=True, alias='autoWriteback')
 
 
 class StrategyUpdate(StrategyCreate):

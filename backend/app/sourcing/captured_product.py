@@ -26,7 +26,7 @@ def project(session, candidate):
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     skus = payload.get('skus')
-    if not isinstance(skus, list) or not skus or len(skus) > 2000:
+    if not isinstance(skus, list) or len(skus) > 2000:
         raise DomainError(409, '采集资料缺少可用规格')
     rows, seen, gallery = [], set(), []
     for sku in skus:

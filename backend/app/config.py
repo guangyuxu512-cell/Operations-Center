@@ -17,6 +17,10 @@ class Settings:
     center_team_id: str | None = None
     public_origin: str | None = None
     selection_enabled: bool = False
+    selection_auto_writeback_enabled: bool = False
+    reporting_enabled: bool = False
+    reporting_base_url: str | None = None
+    reporting_token_file: Path | None = field(default=None, repr=False)
     central_schedule_enabled: bool = False
     direct_rpa_enabled: bool = False
     native_workstation_operations_enabled: bool = False
@@ -64,6 +68,10 @@ def settings_from_environment() -> Settings:
         center_team_id=os.environ.get("OPS_CENTER_TEAM_ID"),
         public_origin=os.environ.get("OPS_PUBLIC_ORIGIN"),
         selection_enabled=os.environ.get("OPS_SELECTION_ENABLED") == "1",
+        selection_auto_writeback_enabled=os.environ.get('OPS_SELECTION_AUTO_WRITEBACK_ENABLED') == '1',
+        reporting_enabled=os.environ.get('OPS_REPORTING_ENABLED') == '1',
+        reporting_base_url=os.environ.get('OPS_REPORTING_BASE_URL'),
+        reporting_token_file=Path(os.environ['OPS_REPORTING_TOKEN_FILE']) if os.environ.get('OPS_REPORTING_TOKEN_FILE') else None,
         central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
         direct_rpa_enabled=os.environ.get("OPS_DIRECT_RPA_ENABLED") == "1",
         native_workstation_operations_enabled=os.environ.get("OPS_NATIVE_WORKSTATION_OPERATIONS_ENABLED") == "1",

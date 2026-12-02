@@ -18,12 +18,18 @@ from app.sourcing.models import SourceMatch, SourceOffer
 from app.sourcing import pricing
 from app.sourcing.product_library import image as product_image
 from app.sourcing.supplier_images import supplier_sku_images
+from app.sourcing.sku_delete import DeleteSkus, delete_skus
 from app.selection.service import DomainError
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['sourcing'])
 lookup_router = APIRouter(prefix='/api/v1/sourcing', tags=['sourcing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
+
+
+@router.post('/skus/delete')
+def remove_local_skus(candidate_id: UUID, body: DeleteSkus, svc: Service, principal: Writer):
+    return delete_skus(svc, principal, str(candidate_id), body)
 
 
 @lookup_router.get('/products/{product_id}/skus/{merchant_code}/pricing')

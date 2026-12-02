@@ -10,7 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, Strategy, SOURCE_GROUP_ID
+from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
 from app.selection.candidate_context import contexts_for_items, legacy_contexts, possible_legacy_date_match
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
@@ -74,6 +74,7 @@ def public_image(value):
 
 def strategy_read(row: Strategy) -> dict:
     return {"strategyId": row.id, "name": row.name, "conditions": row.conditions,
+            "targetGroupId": row.target_group_id or READY_GROUP_ID, "autoWriteback": row.auto_writeback,
             "enabled": row.enabled, "version": row.version, "createdAt": row.created_at,
             "updatedAt": row.updated_at}
 
@@ -161,8 +162,11 @@ class SelectionService:
         return self.candidate_views([row], principal)[0]
 
     def selected_context(self, principal: Principal, product_id: str, run_id: str) -> dict:
-        if not principal.has('selection.read') or principal.groups is not None:
+        if not principal.has('selection.read'):
             raise DomainError(403, '需要选品结果读取权限')
+        run = self.session.get(SelectionRun, run_id)
+        if run is None or (principal.groups is not None and run.target_group_id not in principal.groups):
+            raise DomainError(404, '选品任务不存在')
         item = self.session.scalar(select(SelectionItem).where(
             SelectionItem.run_id == run_id, SelectionItem.product_id == product_id))
         if item is None:
@@ -279,6 +283,8 @@ class SelectionService:
                                            if body.selection_run_id else None),
                         selected_at=now, updated_at=now)
         self.session.add(row)
+        from app.reporting.events import item_result
+        item_result(self.session, row, 'candidate.created', 'candidate:'+row.id)
         self.commit()
         return self.candidate_view(row, principal)
 
@@ -291,6 +297,16 @@ class SelectionService:
 
     def delete_candidate(self, principal: Principal, candidate_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
+        from app.sourcing.models import SourcingTransfer
+        transfer = self.session.scalar(select(SourcingTransfer).where(
+            SourcingTransfer.candidate_id == candidate_id).with_for_update())
+        if transfer is not None and not transfer.product_id:
+            raise DomainError(409, '商品正在转入商品库，暂不能删除')
+        group = self.session.get(Group, row.group_id)
+        if (transfer is not None and transfer.product_id) or row.source_status == 'rejected' or (group is not None and group.name in ('已淘汰', '无货源')):
+            from app.selection.writeback import mark_terminal
+            reason = 'transferred' if transfer is not None and transfer.product_id else ('rejected' if row.source_status == 'rejected' else 'discarded')
+            mark_terminal(self.session, row.platform, row.product_id, reason)
         native = self.session.scalar(select(NativeCollectionJob).where(
             NativeCollectionJob.candidate_id == row.id).with_for_update())
         if native is not None:
@@ -312,6 +328,11 @@ class SelectionService:
 
     def decide_source(self, principal: Principal, candidate_id: str, body: SourceDecision):
         row = self.candidate(principal, candidate_id, lock=True)
+        from app.selection.writeback import clear_reversible_terminal, mark_terminal
+        if body.status == 'rejected':
+            mark_terminal(self.session, row.platform, row.product_id, 'rejected')
+        elif row.source_status == 'rejected':
+            clear_reversible_terminal(self.session, row.platform, row.product_id)
         row.source_status = body.status
         row.source_reference = body.reference
         row.source_note = body.note
@@ -322,6 +343,12 @@ class SelectionService:
     def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
         target = self.group(principal, group_id)
+        old = self.session.get(Group, row.group_id)
+        from app.selection.writeback import clear_reversible_terminal, mark_terminal
+        if target.name in ('已淘汰', '无货源'):
+            mark_terminal(self.session, row.platform, row.product_id, 'no_source' if target.name == '无货源' else 'discarded')
+        elif old is not None and old.name in ('已淘汰', '无货源') and row.source_status != 'rejected':
+            clear_reversible_terminal(self.session, row.platform, row.product_id)
         row.group_id = target.id
         row.updated_at = int(clock.time())
         self.commit()
@@ -332,29 +359,49 @@ class SelectionService:
         if principal.groups is not None:
             raise DomainError(403, "限定分组的 Token 暂不能管理策略")
 
-    def strategies(self, principal: Principal):
-        self.allow_strategies(principal)
-        return [strategy_read(row) for row in self.repo.strategies()]
+    def strategies(self, principal: Principal, target_group_id=None):
+        if target_group_id is not None:
+            self.group(principal, target_group_id)
+        return [strategy_read(row) for row in self.repo.strategies()
+                if accessible(principal, row.target_group_id or READY_GROUP_ID)
+                and (target_group_id is None or (row.target_group_id or READY_GROUP_ID) == target_group_id)]
+
+    def strategy(self, principal: Principal, strategy_id: str, *, lock=False):
+        query = select(Strategy).where(Strategy.id == strategy_id)
+        row = self.session.scalar(query.with_for_update() if lock else query)
+        if row is None or not accessible(principal, row.target_group_id or READY_GROUP_ID):
+            raise DomainError(404, '选品策略不存在')
+        return row
+
+    @staticmethod
+    def validate_auto_writeback(conditions, enabled):
+        if enabled and (conditions.ai_criteria or conditions.bad_comment_rate_max is not None
+                        or conditions.first_on_shelf_after is not None):
+            raise DomainError(422, '自动入池只支持已执行的筛选条件，请先移除未自动判断的条件')
 
     def create_strategy(self, principal: Principal, body: StrategyCreate):
-        self.allow_strategies(principal)
+        target = self.group(principal, str(body.target_group_id) if body.target_group_id else READY_GROUP_ID)
+        self.validate_auto_writeback(body.conditions, body.auto_writeback)
         now = int(clock.time())
         row = Strategy(id=str(uuid4()), name=body.name, name_key=name_key(body.name),
                        conditions=body.conditions.model_dump(mode="json", by_alias=True),
+                       target_group_id=target.id, auto_writeback=body.auto_writeback,
                        enabled=body.enabled, version=1, created_at=now, updated_at=now)
         self.session.add(row)
         self.commit()
         return strategy_read(row)
 
     def update_strategy(self, principal: Principal, strategy_id: str, body: StrategyUpdate):
-        self.allow_strategies(principal)
-        row = self.session.scalar(select(Strategy).where(Strategy.id == strategy_id).with_for_update())
-        if row is None:
-            raise DomainError(404, "选品策略不存在")
+        row = self.strategy(principal, strategy_id, lock=True)
         if row.version != body.expected_version:
             raise DomainError(409, "策略已更新，请刷新后重试")
+        target_id = (str(body.target_group_id) if body.target_group_id else READY_GROUP_ID) if 'target_group_id' in body.model_fields_set else (row.target_group_id or READY_GROUP_ID)
+        target = self.group(principal, target_id)
+        auto = body.auto_writeback if 'auto_writeback' in body.model_fields_set else row.auto_writeback
+        self.validate_auto_writeback(body.conditions, auto)
         row.name, row.name_key = body.name, name_key(body.name)
         row.conditions = body.conditions.model_dump(mode="json", by_alias=True)
+        row.target_group_id, row.auto_writeback = target.id, auto
         row.enabled = body.enabled
         row.version += 1
         row.updated_at = int(clock.time())

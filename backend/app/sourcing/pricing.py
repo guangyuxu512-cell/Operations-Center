@@ -152,6 +152,9 @@ def save(svc, principal, candidate_id, sku_id, body):
     current.stages = [{'id': stage.id, 'name': stage.name, 'gift': _amount(stage.gift)} for stage in body.stages]
     current.version += 1
     current.updated_at = now
+    svc.session.flush()
+    from app.sourcing.ai_draft import report_ready
+    report_ready(svc, principal, candidate_id)
     svc.commit()
     return read(svc, principal, candidate_id, sku_id)
 

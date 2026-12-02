@@ -2,9 +2,9 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { NButton, NForm, NFormItem, NInput, NInputNumber, NModal, NSelect, NSpace, NSwitch, NTreeSelect, useMessage } from 'naive-ui'
 import type { TreeSelectOption } from 'naive-ui'
-import { api, type CategoryNode, type CategoryQuery, type SelectionShop, type Strategy } from '@/api'
+import { api, type CategoryNode, type CategoryQuery, type Group, type SelectionShop, type Strategy } from '@/api'
 
-const props = defineProps<{ show: boolean; strategy: Strategy | null; canLoad: boolean; shops: SelectionShop[]; shopsLoading: boolean; shopsError: string }>()
+const props = withDefaults(defineProps<{ show: boolean; strategy: Strategy | null; canLoad: boolean; shops: SelectionShop[]; shopsLoading: boolean; shopsError: string; groups?: Group[] }>(), { groups: () => [] })
 const emit = defineEmits<{ 'update:show': [value: boolean]; saved: []; 'reload-shops': [] }>()
 const message = useMessage()
 const name = ref('')
@@ -22,6 +22,9 @@ const rankFrom = ref<number | null>(1)
 const rankTo = ref<number | null>(10)
 const firstListedOnly = ref(false)
 const enabled = ref(true)
+const autoWriteback = ref(false)
+const targetGroupId = ref<string | null>(null)
+const targetOptions = computed(() => props.groups.map(group => ({ label:group.name, value:group.groupId })))
 const aiCriteria = ref('')
 const saving = ref(false)
 let generation = 0
@@ -116,12 +119,17 @@ watch(() => props.show, show => {
   rankTo.value = typeof c.rankTo === 'number' ? c.rankTo : 10
   firstListedOnly.value = c.firstListedOnly === true
   enabled.value = props.strategy?.enabled ?? true
+  autoWriteback.value = props.strategy?.autoWriteback ?? false
+  targetGroupId.value = props.strategy?.targetGroupId ?? props.groups.find(group => group.purpose === 'ready')?.groupId ?? null
   aiCriteria.value = typeof c.aiCriteria === 'string' ? c.aiCriteria : ''
   if (!props.shopsLoading && selectedShopAvailable.value) void loadCategories()
 }, { immediate: true })
 watch([() => props.shops, () => props.shopsLoading, () => props.canLoad], () => {
   if (props.show && !props.shopsLoading && selectedShopId.value && selectedShopAvailable.value
       && lastCategoryShop !== selectedShopId.value) void loadCategories()
+})
+watch(() => props.groups, groups => {
+  if (props.show && !targetGroupId.value) targetGroupId.value = groups.find(group => group.purpose === 'ready')?.groupId ?? null
 })
 onBeforeUnmount(() => { generation++ })
 
@@ -132,6 +140,7 @@ async function save() {
     return
   }
   if (rankFrom.value > rankTo.value) { message.error('排名范围无效'); return }
+  if (autoWriteback.value && !targetGroupId.value) { message.error('请选择目标分组'); return }
   if (priceMode.value === 'custom' && (!/^\d{1,10}(\.\d{1,2})?$/.test(priceAbove.value)
       || !/^\d{1,10}(\.\d{1,2})?$/.test(priceBelow.value) || Number(priceAbove.value) > Number(priceBelow.value))) {
     message.error('价格范围无效'); return
@@ -144,8 +153,8 @@ async function save() {
     aiCriteria: aiCriteria.value.trim() || null }
   saving.value = true
   try {
-    if (props.strategy) await api.updateStrategy(props.strategy, name.value.trim(), conditions, enabled.value)
-    else await api.createStrategy(name.value.trim(), conditions, enabled.value)
+    if (props.strategy) await api.updateStrategy(props.strategy, name.value.trim(), conditions, enabled.value, targetGroupId.value, autoWriteback.value)
+    else await api.createStrategy(name.value.trim(), conditions, enabled.value, targetGroupId.value, autoWriteback.value)
     message.success('已保存')
     emit('update:show', false)
     emit('saved')
@@ -188,6 +197,10 @@ async function save() {
       <div class="form-pair">
         <NFormItem label="首次上榜"><NSwitch v-model:value="firstListedOnly" /></NFormItem>
         <NFormItem label="启用"><NSwitch v-model:value="enabled" /></NFormItem>
+      </div>
+      <div class="form-pair">
+        <NFormItem label="目标分组"><NSelect v-model:value="targetGroupId" :options="targetOptions" placeholder="待采集" /></NFormItem>
+        <NFormItem label="自动入池"><NSwitch v-model:value="autoWriteback" /></NFormItem>
       </div>
       <NFormItem label="AI 判断条件"><NInput v-model:value="aiCriteria" type="textarea" maxlength="2000" /></NFormItem>
     </NForm>

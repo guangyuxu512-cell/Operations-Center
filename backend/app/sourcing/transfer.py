@@ -233,5 +233,10 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
         raise DomainError(503, '商品库连接中断，可安全重试') from None
     pending = svc.session.scalar(select(SourcingTransfer).where(SourcingTransfer.candidate_id == candidate.id).with_for_update())
     pending.product_id, pending.updated_at = product_id, int(time.time())
+    from app.selection.writeback import mark_terminal
+    mark_terminal(svc.session, candidate.platform, candidate.product_id, 'transferred')
+    from app.reporting.events import item_result
+    item_result(svc.session, candidate, 'product.transferred', 'transfer:'+candidate.id,
+                detail={'productLibraryId':product_id})
     svc.commit()
     return {'status':'completed', 'productId':product_id}

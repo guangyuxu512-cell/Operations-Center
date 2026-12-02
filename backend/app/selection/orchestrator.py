@@ -72,6 +72,20 @@ def _category_names(raw, prefix=(), output=None):
 
 def _fail(run, code):
     run.state, run.error_code, run.updated_at = 'failed', code, int(time.time())
+    if run.writeback_state in ('pending', 'running'):
+        run.writeback_state, run.writeback_error, run.writeback_at = 'failed', 'SELECTION_FAILED', run.updated_at
+    from sqlalchemy.orm import object_session
+    from app.reporting.events import selection_status
+    selection_status(object_session(run), run)
+
+
+def _fail_rank(session, run, code):
+    if session.scalar(select(SelectionItem.id).where(SelectionItem.run_id == run.id).limit(1)):
+        run.state, run.error_code, run.updated_at = 'partial', code, int(time.time())
+        from app.reporting.events import selection_status
+        selection_status(session, run)
+    else:
+        _fail(run, code)
 
 
 def _cached_categories(session, shop):
@@ -94,6 +108,8 @@ def _attach_cached_categories(session, run, shop):
         request={'operation': 'categories'}, state='success', result=cached.result,
         created_at=now, updated_at=now))
     run.state, run.error_code, run.updated_at = 'running', None, now
+    from app.reporting.events import selection_status
+    selection_status(session, run)
     session.commit()
 
 
@@ -126,6 +142,8 @@ def _advance(session, settings, run_id, shops):
                             .order_by(SelectionDispatch.created_at, SelectionDispatch.id)).all()
     if any(step.state in ACTIVE_DISPATCH_STATES and step.operation in ('categories', 'rank') for step in steps):
         run.state, run.updated_at = 'running', int(time.time())
+        from app.reporting.events import selection_status
+        selection_status(session, run)
         session.commit()
         return
     categories = [step for step in steps if step.operation == 'categories'
@@ -168,19 +186,21 @@ def _advance(session, settings, run_id, shops):
                 if step.request['page_no'] == 1 and not data['data_result'] and data['page_result']['total'] != 0:
                     raise ValueError('inconsistent empty page')
                 existing = set(session.scalars(select(SelectionItem.product_id).where(SelectionItem.run_id == run.id)).all())
+                pending_items = []
                 for record in data['data_result']:
                     info = record['product_info']
                     product_id, rank = info['id'], info.get('rank')
                     if (not isinstance(product_id, str) or type(rank) is not int or not prepared.rank_from <= rank <= prepared.rank_to
                             or prepared.first_listed_only and info.get('newly_on_ranking') is not True or product_id in existing):
                         continue
-                    session.add(SelectionItem(id=str(uuid4()), run_id=run.id, product_id=product_id, rank=rank,
+                    pending_items.append(SelectionItem(id=str(uuid4()), run_id=run.id, product_id=product_id, rank=rank,
                         rank_data=record, category_path=category_names.get(info.get('leaf_category_id')),
                         basic_state='not_requested', created_at=int(time.time())))
                     existing.add(product_id)
+                session.add_all(pending_items)
                 step.state = 'processed'
             except (KeyError, TypeError, ValueError):
-                _fail(run, 'PLATFORM_RESPONSE_INVALID')
+                _fail_rank(session, run, 'PLATFORM_RESPONSE_INVALID')
                 session.commit()
                 return
         elif step.operation == 'basic' and step.state == 'success':
@@ -218,7 +238,7 @@ def _advance(session, settings, run_id, shops):
         failures = [step for step in rank_steps if step.request.get('page_no') == page and step.state == 'failed']
         if failures:
             if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, ranking_shops):
-                _fail(run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
+                _fail_rank(session, run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
                 session.commit()
                 return
             # A different store must supply and validate its own category tree.
@@ -283,6 +303,8 @@ def _advance(session, settings, run_id, shops):
     # basic requests as a side effect of a rank run.
     if any(step.operation == 'basic' and step.state in ACTIVE_DISPATCH_STATES for step in steps):
         run.state, run.updated_at = 'running', int(time.time())
+        from app.reporting.events import selection_status
+        selection_status(session, run)
         session.commit()
         return
     items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run.id)).all()
@@ -294,6 +316,8 @@ def _advance(session, settings, run_id, shops):
             item.basic_state = 'not_requested'
     run.state = 'partial' if any(item.basic_state == 'failed' for item in items) else 'succeeded'
     run.error_code, run.updated_at = None, int(time.time())
+    from app.reporting.events import selection_status
+    selection_status(session, run)
     session.commit()
 
 
@@ -391,6 +415,9 @@ def _advance_basic(session, settings, request_id, shops):
 
 
 async def tick(app):
+    from app.selection.writeback import process_pending
+    with app.state.database.sessions() as session:
+        process_pending(session)
     center = CenterClient(app.state.settings, transport=getattr(app.state, 'center_transport', None))
     attempted = await submit_creating_dispatches(app, center)
     with app.state.database.sessions() as session:
