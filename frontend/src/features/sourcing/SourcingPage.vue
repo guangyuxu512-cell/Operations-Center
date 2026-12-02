@@ -204,19 +204,6 @@ async function refreshCollection() {
 }
 async function refreshProduct() { await Promise.all([loadProduct(), loadAiDraft()]) }
 
-const priceModal = ref(false), priceSku = ref<Sku | null>(null), priceValue = ref(''), priceSaving = ref(false)
-function openPrice(sku: Sku) {
-  priceSku.value = sku; priceValue.value = aiSkuById.value.get(sku.skuId)?.salePrice ?? ''; priceModal.value = true
-}
-async function savePrice() {
-  if (!priceSku.value || !aiDraft.value || priceSaving.value) return
-  priceSaving.value = true
-  try {
-    aiDraft.value = await sourcingApi.salePrice(candidateId.value, priceSku.value.skuId, aiDraft.value.captureVersion, money(priceValue.value))
-    priceModal.value = false; message.success('已保存')
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '保存失败') }
-  finally { priceSaving.value = false }
-}
 const transferModal = ref(false), transferring = ref(false)
 async function transferProduct() {
   if (transferring.value) return
@@ -273,13 +260,11 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     const price = aiSkuById.value.get(row.skuId)?.salePrice
     return price == null ? '—' : '上货 ¥' + price
   } },
-  { title: '操作', key: 'actions', width: 220, fixed: 'right', render: row => h(NSpace, { size: 8 }, { default: () => [
+  { title: '操作', key: 'actions', width: 170, fixed: 'right', render: row => h(NSpace, { size: 8 }, { default: () => [
     h(NButton, { text: true, type: 'primary', disabled: !skuMatches(row).length, onClick: () => showAlternatives(row) },
       { default: () => '备选 ' + skuMatches(row).filter(match => !match.selected).length }),
     can('candidate.source') ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length,
       onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
-    can('candidate.source') && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
-      disabled: !!aiDraft.value?.stale, onClick: () => openPrice(row) }, { default: () => '上货价' }) : null,
     product.value?.captureVersion && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
       onClick: () => { pricingSku.value = row } }, { default: () => '定价' }) : null,
   ] }) },
@@ -392,10 +377,6 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     </NModal>
     <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal" :close-on-esc="false">
       <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="1050" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
-    </NModal>
-    <NModal v-model:show="priceModal" preset="dialog" title="修改上货价">
-      <NFormItem :label="priceSku?.name || '商品 SKU'"><NInput v-model:value="priceValue" placeholder="上货价（元）" /></NFormItem>
-      <template #action><NSpace><NButton @click="priceModal = false">取消</NButton><NButton type="primary" :loading="priceSaving" @click="savePrice">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="transferModal" preset="dialog" title="转入商品库">
       <p>商品将转入商品库未分组。</p>

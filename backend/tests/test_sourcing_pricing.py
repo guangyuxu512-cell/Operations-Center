@@ -99,7 +99,7 @@ def test_price_validation_permissions_and_unknown_shipping(tmp_path):
         _, _, base, _ = prepared(client, admin)
         url = base + '/skus/white/pricing-plan'
         good = {'captureVersion':'a'*64, 'expectedVersion':0, 'normalPrice':'20', 'discountZhe':'5',
-                'stages':[{'id':'a','name':'阶段','gift':'20'}]}
+                'stages':[{'id':'a','name':'阶段','gift':'20'}, {'id':'b','name':'后期','gift':'5'}]}
         assert client.get(url).status_code == 401
         assert client.put(url, headers=admin, json={**good, 'discountZhe':'0'}).status_code == 422
         assert client.put(url, headers=admin, json={**good, 'stages':[{'name':'阶段','gift':'21'}]}).status_code == 422
@@ -110,6 +110,13 @@ def test_price_validation_permissions_and_unknown_shipping(tmp_path):
         assert plan['stages'][0]['grossMarginPercent'] is None
         with app.state.database.sessions.begin() as session:
             from app.sourcing.models import SourceMatch
+            selected = session.query(SourceMatch).filter_by(selected=True).one()
+            selected.quantity = 2
+            selected.shipping = Decimal('3.50')
+        with_shipping = client.get(url, headers=admin).json()
+        assert with_shipping['supplierCost'] == '23.50'
+        assert (with_shipping['stages'][1]['buyerPrice'], with_shipping['stages'][1]['grossProfit']) == ('15.00', '-8.50')
+        with app.state.database.sessions.begin() as session:
             selected = session.query(SourceMatch).filter_by(selected=True).one()
             selected.shipping = None
         read = client.get(url, headers=admin).json()
