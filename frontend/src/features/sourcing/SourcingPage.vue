@@ -266,9 +266,9 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     const shipping = selectedMatch(row)?.shipping ?? aiSkuById.value.get(row.skuId)?.shipping
     return shipping == null ? '待确认' : '¥' + shipping
   } },
-  { title: '销售价', key: 'salePrice', width: 120, render: row => {
+  { title: '上货价', key: 'salePrice', width: 120, render: row => {
     const price = aiSkuById.value.get(row.skuId)?.salePrice
-    return price == null ? '—' : '售价 ¥' + price
+    return price == null ? '—' : '上货 ¥' + price
   } },
   { title: '操作', key: 'actions', width: 260, render: row => h(NSpace, { size: 8 }, { default: () => [
     h(NButton, { text: true, type: 'primary', disabled: !skuMatches(row).length, onClick: () => showAlternatives(row) },
@@ -276,7 +276,7 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     can('candidate.source') ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length,
       onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
     can('candidate.source') && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
-      disabled: !!aiDraft.value?.stale, onClick: () => openPrice(row) }, { default: () => '售价' }) : null,
+      disabled: !!aiDraft.value?.stale, onClick: () => openPrice(row) }, { default: () => '上货价' }) : null,
     product.value?.captureVersion && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
       onClick: () => { pricingSku.value = row } }, { default: () => '定价' }) : null,
   ] }) },
@@ -391,8 +391,8 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal" :close-on-esc="false">
       <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="1050" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
     </NModal>
-    <NModal v-model:show="priceModal" preset="dialog" title="修改销售价">
-      <NFormItem :label="priceSku?.name || '商品 SKU'"><NInput v-model:value="priceValue" placeholder="销售价（元）" /></NFormItem>
+    <NModal v-model:show="priceModal" preset="dialog" title="修改上货价">
+      <NFormItem :label="priceSku?.name || '商品 SKU'"><NInput v-model:value="priceValue" placeholder="上货价（元）" /></NFormItem>
       <template #action><NSpace><NButton @click="priceModal = false">取消</NButton><NButton type="primary" :loading="priceSaving" @click="savePrice">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="transferModal" preset="dialog" title="转入商品库">

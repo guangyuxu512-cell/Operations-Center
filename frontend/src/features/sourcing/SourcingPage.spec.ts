@@ -96,7 +96,7 @@ it('在原 SKU 表中显示 AI 草稿的匹配状态和未核实价格', async (
   expect(wrapper.text()).toContain('已匹配')
   expect(wrapper.text()).toContain('白×2')
   expect(wrapper.text()).toContain('参考 ¥8.50')
-  expect(wrapper.text()).toContain('售价 ¥20.00')
+  expect(wrapper.text()).toContain('上货 ¥20.00')
   expect(wrapper.text()).toContain('未找到')
   expect(wrapper.text()).toContain('没有对应规格')
   expect(wrapper.find('a[href="https://detail.1688.com/offer/123456789.html"]').exists()).toBe(true)
