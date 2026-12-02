@@ -94,6 +94,11 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     elif instance is not None or generation is not None:
         raise HTTPException(422, '工作站实例无效')
     await _authenticate(request, device_id, token, workstation=workstation)
+    # A cut-over device must not let the old process take newly queued work.
+    # Existing attempts can still renew and deliver through their unchanged APIs.
+    if (executor is None and request.app.state.settings.native_workstation_operations_enabled
+            and str(device_id) in request.app.state.settings.native_workstation_only_devices):
+        return Response(status_code=204, headers={'Cache-Control': 'no-store'})
     task = claim_task(session, str(device_id), digest)
     session.commit()
     response.headers['Cache-Control'] = 'no-store'

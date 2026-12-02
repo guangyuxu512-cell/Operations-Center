@@ -136,6 +136,53 @@ def test_native_claim_is_opt_in_and_fenced_to_current_workstation_instance(conte
     assert client.post(url, headers={'Authorization': f'Bearer {token}', 'X-Device-ID': device}).status_code == 204
 
 
+def test_cutover_blocks_only_target_legacy_claims_and_keeps_native_claim(context):
+    client, app, device, token, task_id = _prepared(context)
+    other = str(uuid4())
+    with app.state.database.sessions.begin() as session:
+        other_task = enqueue(session, kind='selection', dispatch_id=str(uuid4()), device_id=other,
+            local_shop_id='other-local', platform_shop_id='456', request={'operation': 'categories'})
+        other_task_id = other_task.id
+    app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=True,
+                                 native_workstation_only_devices=(device,))
+    app.state.center_transport = httpx.MockTransport(lambda request: httpx.Response(
+        200, headers={'Cache-Control': 'no-store'},
+        json={'device_id': request.headers['x-device-id'], 'device_enabled': True}))
+    url = '/internal/worker/v1/direct/claim'
+    legacy = {'Authorization': f'Bearer {token}', 'X-Device-ID': device}
+    assert client.post(url, headers=legacy).status_code == 204
+    with app.state.database.sessions() as session:
+        assert session.get(RpaTask, task_id).state == 'pending'
+    other_headers = {**legacy, 'X-Device-ID': other}
+    assert client.post(url, headers=other_headers).json()['task_id'] == other_task_id
+    native = {**legacy, 'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
+              'X-Workstation-Generation': '1'}
+    assert client.post(url, headers=native).json()['task_id'] == task_id
+
+
+def test_cutover_preserves_old_lease_and_receipt_and_can_be_rolled_back(context):
+    client, app, device, token, task_id = _prepared(context)
+    headers = {'Authorization': f'Bearer {token}', 'X-Device-ID': device}
+    url = '/internal/worker/v1/direct/claim'
+    first = client.post(url, headers=headers).json()
+    app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=True,
+                                 native_workstation_only_devices=(device,))
+    attempt = {**headers, 'X-Operations-Attempt': str(first['direct_attempt'])}
+    assert client.post(f'/internal/worker/v1/direct/{task_id}/renew', headers=attempt).status_code == 200
+    payload = {'status': 'success', 'result': {'kind': 'douyin.compass_selection',
+        'operation': 'categories', 'platform_shop_id': '123', 'data': {'items': []}}}
+    result = f'/internal/worker/v1/direct/{task_id}/result'
+    first_ack = client.post(result, headers=attempt, json=payload)
+    assert first_ack.status_code == 200
+    assert client.post(result, headers=attempt, json=payload).json() == first_ack.json()
+    with app.state.database.sessions.begin() as session:
+        enqueue(session, kind='selection', dispatch_id=str(uuid4()), device_id=device,
+                local_shop_id='local-b', platform_shop_id='456', request={'operation': 'categories'})
+    assert client.post(url, headers=headers).status_code == 204
+    app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=False)
+    assert client.post(url, headers=headers).status_code == 200
+
+
 def test_expired_attempt_cannot_overwrite_a_new_attempt(context):
     _client, app, device, _token, task_id = _prepared(context)
     digest = 'a' * 64

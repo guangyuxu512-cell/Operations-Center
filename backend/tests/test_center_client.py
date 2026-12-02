@@ -5,8 +5,18 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from app.config import Settings
+from app.config import Settings, settings_from_environment
 from app.selection.center_client import CenterClient
+
+
+def test_native_only_device_configuration_requires_unique_valid_ids(monkeypatch):
+    first, second = str(uuid4()), str(uuid4())
+    monkeypatch.setenv('OPS_NATIVE_WORKSTATION_ONLY_DEVICES', f'{first},{second}')
+    assert settings_from_environment().native_workstation_only_devices == (first, second)
+    for invalid in ('not-a-uuid', first + ',', first + ',' + first):
+        monkeypatch.setenv('OPS_NATIVE_WORKSTATION_ONLY_DEVICES', invalid)
+        with pytest.raises(ValueError, match='invalid native workstation device list'):
+            settings_from_environment()
 
 
 def test_only_online_capable_workers_with_stored_non_expired_shops_are_selected(tmp_path):
@@ -118,6 +128,29 @@ def test_native_workstation_without_capability_or_valid_inventory_falls_back_to_
     mapped = asyncio.run(CenterClient(settings, transport=httpx.MockTransport(center)).mapped_shops())
     assert len(mapped) == 1 and mapped[0].available
     assert mapped[0].executor_kind == 'worker' and mapped[0].worker_version == '0.5.31'
+
+
+def test_cut_over_device_does_not_fall_back_to_old_worker_when_workstation_offline(tmp_path):
+    device_id = str(uuid4())
+    now = datetime.now(UTC).isoformat()
+    requests = []
+    settings = Settings(database_url='sqlite://', state_dir=tmp_path, admin_token=None, recovery_key=None,
+        center_origin='https://central.test', center_token='synthetic-center-token', direct_rpa_enabled=True,
+        native_workstation_operations_enabled=True, native_workstation_only_devices=(device_id,))
+    def center(request):
+        requests.append(request)
+        if request.url.path == '/api/v1/devices':
+            return httpx.Response(200, json={'items': [{'device_id': device_id, 'enabled': True,
+                'worker_runtime': {'worker_version': '0.5.31', 'connection_status': 'online', 'last_seen_at': now},
+                'workstation_runtime': {'app_version': '0.6.0-dev.111', 'connection_status': 'offline',
+                                        'last_seen_at': now}}], 'total': 1})
+        assert request.url.params.get('executor_kind') == 'workstation'
+        return httpx.Response(200, json={'available': False, 'shops': [{'local_shop_id': 'a',
+            'platform_shop_id': '11', 'shop_name': 'A', 'platform': 'douyin', 'session_status': 'unknown'}]})
+    shops = asyncio.run(CenterClient(settings, transport=httpx.MockTransport(center)).mapped_shops())
+    assert len(shops) == 1 and shops[0].executor_kind == 'workstation' and not shops[0].available
+    assert shops[0].reason == 'WORKER_OFFLINE'
+    assert len(requests) == 2
 
 
 @pytest.mark.parametrize('age', [91, -30])
