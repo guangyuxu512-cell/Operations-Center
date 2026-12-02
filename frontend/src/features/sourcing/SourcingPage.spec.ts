@@ -50,8 +50,8 @@ it('在同一弹窗内切换 SKU 的定价，保留对应表和编码', async ()
   calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:version,
     skus:product.skus.map((sku, index) => ({ ...sku, merchantCode:`SYCF00000${index+1}` })) } })
   calls.aiDraft.mockResolvedValue({ captureVersion:version, stale:false, ready:true, updatedAt:1, offerUrl:null,
-    skus:product.skus.map(sku => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
-      supplierSpec:'白色', unitPrice:'8.50', salePrice:'20.00', shipping:null, reason:'' })) })
+    skus:product.skus.map((sku, index) => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
+      supplierSpec:'白色', unitPrice:'8.50', salePrice:index === 0 ? '20.00' : '25.00', shipping:null, reason:'' })) })
   calls.pricing.mockImplementation(async (_candidate, skuId) => ({ status:'not_configured', candidateId:'candidate-1',
     skuId, merchantCode:skuId === 'sku-1' ? 'SYCF000001' : 'SYCF000002', captureVersion:version, version:0 }))
   const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
@@ -62,12 +62,42 @@ it('在同一弹窗内切换 SKU 的定价，保留对应表和编码', async ()
   expect(wrapper.text()).toContain('SKU 编码：SYCF000001')
   expect(wrapper.text()).toContain('白色两只装 · 阶梯定价')
   expect(wrapper.text()).toContain('SKU 对应明细')
+  expect(wrapper.text()).toContain('当前上货价')
+  expect(wrapper.text()).toContain('¥20.00')
+  expect(wrapper.find('.offers-panel').exists()).toBe(false)
   expect(wrapper.find('.n-split').exists()).toBe(true)
   await priceButtons()[1].trigger('click')
   await flushPromises()
   expect(calls.pricing).toHaveBeenLastCalledWith('candidate-1', 'sku-2')
   expect(wrapper.text()).toContain('黑色两只装 · 阶梯定价')
+  expect(wrapper.get('.pricing-plan').text()).toContain('¥25.00')
+  await wrapper.findAll('button').find(button => button.text() === '收起')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.find('.offers-panel').exists()).toBe(true)
   wrapper.unmount()
+})
+
+it('长 SKU 编码不撑高表格，点击可查看并复制原始编码', async () => {
+  const code = 'SY95E825710ACFFEF7D247A9417244D13A'
+  const writeText = vi.fn().mockResolvedValue(undefined)
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  calls.product.mockResolvedValue({ state:'available', product:{ ...product,
+    skus:[{ ...product.skus[0], merchantCode:code }, product.skus[1]] } })
+  const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
+  await flushPromises()
+  const trigger = wrapper.get(`button[aria-label="查看完整 SKU 编码 ${code}"]`)
+  expect(trigger.text()).toBe('SY95E825…D13A')
+  expect(trigger.attributes('title')).toBe(code)
+  await trigger.trigger('click')
+  await flushPromises()
+  expect(document.body.textContent).toContain(code)
+  const copy = [...document.querySelectorAll<HTMLButtonElement>('.n-popover button')]
+    .find(button => button.textContent?.trim() === '复制')!
+  copy.click()
+  await flushPromises()
+  expect(writeText).toHaveBeenCalledExactlyOnceWith(code)
+  wrapper.unmount()
+  Reflect.deleteProperty(navigator, 'clipboard')
 })
 
 it('弹窗复用父页面的权限和能力，不重复读取', async () => {
@@ -237,7 +267,8 @@ it('显示商品 SKU 和货源链接，读取页面不会提交采集', async ()
   await flushPromises()
   expect(wrapper.text()).toContain('白色两只装')
   expect(wrapper.text()).toContain('拼多多货源')
-  expect(wrapper.text()).toContain('规格图片')
+  expect(wrapper.text()).not.toContain('规格图片')
+  expect(wrapper.findAll('.sku-image').length).toBeGreaterThanOrEqual(2)
   expect(wrapper.find('a[href="https://pdd.example.test/item"]').attributes('target')).toBe('_blank')
   expect(wrapper.text()).toContain('待匹配')
   expect(calls.submitCollection).not.toHaveBeenCalled()
