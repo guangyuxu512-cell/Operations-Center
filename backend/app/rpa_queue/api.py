@@ -43,13 +43,18 @@ def _attempt(value: str | None) -> int:
     return int(value)
 
 
-async def _authenticate(request: Request, device_id: UUID, token: str) -> None:
+async def _authenticate(request: Request, device_id: UUID, token: str, *,
+                        workstation: tuple[UUID, int] | None = None) -> None:
     try:
         origin = _safe_origin(request.app.state.settings.center_origin)
         transport = getattr(request.app.state, 'center_transport', None)
         async with httpx.AsyncClient(timeout=8, follow_redirects=False, trust_env=False, transport=transport) as client:
-            response = await client.get(origin + '/api/v1/worker/provisioning',
-                headers={'Authorization': f'Bearer {token}', 'Cache-Control': 'no-store'})
+            path = '/api/v1/workstations/identity' if workstation else '/api/v1/worker/provisioning'
+            params = {'instance_id': str(workstation[0]), 'generation': workstation[1]} if workstation else None
+            response = await client.get(origin + path, params=params,
+                headers={'Authorization': f'Bearer {token}', 'X-Device-ID': str(device_id), 'Cache-Control': 'no-store'})
+        if workstation and response.status_code == 409:
+            raise HTTPException(409, '工作站状态已过期')
         if response.status_code in (401, 403, 404):
             raise HTTPException(403, '设备未获授权')
         if response.status_code != 200 or 'no-store' not in response.headers.get('cache-control', '').lower():
@@ -67,11 +72,28 @@ async def _authenticate(request: Request, device_id: UUID, token: str) -> None:
 @router.post('/claim')
 async def claim(request: Request, response: Response, session: Annotated[Session, Depends(_session)],
                 authorization: str | None = Header(default=None),
-                device: str | None = Header(default=None, alias='X-Device-ID')):
+                device: str | None = Header(default=None, alias='X-Device-ID'),
+                executor: str | None = Header(default=None, alias='X-Executor-Kind'),
+                instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
+                generation: str | None = Header(default=None, alias='X-Workstation-Generation')):
     if not request.app.state.settings.direct_rpa_enabled:
         raise HTTPException(404, '接口不存在')
     device_id, token, digest = _identity(authorization, device)
-    await _authenticate(request, device_id, token)
+    if executor not in (None, 'workstation'):
+        raise HTTPException(422, '执行端类型无效')
+    workstation = None
+    if executor == 'workstation':
+        if not request.app.state.settings.native_workstation_operations_enabled:
+            return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+        try:
+            if not generation or not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) > 2**63 - 1:
+                raise ValueError
+            workstation = (UUID(instance or ''), int(generation))
+        except (ValueError, TypeError):
+            raise HTTPException(422, '工作站实例无效') from None
+    elif instance is not None or generation is not None:
+        raise HTTPException(422, '工作站实例无效')
+    await _authenticate(request, device_id, token, workstation=workstation)
     task = claim_task(session, str(device_id), digest)
     session.commit()
     response.headers['Cache-Control'] = 'no-store'

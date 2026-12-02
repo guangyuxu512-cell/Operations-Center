@@ -18,6 +18,7 @@ class Settings:
     selection_enabled: bool = False
     central_schedule_enabled: bool = False
     direct_rpa_enabled: bool = False
+    native_workstation_operations_enabled: bool = False
     local_schedule_enabled: bool = False
     shop_interval_seconds: int = 30
     shop_interval_max_seconds: int = 60
@@ -56,6 +57,7 @@ def settings_from_environment() -> Settings:
         selection_enabled=os.environ.get("OPS_SELECTION_ENABLED") == "1",
         central_schedule_enabled=os.environ.get("OPS_CENTRAL_SCHEDULE_ENABLED") == "1",
         direct_rpa_enabled=os.environ.get("OPS_DIRECT_RPA_ENABLED") == "1",
+        native_workstation_operations_enabled=os.environ.get("OPS_NATIVE_WORKSTATION_OPERATIONS_ENABLED") == "1",
         local_schedule_enabled=os.environ.get("OPS_LOCAL_SCHEDULE_ENABLED") == "1",
         shop_interval_seconds=max(30, min(60, int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "30")))),
         shop_interval_max_seconds=60,
