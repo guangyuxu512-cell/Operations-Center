@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
-from app.selection.models import READY_GROUP_ID, SelectionDispatch, SelectionItem, SelectionRun, Strategy
+from app.selection.models import Group, READY_GROUP_ID, SelectionDispatch, SelectionItem, SelectionRun, Strategy
 from app.selection.request_mapping import SelectionMappingError, prepare_selection
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
@@ -44,7 +44,7 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
                 or existing.conditions.get('endDate') != (end_date.isoformat() if end_date else None)):
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
-    strategy = session.get(Strategy, strategy_id)
+    strategy = session.scalar(select(Strategy).where(Strategy.id == strategy_id).with_for_update())
     if strategy is None:
         raise DomainError(404, '选品策略不存在')
     if strategy.version != expected_version:
@@ -58,6 +58,9 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
         raise DomainError(422, '选品条件不受支持或不完整') from None
     if not conditions.platform_shop_id:
         raise DomainError(409, '请先为策略选择店铺')
+    target_group_id = strategy.target_group_id or READY_GROUP_ID
+    if session.scalar(select(Group.id).where(Group.id == target_group_id).with_for_update()) is None:
+        raise DomainError(409, '策略目标分组已不存在')
     if strategy.auto_writeback and (conditions.ai_criteria or conditions.bad_comment_rate_max is not None
                                     or conditions.first_on_shelf_after is not None):
         raise DomainError(422, '自动入池包含未自动判断的条件')
@@ -66,7 +69,7 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
     if end_date is not None:
         run_conditions['endDate'] = end_date.isoformat()
     row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=strategy.id,
-        strategy_version=strategy.version, conditions=run_conditions, target_group_id=strategy.target_group_id or READY_GROUP_ID,
+        strategy_version=strategy.version, conditions=run_conditions, target_group_id=target_group_id,
         writeback_state='pending' if settings.selection_auto_writeback_enabled and strategy.auto_writeback else 'disabled',
         state='queued', created_at=now, updated_at=now)
     session.add(row)
