@@ -104,6 +104,38 @@ def test_direct_claim_fails_closed_without_matching_center_device(context):
         assert session.scalar(select(RpaTask)).state == 'pending'
 
 
+def test_native_claim_is_opt_in_and_fenced_to_current_workstation_instance(context):
+    client, app, device, token, task_id = _prepared(context)
+    instance = str(uuid4())
+    headers = {'Authorization': f'Bearer {token}', 'X-Device-ID': device,
+               'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': instance,
+               'X-Workstation-Generation': '3'}
+    url = '/internal/worker/v1/direct/claim'
+    assert client.post(url, headers=headers).status_code == 204
+    with app.state.database.sessions() as session:
+        assert session.get(RpaTask, task_id).state == 'pending'
+    app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=True)
+    seen = []
+    def center(request):
+        seen.append(request)
+        assert request.url.path == '/api/v1/workstations/identity'
+        assert request.url.params['instance_id'] == instance and request.url.params['generation'] == '3'
+        assert request.headers['x-device-id'] == device
+        return httpx.Response(200, headers={'Cache-Control': 'no-store'},
+                              json={'device_id': device, 'device_enabled': True})
+    app.state.center_transport = httpx.MockTransport(center)
+    assert client.post(url, headers={k: v for k, v in headers.items() if k != 'X-Workstation-Generation'}).status_code == 422
+    app.state.center_transport = httpx.MockTransport(lambda _request: httpx.Response(409))
+    assert client.post(url, headers=headers).status_code == 409
+    app.state.center_transport = httpx.MockTransport(center)
+    claimed = client.post(url, headers=headers)
+    assert claimed.status_code == 200 and claimed.json()['task_id'] == task_id and len(seen) == 1
+    # A legacy poller cannot claim the same task during cutover.
+    app.state.center_transport = httpx.MockTransport(lambda _request: httpx.Response(
+        200, headers={'Cache-Control': 'no-store'}, json={'device_id': device, 'device_enabled': True}))
+    assert client.post(url, headers={'Authorization': f'Bearer {token}', 'X-Device-ID': device}).status_code == 204
+
+
 def test_expired_attempt_cannot_overwrite_a_new_attempt(context):
     _client, app, device, _token, task_id = _prepared(context)
     digest = 'a' * 64

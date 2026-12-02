@@ -34,9 +34,13 @@ class MappedShop(EligibleShop):
     device_name: str = ''
     worker_version: str = ''
     skill_version: str = ''
+    executor_kind: str = 'worker'
+    workstation_version: str = ''
 
     @property
     def full_product_data(self) -> bool:
+        if self.executor_kind == 'workstation':
+            return _supported_worker(self.skill_version, (1, 1, 0))
         return (_supported_worker(self.worker_version, (0, 5, 21))
                 and _supported_worker(self.skill_version, (1, 1, 0)))
 
@@ -93,7 +97,10 @@ class CenterClient:
             minimum_worker = max(minimum_worker, (0, 5, 28))
         devices = []
         for page in range(1, 21):
-            result = await self._request('GET', '/api/v1/devices', query={'page': page, 'page_size': 100})
+            query = {'page': page, 'page_size': 100}
+            if self.settings.native_workstation_operations_enabled:
+                query['include_workstation'] = 'true'
+            result = await self._request('GET', '/api/v1/devices', query=query)
             if not isinstance(result, dict) or not isinstance(result.get('items'), list):
                 raise CenterError('CENTER_RESPONSE_INVALID', True)
             devices.extend(result['items'])
@@ -102,63 +109,74 @@ class CenterClient:
         else:
             raise CenterError('CENTER_DEVICE_LIMIT_EXCEEDED', False)
         now = datetime.now(UTC)
-        shops = []
+        shops = {}
         for device in devices:
             if not isinstance(device, dict):
                 continue
-            runtime = device.get('worker_runtime')
             try:
                 device_id = str(UUID(device['device_id']))
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            try:
-                last_seen = datetime.fromisoformat(runtime['last_seen_at'].replace('Z', '+00:00'))
-                online = (device.get('enabled') is True and isinstance(runtime, dict)
-                          and runtime.get('connection_status') == 'online'
-                          and last_seen.tzinfo is not None and now - last_seen <= timedelta(seconds=90))
-            except (ValueError, TypeError, KeyError, AttributeError):
-                online = False
-            supported = bool(online and _supported_worker(runtime.get('worker_version', ''), minimum_worker))
-            capable = False
-            skill_version = ''
-            if supported:
-                capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities')
-                matches = [item for item in capabilities if isinstance(item, dict)
-                    and item.get('skill_id') == skill_id and item.get('runtime') == 'python'
-                    and item.get('classification') == 'business'] if isinstance(capabilities, list) else []
-                capable = bool(matches)
-                versions = [item.get('version', '') for item in matches if isinstance(item.get('version', ''), str)]
-                skill_version = next((version for version in versions if _supported_worker(version, (1, 1, 0))),
-                                     versions[0] if versions else '')
-            if not include_unavailable and not capable:
-                continue
-            inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops')
-            if not isinstance(inventory, dict) or not isinstance(inventory.get('shops'), list):
-                continue
-            for shop in inventory['shops']:
-                if (not isinstance(shop, dict) or shop.get('platform') != 'douyin'
-                        or not isinstance(shop.get('local_shop_id'), str) or not shop['local_shop_id']
-                        or not isinstance(shop.get('platform_shop_id'), str) or not shop['platform_shop_id']):
+            kinds = ('workstation', 'worker') if self.settings.native_workstation_operations_enabled else ('worker',)
+            for kind in kinds:
+                runtime = device.get('workstation_runtime' if kind == 'workstation' else 'worker_runtime')
+                if kind == 'workstation' and not isinstance(runtime, dict):
                     continue
-                if not online:
-                    reason = 'WORKER_OFFLINE'
-                elif not supported or not capable:
-                    reason = 'SKILL_UNAVAILABLE'
-                elif inventory.get('available') is not True:
-                    reason = 'INVENTORY_UNAVAILABLE'
-                elif shop.get('session_status') not in ('valid', 'unknown'):
-                    reason = 'SESSION_UNAVAILABLE'
-                elif require_compass and shop.get('compass_session_verified') is not True:
-                    reason = 'COMPASS_UNVERIFIED'
-                else:
-                    reason = None
-                if reason is not None and not include_unavailable:
+                try:
+                    last_seen = datetime.fromisoformat(runtime['last_seen_at'].replace('Z', '+00:00'))
+                    online = (device.get('enabled') is True and isinstance(runtime, dict)
+                              and runtime.get('connection_status') == 'online' and last_seen.tzinfo is not None
+                              and timedelta(0) <= now - last_seen <= timedelta(seconds=90))
+                except (ValueError, TypeError, KeyError, AttributeError):
+                    online = False
+                version = runtime.get('app_version' if kind == 'workstation' else 'worker_version', '') if isinstance(runtime, dict) else ''
+                supported = bool(online and _supported_worker(version, (0, 0, 0) if kind == 'workstation' else minimum_worker))
+                capable = False
+                skill_version = ''
+                query = {'executor_kind': 'workstation'} if kind == 'workstation' else None
+                if supported:
+                    capabilities = await self._request('GET', f'/api/v1/devices/{device_id}/skill-capabilities', query=query)
+                    matches = [item for item in capabilities if isinstance(item, dict)
+                        and item.get('skill_id') == skill_id and item.get('runtime') == ('rpa' if kind == 'workstation' else 'python')
+                        and item.get('classification') == 'business'] if isinstance(capabilities, list) else []
+                    versions = [item.get('version', '') for item in matches if isinstance(item.get('version', ''), str)]
+                    skill_version = next((value for value in versions if _supported_worker(value, (1, 1, 0))),
+                                         versions[0] if versions else '')
+                    capable = bool(matches and (kind == 'worker' or _supported_worker(skill_version, (0, 0, 1))))
+                if not include_unavailable and not capable:
                     continue
-                shops.append(MappedShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
-                    shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason,
-                    device.get('display_name') if isinstance(device.get('display_name'), str) else '',
-                    runtime.get('worker_version', '') if isinstance(runtime, dict) else '', skill_version))
-        return shops
+                inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops', query=query)
+                if not isinstance(inventory, dict) or not isinstance(inventory.get('shops'), list):
+                    continue
+                for shop in inventory['shops']:
+                    if (not isinstance(shop, dict) or shop.get('platform') != 'douyin'
+                            or not isinstance(shop.get('local_shop_id'), str) or not shop['local_shop_id']
+                            or not isinstance(shop.get('platform_shop_id'), str) or not shop['platform_shop_id']):
+                        continue
+                    if not online:
+                        reason = 'WORKER_OFFLINE'
+                    elif not supported or not capable:
+                        reason = 'SKILL_UNAVAILABLE'
+                    elif inventory.get('available') is not True:
+                        reason = 'INVENTORY_UNAVAILABLE'
+                    elif shop.get('session_status') not in ('valid', 'unknown'):
+                        reason = 'SESSION_UNAVAILABLE'
+                    elif require_compass and shop.get('compass_session_verified') is not True:
+                        reason = 'COMPASS_UNVERIFIED'
+                    else:
+                        reason = None
+                    if reason is not None and not include_unavailable:
+                        continue
+                    mapped = MappedShop(device_id, shop['local_shop_id'], shop['platform_shop_id'],
+                        shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason,
+                        device.get('display_name') if isinstance(device.get('display_name'), str) else '',
+                        version if kind == 'worker' else '', skill_version, kind,
+                        version if kind == 'workstation' else '')
+                    key = (device_id, mapped.local_shop_id, mapped.platform_shop_id)
+                    previous = shops.get(key)
+                    if previous is None or (mapped.available and not previous.available):
+                        shops[key] = mapped
+        return list(shops.values())
 
     async def available_shops(self) -> list[EligibleShop]:
         return [EligibleShop(shop.device_id, shop.local_shop_id, shop.platform_shop_id, shop.shop_name)
