@@ -13,7 +13,8 @@ from sqlalchemy.orm import sessionmaker
 
 from app.rpa_queue.models import RpaTask
 from app.rpa_queue.service import claim, enqueue
-from app.selection.models import SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy
+from app.reporting.models import ReportingOutbox
+from app.selection.models import Group, READY_GROUP_ID, SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy
 from app.selection.schedules import trigger_once
 
 
@@ -31,11 +32,14 @@ def pg_sessions():
     with admin.begin() as connection:
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
     engine = create_engine(parsed.update_query_dict({'options': '-csearch_path=' + schema}))
-    tables = [Strategy.__table__, SelectionRun.__table__, SelectionSchedule.__table__,
-              SelectionScheduleRun.__table__, RpaTask.__table__]
+    tables = [Group.__table__, Strategy.__table__, SelectionRun.__table__, SelectionSchedule.__table__,
+              SelectionScheduleRun.__table__, RpaTask.__table__, ReportingOutbox.__table__]
     try:
         for table in tables:
             table.create(engine)
+        with engine.begin() as connection:
+            connection.execute(Group.__table__.insert().values(id=READY_GROUP_ID, name='待采集',
+                name_key='待采集', purpose='ready', created_at=1))
         yield sessionmaker(engine, expire_on_commit=False)
     finally:
         engine.dispose()
@@ -75,7 +79,7 @@ def test_due_schedule_is_enqueued_once_across_concurrent_schedulers(pg_sessions)
         session.flush()
         session.add(SelectionSchedule(id=schedule_id, strategy_id=strategy_id, enabled=True, kind='hourly',
             interval_hours=2, next_run_at=now, created_at=now, updated_at=now))
-    settings = SimpleNamespace(selection_enabled=True, local_schedule_enabled=True)
+    settings = SimpleNamespace(selection_enabled=True, local_schedule_enabled=True, selection_auto_writeback_enabled=False)
     barrier = Barrier(8)
 
     def compete(_index):
