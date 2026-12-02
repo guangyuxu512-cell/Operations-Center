@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
-from app.sourcing.models import SourceMatch, SourceOffer, SourcingDraft, SourcingJob, SourcingTransfer
+from app.sourcing.models import SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
 from app.sourcing.schemas import OfferInput
 from app.sourcing.sku_codes import with_merchant_codes
 from app.sourcing.supplier_images import supplier_sku_images
@@ -123,6 +123,9 @@ def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
     sku = next((item for item in rows if item.get('skuId') == sku_id), None)
     if sku is None:
         raise DomainError(404, '商品 SKU 不存在')
+    plan = svc.session.get(SkuPricingPlan, (candidate_id, sku_id))
+    if plan is not None and (body.sale_price is None or body.sale_price != plan.listing_price):
+        raise DomainError(409, '该 SKU 已有阶梯定价，请在定价方案中修改上货价')
     sku['salePrice'] = str(body.sale_price) if body.sale_price is not None else None
     payload['skus'] = rows
     if payload.get('schemaVersion') != 2:
@@ -200,7 +203,7 @@ def read(svc, principal, candidate_id):
         return None
     capture = svc.session.get(CapturedProduct, candidate_id, populate_existing=True)
     stale = capture is None or capture.payload_sha256 != row.capture_sha256
-    original = with_merchant_codes(candidate, capture.payload) if capture is not None else {}
+    original = with_merchant_codes(candidate, capture.payload, svc.session) if capture is not None else {}
     codes = {sku.get('skuId'):sku.get('merchantCode') for sku in original.get('skus', []) if isinstance(sku, dict)}
     if row.payload.get('schemaVersion') != 2:
         # Existing single-source drafts remain readable and transferable.
@@ -252,7 +255,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
         raise DomainError(409, '请先采集商品到运营中心')
     if capture.payload_sha256 != body.capture_version:
         raise DomainError(409, '采集资料已变化，请重新匹配')
-    original = with_merchant_codes(candidate, capture.payload).get('skus')
+    original = with_merchant_codes(candidate, capture.payload, svc.session).get('skus')
     if not isinstance(original, list):
         raise DomainError(409, '采集规格无效')
     ids = [item.get('skuId') for item in original if isinstance(item, dict)]

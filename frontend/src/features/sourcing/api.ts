@@ -68,6 +68,34 @@ export interface AiSourcingDraft {
   ready: boolean
   skus: AiSkuDecision[]
 }
+export interface PricingStage {
+  id: string
+  name: string
+  gift: string
+  buyerPrice: string
+  grossProfit: string | null
+  grossMarginPercent: string | null
+}
+export interface PricingPlan {
+  status: 'not_configured' | 'configured' | 'stale'
+  candidateId: string
+  skuId: string
+  merchantCode: string
+  captureVersion: string
+  version: number
+  normalPrice?: string
+  discountZhe?: string
+  listingPrice?: string
+  supplierCost?: string | null
+  stages?: PricingStage[]
+}
+export interface PricingPlanInput {
+  captureVersion: string
+  expectedVersion: number
+  normalPrice: string
+  discountZhe: string
+  stages: { id: string; name: string; gift: string }[]
+}
 export interface OfferInput { platform: SourcePlatform; url: string; title: string }
 export interface MatchInput {
   libraryProductId: string
@@ -88,6 +116,11 @@ export const sourcingApi = {
   workspace: (candidateId: string) => request<Workspace>(root(candidateId)),
   product: (candidateId: string) => request<{ state: 'available' | 'not_found'; product: SourceProduct | null }>(`${root(candidateId)}/product`),
   aiDraft: (candidateId: string) => request<AiSourcingDraft | null>(`${root(candidateId)}/ai-draft`),
+  pricing: (candidateId: string, skuId: string) =>
+    request<PricingPlan>(`${root(candidateId)}/skus/${encoded(skuId)}/pricing-plan`),
+  savePricing: (candidateId: string, skuId: string, data: PricingPlanInput) =>
+    request<PricingPlan>(`${root(candidateId)}/skus/${encoded(skuId)}/pricing-plan`,
+      { method: 'PUT', body: JSON.stringify(data) }),
   salePrice: (candidateId: string, skuId: string, captureVersion: string, salePrice: string | null) =>
     request<AiSourcingDraft>(`${root(candidateId)}/skus/${encoded(skuId)}/sale-price`,
       { method: 'PATCH', body: JSON.stringify({ captureVersion, salePrice }) }),

@@ -15,6 +15,7 @@ from app.sourcing.ai_draft import DraftInput, SalePriceInput, read as read_ai_dr
 from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
 from app.sourcing.models import SourceMatch, SourceOffer
+from app.sourcing import pricing
 from app.sourcing.product_library import image as product_image
 from app.sourcing.supplier_images import supplier_sku_images
 from app.selection.service import DomainError
@@ -23,6 +24,24 @@ router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['s
 lookup_router = APIRouter(prefix='/api/v1/sourcing', tags=['sourcing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
+
+
+@lookup_router.get('/products/{product_id}/skus/{merchant_code}/pricing')
+async def product_sku_pricing(product_id: str, merchant_code: str, request: Request, response: Response, svc: Service, principal: Reader):
+    response.headers['Cache-Control'] = 'no-store'
+    return await pricing.read_by_product(svc, principal, product_id, merchant_code, request.app.state.settings,
+                                         getattr(request.app.state, 'product_library_transport', None))
+
+
+@router.get('/skus/{sku_id}/pricing-plan')
+def get_pricing_plan(candidate_id: UUID, sku_id: str, response: Response, svc: Service, principal: Reader):
+    response.headers['Cache-Control'] = 'no-store'
+    return pricing.read(svc, principal, str(candidate_id), sku_id)
+
+
+@router.put('/skus/{sku_id}/pricing-plan')
+def put_pricing_plan(candidate_id: UUID, sku_id: str, body: pricing.PricingInput, svc: Service, principal: Writer):
+    return pricing.save(svc, principal, str(candidate_id), sku_id, body)
 
 
 @lookup_router.get('/sku/{merchant_code}')

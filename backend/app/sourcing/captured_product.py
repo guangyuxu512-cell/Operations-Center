@@ -22,7 +22,7 @@ def project(session, candidate):
     captured = session.get(CapturedProduct, candidate.id)
     if captured is None:
         return None
-    payload = with_merchant_codes(candidate, captured.payload)
+    payload = with_merchant_codes(candidate, captured.payload, session)
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     skus = payload.get('skus')
@@ -69,7 +69,7 @@ def search_image(session, candidate, sku_id=None, image=None):
     captured = session.get(CapturedProduct, candidate.id)
     if captured is None:
         raise DomainError(409, '请先采集商品到运营中心')
-    payload = with_merchant_codes(candidate, captured.payload) if sku_id is not None else captured.payload
+    payload = with_merchant_codes(candidate, captured.payload, session) if sku_id is not None else captured.payload
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     if sku_id is None and image is None:

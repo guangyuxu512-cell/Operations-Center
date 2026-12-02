@@ -23,6 +23,8 @@
 `product.mainImages` 和 `product.skus`。每个可识别 SKU 的 `merchantCode` 由系统稳定生成，
 已有有效编码优先保留。不要重新编造或更换这些编码；无法唯一识别的规格要先核对。
 采集的 `priceSource: preset` 是默认售价，不是货源价。
+历史商家编码原样保留；新采集且没有编码的 SKU 使用 `SY`、末级类目拼音首字母和递增序号，
+例如 `SYCF000001`。没有类目时使用 `SYWFL`；编码一经生成即固定，类目变更不重编。
 
 ## 3. 图搜和读取货源详情
 
@@ -106,7 +108,41 @@ AI 查看原商品和候选图片、标题及代发区间后，可以对多个�
 `status` 可为 `matched`、`uncertain` 或 `not_found`；未确认的 SKU 不得选用货源或填写售价。
 其他平台链接也可保存；AI 提供的其他平台价格标记为 `ai_supplied`，不冒充已验证的 1688 代发价。
 手工修改货源规格、单价、数量或运费后，来源标记为 `manual`；如需确认当前代发价，请重新读取详情。
-售价按用户提供的规则填写。旧版单货源 `offerUrl` 输入继续可用。
+`salePrice` 仍按旧契约作为转入商品库的上货价，旧版单货源 `offerUrl` 输入继续可用。
+
+### SKU 阶梯定价
+
+按原商品 SKU 读取 `GET /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan`；
+`not_configured` 表示尚未设置，版本号为 0。匹配该 SKU 后，使用 `candidate.source`、
+`candidate.read`、`collection.read` 和候选分组权限写入：
+
+```http
+PUT /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan
+Content-Type: application/json
+
+{"captureVersion":"<采集版本>","expectedVersion":0,"normalPrice":"20.00","discountZhe":"5.00",
+ "stages":[{"id":"early","name":"前期","gift":"10.00"},{"id":"later","name":"后期","gift":"5.00"}]}
+```
+
+`normalPrice` 是折扣后、使用新人礼金前的常规售价；`discountZhe` 是折数，5 表示五折。
+上货价按常规售价除以折扣计算并四舍五入到分，转库前同步至草稿的 `salePrice`。
+每个阶段的 `gift` 是新人礼金，返回 `buyerPrice`、`grossProfit` 和 `grossMarginPercent`。
+毛利是仅按选中货源的单价、份数和已知运费估算的参考值，不含平台佣金等未知成本；
+运费或货源价未知时，成本与毛利返回 `null`，不能视为零。阶段数和礼金由业务确定；
+方案不会替 AI 在平台设置优惠券或折扣。已转库商品可更新阶段，但不能通过此接口更改已转入的上货价。
+
+更新时提交上次读取的 `version` 作为 `expectedVersion`，冲突返回 409；先重新读取后再决定。
+`stale` 表示采集资料或编码已变化，需要重新核实。返回的阶段是定价计划，不代表某家店已执行。
+店铺侧新人礼金规则及每 SKU 是否可独立设置，仍需按平台实际能力验证。
+
+转库完成后，使用 `GET /api/v1/sourcing/products/{productLibraryId}/skus/{merchantCode}/pricing`
+按商品库商品 ID 和商家 SKU 编码读取阶段计划。路径参数应分别做 URL 编码；
+运营中心会先核对商品库当前的 SKU 身份和编码，成功返回 `productLibrarySkuId` 与
+`productLibraryVersion`。`not_configured` 表示已关联但未配置；404 表示没有可见的关联或 SKU，
+不得从名字猜测；409 表示编码不一致或关联不唯一，需核对；503 表示商品库暂不可用，不应当作未配置。
+未经运营中心转库关联的商品可以继续在商品库使用；查不到运营中心方案时由 AI 跳过该定价环节。
+店铺商品 ID 和店铺 SKU ID 与商品库身份属于不同标识；现有上架回执没有店铺 SKU 对应明细，
+不得把 `productLibrarySkuId` 当成已验证的店铺 SKU ID。
 
 `GET /api/v1/candidates/{candidateId}/sourcing/ai-draft` 和
 `GET /api/v1/candidates/{candidateId}/sourcing` 读取同一套链接与对应关系。
