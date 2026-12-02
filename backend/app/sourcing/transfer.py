@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import time
+from decimal import Decimal
 from uuid import UUID
 from types import SimpleNamespace
 
@@ -15,7 +16,7 @@ from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _safe_origin
-from app.sourcing.models import SourcingDraft, SourcingTransfer
+from app.sourcing.models import SkuPricingPlan, SourcingDraft, SourcingTransfer
 from app.sourcing.sku_codes import merchant_code, with_merchant_codes
 
 
@@ -41,8 +42,8 @@ def _digest(value):
         separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def make_product(candidate, capture, draft, group_id, draft_hash):
-    payload = with_merchant_codes(candidate, capture.payload)
+def make_product(candidate, capture, draft, group_id, draft_hash, session=None):
+    payload = with_merchant_codes(candidate, capture.payload, session)
     if candidate.platform != 'douyin' or not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集商品身份不一致')
     title = payload.get('title')
@@ -181,7 +182,15 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     except HTTPException:
         raise DomainError(503, '商品库地址未配置') from None
     token = _token(settings)
-    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash)
+    plans = svc.session.scalars(select(SkuPricingPlan).where(SkuPricingPlan.candidate_id == candidate_id)).all()
+    decisions = {item['skuId']: item for item in view.get('skus', [])}
+    for plan in plans:
+        decision = decisions.get(plan.sku_id)
+        if (plan.capture_sha256 != capture.payload_sha256 or decision is None or
+                decision.get('merchantCode') != plan.merchant_code or decision.get('salePrice') is None or
+                Decimal(str(decision['salePrice'])) != plan.listing_price):
+            raise DomainError(409, 'SKU 定价方案与本次上货价不一致，请先核对')
+    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash, svc.session)
     if pending is None:
         pending = SourcingTransfer(candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
             draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()))

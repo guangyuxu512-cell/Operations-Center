@@ -98,7 +98,7 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
         raise DomainError(404, '该商品还没有采集资料')
     from app.sourcing.sku_codes import with_merchant_codes
     return {'candidateId':candidate.id, 'capturedAt':row.captured_at,
-            'captureVersion':row.payload_sha256, 'product':with_merchant_codes(candidate, row.payload)}
+            'captureVersion':row.payload_sha256, 'product':with_merchant_codes(candidate, row.payload, service.session)}
 
 
 def windows(service: SelectionService, principal: Principal):
@@ -165,6 +165,8 @@ def _apply_report(service, principal, worker, report, now):
             if existing.submission_id != row.id or existing.payload_sha256 != digest:
                 raise DomainError(409, '该商品已有不同的采集资料')
         else:
+            from app.sourcing.sku_codes import assign_new_capture_codes
+            assign_new_capture_codes(session, candidate, payload, now)
             session.add(CapturedProduct(candidate_id=candidate.id, submission_id=row.id,
                                         payload=payload, payload_sha256=digest, captured_at=now))
     row.item_status = report.status

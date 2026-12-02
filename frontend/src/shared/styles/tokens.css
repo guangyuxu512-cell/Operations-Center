@@ -1,7 +1,7 @@
 :root {
   /* Typography */
   --font-family-base:
-    'Segoe UI', 'Microsoft YaHei', 'PingFang SC', system-ui, sans-serif;
+    -apple-system, BlinkMacSystemFont, 'PingFang SC', 'Microsoft YaHei', 'Segoe UI', Roboto, sans-serif;
   --font-size-secondary: 13px;
   --font-size-body: 14px;
   --font-size-section-title: 16px;
@@ -42,9 +42,9 @@
   --date-picker-width-range: 264px;
 
   /* Shape, elevation and overlays */
-  --radius-control: 6px;
-  --radius-card: 9px;
-  --radius-dialog: 10px;
+  --radius-control: 8px;
+  --radius-card: 12px;
+  --radius-dialog: 14px;
   --glass-blur: 0px;
   --dialog-width-sm: 420px;
   --dialog-width-md: 560px;
@@ -91,26 +91,27 @@
 :root,
 :root[data-theme='light'] {
   color-scheme: light;
-  --bg-app: #f3f4f6;
+  /* Shared visual foundation from the supplied Vue + Naive UI listing design. */
+  --bg-app: #f4f6fa;
   --bg-sidebar: #1f2937;
   --bg-topbar: #ffffff;
   --bg-surface: #ffffff;
-  --bg-subtle: #f3f4f6;
+  --bg-subtle: #f8fafc;
   --bg-surface-hover: #f1f5f9;
-  --border-default: #d1d5db;
-  --border-subtle: #e5e7eb;
+  --border-default: #cbd5e1;
+  --border-subtle: #e2e8f0;
   --border-strong: #9ca3af;
-  --text-primary: #111827;
+  --text-primary: #0f172a;
   --text-secondary: #4b5563;
   --text-tertiary: #616975;
   --text-disabled: #9ca3af;
-  --color-primary: #2563eb;
-  --color-primary-hover: #1d4ed8;
-  --color-primary-pressed: #1e40af;
-  --color-primary-soft: #eff6ff;
-  --text-link: #2563eb;
+  --color-primary: #1677ff;
+  --color-primary-hover: #4096ff;
+  --color-primary-pressed: #0958d9;
+  --color-primary-soft: #eef4ff;
+  --text-link: #1677ff;
   --text-on-primary: #ffffff;
-  --chart-primary: #3b82f6;
+  --chart-primary: #1677ff;
   --color-accent: #64748b;
   --sidebar-text: #d1d5db;
   --sidebar-text-active: #ffffff;
@@ -120,11 +121,11 @@
   --bg-surface-solid: var(--bg-surface);
   --text-inverse: #ffffff;
   --bg-overlay: rgb(22 28 36 / 38%);
-  --shadow-card: 0 1px 3px rgb(25 35 48 / 6%);
+  --shadow-card: 0 4px 16px rgb(15 23 42 / 3.5%);
   --shadow-overlay: 0 8px 24px rgb(20 28 38 / 16%);
   --shadow-sticky-left: 7px 0 14px rgb(25 35 48 / 6%);
   --shadow-sticky-right: -7px 0 14px rgb(25 35 48 / 6%);
-  --status-info: #2563eb;
+  --status-info: #1677ff;
   --status-info-soft: #eff6ff;
   --status-success: #26734d;
   --status-success-soft: #edf7f0;

@@ -6,7 +6,7 @@ import SourcingPage from './SourcingPage.vue'
 
 const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), aiDraft: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
   deleteOffer: vi.fn(), addMatch: vi.fn(), editMatch: vi.fn(), selectMatch: vi.fn(), deleteMatch: vi.fn(), skuImage: vi.fn(),
-  salePrice: vi.fn(), transfer: vi.fn(),
+  salePrice: vi.fn(), pricing: vi.fn(), savePricing: vi.fn(), transfer: vi.fn(),
   permissions: vi.fn(), capabilities: vi.fn(), submitCollection: vi.fn(), collectionStatus: vi.fn(), push: vi.fn() }))
 vi.mock('vue-router', () => ({ useRoute: () => ({ params: { candidateId: 'candidate-1' } }),
   useRouter: () => ({ push: calls.push }) }))
@@ -15,7 +15,7 @@ vi.mock('@/api', () => ({ api: { permissions: calls.permissions, capabilities: c
 vi.mock('./api', () => ({ sourcingApi: { workspace: calls.workspace, product: calls.product, aiDraft: calls.aiDraft, addOffer: calls.addOffer,
   editOffer: calls.editOffer, deleteOffer: calls.deleteOffer, addMatch: calls.addMatch, editMatch: calls.editMatch,
   selectMatch: calls.selectMatch, deleteMatch: calls.deleteMatch, skuImage: calls.skuImage,
-  salePrice: calls.salePrice, transfer: calls.transfer } }))
+  salePrice: calls.salePrice, pricing: calls.pricing, savePricing: calls.savePricing, transfer: calls.transfer } }))
 
 const source = { offerId: 'offer-1', candidateId: 'candidate-1', platform: 'pinduoduo',
   url: 'https://pdd.example.test/item', title: '拼多多货源', createdAt: 1, updatedAt: 1 }
@@ -43,6 +43,31 @@ beforeEach(() => {
   calls.aiDraft.mockResolvedValue(null)
   calls.addOffer.mockResolvedValue(source)
   calls.addMatch.mockResolvedValue({})
+})
+
+it('在同一弹窗内切换 SKU 的定价，保留对应表和编码', async () => {
+  const version = 'a'.repeat(64)
+  calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:version,
+    skus:product.skus.map((sku, index) => ({ ...sku, merchantCode:`SYCF00000${index+1}` })) } })
+  calls.aiDraft.mockResolvedValue({ captureVersion:version, stale:false, ready:true, updatedAt:1, offerUrl:null,
+    skus:product.skus.map(sku => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
+      supplierSpec:'白色', unitPrice:'8.50', salePrice:'20.00', shipping:null, reason:'' })) })
+  calls.pricing.mockImplementation(async (_candidate, skuId) => ({ status:'not_configured', candidateId:'candidate-1',
+    skuId, merchantCode:skuId === 'sku-1' ? 'SYCF000001' : 'SYCF000002', captureVersion:version, version:0 }))
+  const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
+  await flushPromises()
+  const priceButtons = () => wrapper.findAll('button').filter(button => button.text() === '定价')
+  await priceButtons()[0].trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain('SKU 编码：SYCF000001')
+  expect(wrapper.text()).toContain('白色两只装 · 阶梯定价')
+  expect(wrapper.text()).toContain('SKU 对应明细')
+  expect(wrapper.find('.n-split').exists()).toBe(true)
+  await priceButtons()[1].trigger('click')
+  await flushPromises()
+  expect(calls.pricing).toHaveBeenLastCalledWith('candidate-1', 'sku-2')
+  expect(wrapper.text()).toContain('黑色两只装 · 阶梯定价')
+  wrapper.unmount()
 })
 
 it('弹窗复用父页面的权限和能力，不重复读取', async () => {

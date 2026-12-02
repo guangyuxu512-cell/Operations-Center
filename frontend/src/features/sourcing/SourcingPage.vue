@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
+import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NScrollbar, NSelect, NSpace, NSplit, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 
 import { api, type Candidate, type Capabilities } from '@/api'
@@ -10,6 +10,7 @@ import { imageRequestProps } from '@/shared/components/product-image'
 import { collectionLabels } from '@/features/collection/status'
 import { sourcingApi, type AiSourcingDraft, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
 import SkuImage from './SkuImage.vue'
+import PricePlanPanel from './PricePlanPanel.vue'
 
 type Sku = SourceProduct['skus'][number]
 const props = defineProps<{ candidateId?: string; embedded?: boolean; initialPermissions?: string[]; initialCapabilities?: Capabilities }>()
@@ -32,6 +33,7 @@ const offerById = computed(() => new Map((workspace.value?.offers ?? []).map(off
 const skuIds = computed(() => new Set((product.value?.skus ?? []).map(sku => sku.skuId)))
 const aiSkuById = computed(() => new Map((aiDraft.value?.skus ?? []).map(sku => [sku.skuId, sku])))
 const alternativesModal = ref(false), activeSku = ref<Sku | null>(null)
+const pricingSku = ref<Sku | null>(null)
 const alternatives = computed(() => (workspace.value?.matches ?? []).filter(match =>
   match.libraryProductId === product.value?.productLibraryId && match.skuId === activeSku.value?.skuId))
 const skuMatches = (sku: Sku) => (workspace.value?.matches ?? []).filter(match =>
@@ -90,7 +92,7 @@ async function loadAiDraft(id = candidateId.value, current = generation) {
 }
 async function initialize(id: string) {
   const current = ++generation
-  workspace.value = null; product.value = null; aiDraft.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''; aiDraftError.value = ''
+  workspace.value = null; product.value = null; aiDraft.value = null; pricingSku.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''; aiDraftError.value = ''
   loading.value = true
   try {
     if (props.initialPermissions && props.initialCapabilities) {
@@ -236,7 +238,7 @@ function sourceSpecCell(spec: string | null | undefined, imageUrl: string | null
 const skuColumns = computed<DataTableColumns<Sku>>(() => [
   { title: '商品 SKU', key: 'name', minWidth: 200, render: row => h('div', { class: 'sku-cell' }, [
     h(SkuImage, { candidateId: candidateId.value, url: row.imageUrl, position: row.imageIndex }),
-    h('div', [h('div', row.name || row.skuId), h('div', { class: 'muted' }, row.merchantCode || '')]),
+    h('div', [h('div', row.name || row.skuId), h('div', { class: 'muted' }, row.merchantCode ? `SKU 编码：${row.merchantCode}` : 'SKU 编码：—')]),
   ]) },
   { title: '当前选用', key: 'selected', minWidth: 150, render: row => {
     const match = selectedMatch(row), offer = match && offerById.value.get(match.offerId)
@@ -268,13 +270,15 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
     const price = aiSkuById.value.get(row.skuId)?.salePrice
     return price == null ? '—' : '售价 ¥' + price
   } },
-  { title: '操作', key: 'actions', width: 215, render: row => h(NSpace, { size: 8 }, { default: () => [
+  { title: '操作', key: 'actions', width: 260, render: row => h(NSpace, { size: 8 }, { default: () => [
     h(NButton, { text: true, type: 'primary', disabled: !skuMatches(row).length, onClick: () => showAlternatives(row) },
       { default: () => '备选 ' + skuMatches(row).filter(match => !match.selected).length }),
     can('candidate.source') ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length,
       onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
     can('candidate.source') && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
       disabled: !!aiDraft.value?.stale, onClick: () => openPrice(row) }, { default: () => '售价' }) : null,
+    product.value?.captureVersion && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
+      onClick: () => { pricingSku.value = row } }, { default: () => '定价' }) : null,
   ] }) },
 ])
 const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
@@ -346,8 +350,16 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
         <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
         <div v-if="productError" class="muted">{{ productError }}</div>
         <div v-else-if="productState === 'not_found'" class="muted">暂无采集商品</div>
+        <NSplit v-else-if="pricingSku" direction="vertical" :default-size="0.42" :min="0.25" :max="0.7" style="flex: 1; min-height: 0">
+          <template #1><DataTable :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading"
+            :row-key="row => (row as Sku).skuId" :scroll-x="1220" viewport="fill" style="height: 100%" empty-description="暂无 SKU" /></template>
+          <template #2><NScrollbar style="height: 100%"><PricePlanPanel :candidate-id="candidateId" :sku-id="pricingSku.skuId" :sku-name="pricingSku.name"
+            :merchant-code="pricingSku.merchantCode || null" :writable="can('candidate.source')"
+            :supplier-cost="selectedMatch(pricingSku)?.totalCost ?? null"
+            @close="pricingSku = null" @saved="loadAiDraft()" /></NScrollbar></template>
+        </NSplit>
         <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="1220" viewport="fill" empty-description="暂无 SKU" />
-        <div v-if="product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
+        <div v-if="!pricingSku && product?.skuImages.length" class="sku-gallery"><div class="muted">规格图片</div><div class="sku-gallery__images">
           <SkuImage v-for="(image, index) in product.skuImages" :key="index" :candidate-id="candidateId" :url="image.imageUrl" :position="image.imageIndex" />
         </div></div>
       </section>

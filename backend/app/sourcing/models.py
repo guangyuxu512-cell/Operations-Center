@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from sqlalchemy import (JSON, Boolean, CheckConstraint, ForeignKey, ForeignKeyConstraint, Index,
+from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, ForeignKey, ForeignKeyConstraint, Index,
                         Integer, Numeric, String, UniqueConstraint, text)
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -101,9 +101,49 @@ class SourcingAgentPresence(Base):
 
 class SourcingTransfer(Base):
     __tablename__ = 'ops_sourcing_transfers'
+    __table_args__ = (Index('ix_ops_sourcing_transfers_product_id', 'product_id',
+                            sqlite_where=text('product_id IS NOT NULL'),
+                            postgresql_where=text('product_id IS NOT NULL')),)
     candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
     capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     draft_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     group_id: Mapped[str | None] = mapped_column(String(36))
     product_id: Mapped[str | None] = mapped_column(String(160))
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SkuCodeSequence(Base):
+    """One transactional counter for all newly assigned merchant codes."""
+    __tablename__ = 'ops_sku_code_sequence'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    last_value: Mapped[int] = mapped_column(BigInteger, nullable=False, default=0)
+
+
+class SkuCodeAssignment(Base):
+    """Keep an assignment even if its candidate is later removed and recreated."""
+    __tablename__ = 'ops_sku_code_assignments'
+    __table_args__ = (UniqueConstraint('merchant_code', name='uq_ops_assigned_merchant_code'),)
+    platform: Mapped[str] = mapped_column(String(24), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    sku_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    merchant_code: Mapped[str] = mapped_column(String(200), nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SkuPricingPlan(Base):
+    """Editable SKU pricing stages, independent from the transferred draft."""
+    __tablename__ = 'ops_sku_pricing_plans'
+    __table_args__ = (
+        CheckConstraint('normal_price > 0 AND listing_price > 0', name='ck_sku_plan_prices'),
+        CheckConstraint('discount_zhe > 0 AND discount_zhe <= 10', name='ck_sku_plan_discount'),
+    )
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    sku_id: Mapped[str] = mapped_column(String(200), primary_key=True)
+    capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    merchant_code: Mapped[str] = mapped_column(String(200), nullable=False)
+    normal_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    discount_zhe: Mapped[Decimal] = mapped_column(Numeric(4, 2), nullable=False)
+    listing_price: Mapped[Decimal] = mapped_column(Numeric(12, 2), nullable=False)
+    stages: Mapped[list] = mapped_column(JSON, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
