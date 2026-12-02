@@ -182,5 +182,26 @@ def test_library_code_mismatch_and_connection_failure_never_return_a_plan(tmp_pa
         app.state.product_library_transport = httpx.MockTransport(lambda request: httpx.Response(200,
             json={'productId':'manual:12345678','version':'c'*64,'skus':[{'skuId':'pdc-sku','merchantCode':'changed'}]}))
         assert client.get(lookup, headers=admin).status_code == 409
+        app.state.product_library_transport = httpx.MockTransport(lambda request: httpx.Response(200,
+            json={'productId':'manual:12345678','version':'c'*64,'skus':[
+                {'skuId':'pdc-one','merchantCode':code}, {'skuId':'pdc-two','merchantCode':code}]}))
+        assert client.get(lookup, headers=admin).status_code == 409
         app.state.product_library_transport = httpx.MockTransport(lambda request: httpx.Response(503))
         assert client.get(lookup, headers=admin).status_code == 503
+
+
+def test_code_allocation_rolls_back_and_keeps_existing_upstream_code(tmp_path):
+    app, _, _ = setup_app(tmp_path)
+    with TestClient(app):
+        candidate = SimpleNamespace(platform='douyin', product_id='987654321', category_path=['厨房'])
+        payload = {'skus':[{'skuId':'first','specs':[]}, {'skuId':'existing','merchantCode':'KEEP-01','specs':[]}]}
+        with pytest.raises(RuntimeError):
+            with app.state.database.sessions.begin() as session:
+                assign_new_capture_codes(session, candidate, payload, 1)
+                raise RuntimeError('synthetic rollback')
+        with app.state.database.sessions.begin() as session:
+            assign_new_capture_codes(session, candidate, payload, 2)
+        with app.state.database.sessions() as session:
+            rows = with_merchant_codes(candidate, payload, session)['skus']
+            assert rows[0]['merchantCode'] == 'SYCF000001'
+            assert rows[1]['merchantCode'] == 'KEEP-01'
