@@ -154,7 +154,7 @@ def _apply_report(service, principal, worker, report, now):
             raise DomainError(409, '采集任务已结束')
         if report.status == 'saved':
             existing = session.get(CapturedProduct, candidate.id)
-            if not existing or existing.payload_sha256 != digest or existing.submission_id != row.id:
+            if not existing or (existing.original_payload_sha256 or existing.payload_sha256) != digest or existing.submission_id != row.id:
                 raise DomainError(409, '重复回传的商品资料不一致')
         return
     if row.state != 'running':
@@ -162,7 +162,7 @@ def _apply_report(service, principal, worker, report, now):
     if report.status == 'saved':
         existing = session.get(CapturedProduct, candidate.id)
         if existing:
-            if existing.submission_id != row.id or existing.payload_sha256 != digest:
+            if existing.submission_id != row.id or (existing.original_payload_sha256 or existing.payload_sha256) != digest:
                 raise DomainError(409, '该商品已有不同的采集资料')
         else:
             from app.sourcing.sku_codes import assign_new_capture_codes
@@ -174,6 +174,11 @@ def _apply_report(service, principal, worker, report, now):
     row.message = _message(report.message) or ('已采集到运营中心' if report.status == 'saved' else None)
     row.error_code = 'COLLECTION_FAILED' if report.status == 'failed' else None
     row.updated_at = now
+    if report.status in ('saved', 'failed'):
+        from app.reporting.events import item_result
+        item_result(session, candidate, 'collection.saved' if report.status == 'saved' else 'collection.failed',
+                    'collection:'+row.task_id+':'+report.status,
+                    status='completed' if report.status == 'saved' else 'failed')
     if row.state == 'completed':
         session.add(NativeCollectionReceipt(task_id=row.task_id, candidate_id=candidate.id, job_id=row.id,
             browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))

@@ -335,9 +335,6 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
             or job.lease_id != str(body.lease_id)):
         raise DomainError(404, '货源任务不存在或不属于该 Worker')
     candidate = svc.candidate(principal, job.candidate_id)
-    capture = svc.session.get(CapturedProduct, candidate.id)
-    if capture is None or capture.payload_sha256 != job.capture_sha256:
-        raise DomainError(409, '采集资料已变化')
     try:
         result = (_search_result(body.result) if job.operation == 'search' else
                   DetailResult.model_validate(body.result).model_dump(mode='json', by_alias=True)) if body.status == 'success' else None
@@ -351,6 +348,9 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
         if job.result_sha256 != digest:
             raise DomainError(409, '重复回传结果不一致')
         return {'acknowledged':True}
+    capture = svc.session.get(CapturedProduct, candidate.id)
+    if capture is None or capture.payload_sha256 != job.capture_sha256:
+        raise DomainError(409, '采集资料已变化')
     if job.state != 'running' or job.lease_until is None or job.lease_until < now:
         raise DomainError(409, '货源任务租约已过期')
     no_account = body.status == 'failed' and body.error_code == 'NO_AVAILABLE_ACCOUNT'

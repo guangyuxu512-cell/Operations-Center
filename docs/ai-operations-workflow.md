@@ -1,0 +1,35 @@
+# 运营中心自动入池、SKU 删除和状态汇总
+
+运营中心 API Base：`https://center.mysiyuai.top/operations/api/v1`。认证使用运营中心独立 API Token；凭据由运行环境安全提供，不写进手册、结果或日志。商品库仍使用自己的 Token。
+
+## 长期策略自动入候选池
+
+先调用 `GET /capabilities`，确认 `selectionExecution` 和 `selectionAutoWriteback` 都为 true。`GET /groups` 读取分组，长期策略的 `targetGroupId` 指定目标候选分组；省略时为“待采集”。创建 `POST /strategies` 或带 `expectedVersion` 更新 `PUT /strategies/{strategyId}` 时设置 `autoWriteback: true`。Token 需要相应的 `strategy.read`、`strategy.write`、`group.read` 等权限，只能选择自身范围内的分组。旧策略的自动入池默认关闭，临时选品不自动入池。
+
+榜单运行的条件和目标组在触发时固定；策略后续修改不改变已在途运行。运行状态 `succeeded` 或 `partial` 后，结果中的商品由后台自动入组，无需 AI 为每件商品重复调用创建接口。被平台支持的榜单条件会生效；`aiCriteria` 和受限基础信息条件没有自动判断能力，不能与自动入池一起启用，也不要将它们当作已筛选。`selectionContext` 保存本次 `selectionRunId`、品牌、价格段和 `actualDateRange`。
+
+`GET /selection-runs/{runId}?offset=0&limit=200` 的 `itemsTotal` 是当前结果总数；`writebackState` 为 `disabled`、`pending`、`running`、`completed` 或 `partial`。终态 `written`、`dup`、`skippedTerminal`、`failed` 的总和等于该次全部结果条数；它们是整次运行的汇总，不是当前分页的条数。`dup` 为池中已有商品，`skippedTerminal` 为已记录淘汰、无货源或已转入。若 `writebackState=partial`，有 `selection.run` 和 `candidate.write` 的 Token 可调用 `POST /selection-runs/{runId}/writeback/retry` 重试失败项；重复处理不会重复建候选。
+
+旧数据中仍存在的淘汰、无货源和已转入记录会在迁移时登记终局；此前已被彻底删除且没有留下记录的历史商品无法反推。自动入池只负责写入运营中心候选组，不表示已采集或已转入商品库。
+
+## 无货源 SKU 直接删除
+
+先 `GET /candidates/{candidateId}/capture` 取得当前 `captureVersion` 和真实 `product.skus[].skuId`。AI 按用户规则确认不需要的 SKU 后调用 `POST /candidates/{candidateId}/sourcing/skus/delete`，需要 `candidate.source`、`collection.read` 和候选所属分组权限：
+
+```json
+{"requestId":"<UUID>","captureVersion":"<当前采集版本>","skuIds":["<需删除的SKU ID>"]}
+```
+
+响应含新 `captureVersion`、`deletedSkuIds` 和 `remainingSkuCount`。这是实际从运营中心的待转入资料中删除 SKU，不是隐藏或排除标记；剩余 SKU 的商家编码、货源和定价继续对应。SKU 没有图片仍可处理。网络中断时使用相同 `requestId` 和相同请求体重试；不同请求使用新 UUID。409 时读取最新采集版本和货源任务状态，不可覆盖其他处理。货源任务未结束或转库已开始时不能删除。全部 SKU 删除后不能转入商品库。完成匹配和定价后，现有转库接口只提交剩余 SKU。
+
+## AI 分组状态和汇总
+
+AI 显式上报自己的工作状态：`POST /ai-workflow/group-status`，权限为 `ai.group_status.write`、`group.read`，并限定可访问的候选分组：
+
+```json
+{"eventId":"<UUID>","groupId":"<分组UUID>","actorId":"sourcing-ai","actorName":"找货源AI","status":"working","ttlSeconds":120}
+```
+
+状态可以是 `working`、`waiting`、`paused`、`idle`、`offline`、`unknown`、`completed` 或 `failed`；`ttlSeconds` 为 30–3600。每次新的状态使用新 `eventId`；网络不确定时原样重试旧事件。响应中的 `stateSequence` 保证同一分组同一 AI 的顺序，`delivery` 显示 `pending`、`delivered` 或 `conflict`。查询 `GET /ai-workflow/group-status?groupId=...&actorId=...`；`leaseState=unconfirmed` 表示状态过期未确认，不等于任务失败。
+
+运营中心在业务事务中持久保存并异步回传候选创建、采集成功或失败、货源匹配就绪和转入商品库的结果，以及选品运行状态；分组商品数量另以快照汇总。中控汇总读取接口仍按昨晚的统一协议使用。业务事件和 AI 的状态属于不同数据：后台不会臆造哪个 AI 在工作，AI 要显式上报。汇总仅覆盖功能启用后的事件，不自动虚构历史记录；发布和来源绑定的实际状态以部署验收结果为准。

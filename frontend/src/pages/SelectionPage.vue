@@ -32,6 +32,8 @@ const error = ref('')
 const permissions = ref(new Set<string>())
 const capabilities = ref<Capabilities>({ selectionExecution: false, centralSchedule: false, collector: false })
 const strategies = ref<Strategy[]>([])
+const strategyGroupId = ref<string | null>(null)
+const visibleStrategies = computed(() => strategyGroupId.value ? strategies.value.filter(row => row.targetGroupId === strategyGroupId.value) : strategies.value)
 const selectionShops = ref<SelectionShop[]>([])
 const selectionShopsLoading = ref(false)
 const selectionShopsError = ref('')
@@ -148,6 +150,8 @@ const columns: DataTableColumns<Candidate> = [
 
 const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
   { title: '策略名称', key: 'name', minWidth: 220 },
+  { title: '目标分组', key: 'targetGroupId', width: 140, render: row => groups.value.find(group => group.groupId === row.targetGroupId)?.name ?? '待采集' },
+  { title: '自动入池', key: 'autoWriteback', width: 100, render: row => row.autoWriteback ? (capabilities.value.selectionAutoWriteback ? '开启' : '待启用') : '关闭' },
   { title: '店铺', key: 'platformShopId', minWidth: 160,
     render: row => {
       const id = row.conditions.platformShopId
@@ -189,6 +193,9 @@ const runColumns: DataTableColumns<SelectionRun> = [
   { title: '策略名称', key: 'strategyName', minWidth: 200 },
   { title: '发起时间', key: 'createdAt', minWidth: 180, render: row => new Date(row.createdAt * 1000).toLocaleString('zh-CN') },
   { title: '状态', key: 'state', width: 120, render: row => runStates[row.state] ?? row.state },
+  { title: '自动入池', key: 'writebackState', width: 150, render: row => row.writebackState === 'completed' ? `已入 ${row.written ?? 0}`
+    : row.writebackState === 'partial' ? '部分失败' : row.writebackState === 'failed' ? '未完成'
+      : row.writebackState === 'pending' || row.writebackState === 'running' ? '处理中' : '未开启' },
   { title: '原因', key: 'errorCode', minWidth: 160, render: row => row.errorCode ? errorLabels[row.errorCode] ?? row.errorCode : '—' },
   { title: '操作', key: 'action', width: 100, render: row => h(NButton, { text: true, type: 'primary',
     onClick: () => openRun(row.runId) }, { default: () => '查看' }) },
@@ -279,6 +286,12 @@ async function openRun(id: string) {
     detailDialog.value = true
   }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
+}
+
+async function retryWriteback() {
+  if (!detail.value) return
+  try { await api.retryWriteback(detail.value.runId); await refreshRunDetail(detail.value.runId); message.success('已重试') }
+  catch (failure) { message.error(failure instanceof Error ? failure.message : '重试失败') }
 }
 
 let detailPolling = false
@@ -530,8 +543,9 @@ onMounted(async () => {
   runTimer = window.setInterval(() => {
     if (activeTab.value === 'candidates') void refreshCandidateCollections()
     if (activeTab.value === 'runs' && can('selection.read') && !runsLoading.value
-        && runs.value.some(run => run.state === 'queued' || run.state === 'running')) void loadRuns()
-    if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running')) void refreshRunDetail(detail.value.runId)
+        && runs.value.some(run => run.state === 'queued' || run.state === 'running' || run.writebackState === 'pending' || run.writebackState === 'running')) void loadRuns()
+    if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running'
+        || detail.value.writebackState === 'pending' || detail.value.writebackState === 'running')) void refreshRunDetail(detail.value.runId)
   }, 5000)
 })
 onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
@@ -571,8 +585,8 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </section>
     </template>
     <section v-else-if="activeTab === 'strategies'" class="results">
-      <div class="result-actions"><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
-      <DataTable :columns="strategyColumns" :data="strategies" :loading="strategyLoading" :error="strategyError"
+      <div class="result-actions"><NSelect v-model:value="strategyGroupId" clearable :options="targetOptions" placeholder="全部分组" style="width: 180px" /><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
+      <DataTable :columns="strategyColumns" :data="visibleStrategies" :loading="strategyLoading" :error="strategyError"
         viewport="fill" show-header-when-empty empty-description="暂无选品策略" @retry="loadStrategies" />
     </section>
     <section v-else class="results">
@@ -628,6 +642,10 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         <NButton type="primary" :loading="scheduleSaving" @click="saveSchedule">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="detailDialog" preset="card" title="获取结果" class="detail-modal">
+      <NSpace v-if="detail?.writebackState && detail.writebackState !== 'disabled'" align="center">
+        <span>入池 {{ detail.written ?? 0 }} · 已存在 {{ detail.dup ?? 0 }} · 终局跳过 {{ detail.skippedTerminal ?? 0 }} · 失败 {{ detail.failed ?? 0 }}</span>
+        <NButton v-if="detail.writebackState === 'partial' && can('selection.run') && can('candidate.write')" text type="primary" @click="retryWriteback">重试入池</NButton>
+      </NSpace>
       <div v-if="detail?.actualDateRange" class="detail-period">
         数据日期：{{ detail.actualDateRange.beginDate.slice(0, 10) }} 至 {{ detail.actualDateRange.endDate.slice(0, 10) }}
       </div>
@@ -647,7 +665,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </div>
     </NModal>
     <StrategyDialog v-model:show="strategyDialog" :strategy="editingStrategy"
-      :can-load="capabilities.selectionExecution && can('selection.run')" :shops="selectionShops"
+      :can-load="capabilities.selectionExecution && can('selection.run')" :shops="selectionShops" :groups="groups"
       :shops-loading="selectionShopsLoading" :shops-error="selectionShopsError"
       @reload-shops="loadSelectionShops" @saved="loadStrategies" />
   </div>
@@ -682,7 +700,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
   background: var(--bg-surface);
 }
 .pagination { display: flex; flex: 0 0 auto; justify-content: space-between; align-items: center; margin-top: auto; padding-top: var(--space-4); color: var(--text-secondary); }
-.result-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; padding-bottom: var(--space-3); }
+.result-actions { display: flex; flex: 0 0 auto; justify-content: flex-end; gap: var(--space-3); padding-bottom: var(--space-3); }
 .detail-modal { width: min(900px, 95vw); }
 .detail-table { display: flex; height: min(65vh, 560px); min-height: 0; flex-direction: column; }
 .detail-period { color: var(--text-secondary); margin-bottom: var(--space-2); }

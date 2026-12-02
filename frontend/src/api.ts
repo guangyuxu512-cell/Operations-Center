@@ -45,10 +45,13 @@ export interface Strategy {
   conditions: Record<string, unknown>
   enabled: boolean
   version: number
+  targetGroupId?: string | null
+  autoWriteback?: boolean
 }
 
 export interface Capabilities {
   selectionExecution: boolean
+  selectionAutoWriteback?: boolean
   centralSchedule: boolean
   collector: boolean
 }
@@ -96,6 +99,13 @@ export interface SelectionRun {
   strategyName?: string
   state: 'queued' | 'running' | 'succeeded' | 'partial' | 'failed'
   errorCode: string | null
+  targetGroupId?: string | null
+  writebackState?: 'disabled' | 'pending' | 'running' | 'completed' | 'partial' | 'failed'
+  written?: number
+  dup?: number
+  skippedTerminal?: number
+  failed?: number
+  writebackErrorCode?: string | null
   createdAt: number
   items?: SelectionItem[]
   itemsTotal?: number
@@ -218,15 +228,15 @@ export const api = {
       method: 'PATCH', body: JSON.stringify({ groupId }),
     }),
   strategies: () => request<{ items: Strategy[] }>('/api/v1/strategies'),
-  createStrategy: (name: string, conditions: Record<string, unknown>, enabled: boolean) =>
+  createStrategy: (name: string, conditions: Record<string, unknown>, enabled: boolean, targetGroupId?: string | null, autoWriteback?: boolean) =>
     request<Strategy>('/api/v1/strategies', {
-      method: 'POST', body: JSON.stringify({ name, conditions, enabled }),
+      method: 'POST', body: JSON.stringify({ name, conditions, enabled, targetGroupId, autoWriteback }),
     }),
-  updateStrategy: (strategy: Strategy, name: string, conditions: Record<string, unknown>, enabled: boolean) =>
+  updateStrategy: (strategy: Strategy, name: string, conditions: Record<string, unknown>, enabled: boolean, targetGroupId?: string | null, autoWriteback?: boolean) =>
     request<Strategy>(`/api/v1/strategies/${encodeURIComponent(strategy.strategyId)}`, {
       method: 'PUT',
       body: JSON.stringify({
-        name, conditions, enabled,
+        name, conditions, enabled, targetGroupId, autoWriteback,
         expectedVersion: strategy.version,
       }),
     }),
@@ -239,6 +249,7 @@ export const api = {
     method: 'POST', body: JSON.stringify({ submissionKey, expectedVersion: strategy.version }),
   }),
   selectionRuns: () => request<{ items: SelectionRun[] }>('/api/v1/selection-runs'),
+  retryWriteback: (id: string) => request<SelectionRun>(`/api/v1/selection-runs/${encodeURIComponent(id)}/writeback/retry`, { method: 'POST' }),
   selectionRun: (id: string, offset?: number, limit?: number) => request<SelectionRun>(
     `/api/v1/selection-runs/${encodeURIComponent(id)}${limit === undefined ? '' : `?offset=${offset ?? 0}&limit=${limit}`}`),
   requestBasic: (productIds: string[], runId?: string, requestKey?: string, platformShopId?: string) =>

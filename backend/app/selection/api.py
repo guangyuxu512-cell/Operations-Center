@@ -35,6 +35,7 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
     settings = request.app.state.settings
     return {"selectionExecution": bool(settings.selection_enabled and settings.center_origin
                                         and settings.center_token and settings.public_origin),
+            "selectionAutoWriteback": settings.selection_auto_writeback_enabled,
             "centralSchedule": bool(settings.local_schedule_enabled or (settings.central_schedule_enabled and settings.center_origin
                                     and settings.center_token and settings.center_team_id)), "collector": bool(settings.collector_enabled and
                                          (settings.native_collector_enabled or (settings.collector_origin and
@@ -157,8 +158,9 @@ def get_native_capture(candidate_id: UUID, svc: Service,
 
 
 @router.get("/strategies")
-def strategies(svc: Service, principal: Annotated[Principal, Depends(require_permission("strategy.read"))]):
-    return {"items": svc.strategies(principal)}
+def strategies(svc: Service, principal: Annotated[Principal, Depends(require_permission("strategy.read"))],
+               target_group_id: Annotated[UUID | None, Query(alias='targetGroupId')] = None):
+    return {"items": svc.strategies(principal, str(target_group_id) if target_group_id else None)}
 
 
 @router.post("/strategies", status_code=201)
@@ -174,11 +176,7 @@ def update_strategy(strategy_id: UUID, body: StrategyUpdate, svc: Service,
 
 
 def _schedule_strategy(svc: SelectionService, principal: Principal, strategy_id: UUID) -> Strategy:
-    svc.allow_strategies(principal)
-    strategy = svc.session.get(Strategy, str(strategy_id))
-    if strategy is None:
-        raise DomainError(404, '选品策略不存在')
-    return strategy
+    return svc.strategy(principal, str(strategy_id))
 
 
 async def _center_schedule(request: Request, method: str, strategy_id: UUID, *, body=None, runs=False):
@@ -253,7 +251,7 @@ def scheduled_selection(body: ScheduledSubmission, request: Request, svc: Servic
 @router.post("/strategies/{strategy_id}/runs", status_code=202)
 def run_strategy(strategy_id: UUID, body: RunSubmission, request: Request, svc: Service,
                  principal: Annotated[Principal, Depends(require_permission("selection.run"))]):
-    svc.allow_strategies(principal)
+    svc.strategy(principal, str(strategy_id))
     return create_run(svc.session, request.app.state.settings, str(strategy_id),
                       str(body.submission_key), body.expected_version, end_date=body.end_date)
 
@@ -283,7 +281,6 @@ def basic_request(request_id: UUID, svc: Service,
 @router.get('/selection-shops')
 async def mapped_selection_shops(request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
-    svc.allow_strategies(principal)
     return await selection_shops(request.app.state.settings,
                                  transport=getattr(request.app.state, 'center_transport', None))
 
@@ -292,7 +289,6 @@ async def mapped_selection_shops(request: Request, svc: Service,
 async def request_categories(request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.run'))],
         body: CategoryQueryInput | None = None):
-    svc.allow_strategies(principal)
     return await create_categories(svc.session, request.app.state.settings,
                                    platform_shop_id=body.platform_shop_id if body else None,
                                    transport=getattr(request.app.state, 'center_transport', None))
@@ -301,7 +297,6 @@ async def request_categories(request: Request, svc: Service,
 @router.get('/selection-categories/{query_id}')
 def get_categories(query_id: UUID, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.read'))]):
-    svc.allow_strategies(principal)
     return categories_result(svc.session, str(query_id))
 
 
@@ -310,14 +305,33 @@ def get_run(run_id: UUID, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.read'))],
         offset: Annotated[int, Query(ge=0)] = 0,
         limit: Annotated[int | None, Query(ge=1, le=200)] = None):
-    svc.allow_strategies(principal)
+    run = svc.session.get(SelectionRun, str(run_id))
+    if run is None or (principal.groups is not None and run.target_group_id not in principal.groups):
+        raise DomainError(404, '选品任务不存在')
     if offset and limit is None:
         raise DomainError(422, '分页需要指定 limit')
     return run_result(svc.session, str(run_id), offset, limit)
 
 
+@router.post('/selection-runs/{run_id}/writeback/retry', status_code=202)
+def retry_writeback(run_id: UUID, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
+    if not principal.has('candidate.write'):
+        raise DomainError(403, '需要候选商品写入权限')
+    run = svc.session.scalar(select(SelectionRun).where(SelectionRun.id == str(run_id)).with_for_update())
+    if run is None or (principal.groups is not None and run.target_group_id not in principal.groups):
+        raise DomainError(404, '选品任务不存在')
+    if not request.app.state.settings.selection_auto_writeback_enabled or run.writeback_state == 'disabled':
+        raise DomainError(409, '该任务未启用自动入池')
+    if run.state not in ('succeeded', 'partial'):
+        raise DomainError(409, '选品任务尚未结束')
+    if run.writeback_state == 'partial':
+        run.writeback_state, run.writeback_error = 'pending', None
+        svc.commit()
+    return run_read(run)
+
+
 @router.get('/selection-runs')
 def list_runs(svc: Service, principal: Annotated[Principal, Depends(require_permission('selection.read'))],
               limit: Annotated[int, Query(ge=1, le=100)] = 30):
-    svc.allow_strategies(principal)
-    return recent_runs(svc.session, limit)
+    return recent_runs(svc.session, limit, principal.groups)

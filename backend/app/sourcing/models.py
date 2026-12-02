@@ -55,12 +55,22 @@ class SourceMatch(Base):
 
 
 class SourcingDraft(Base):
-    """AI decisions are separate from the immutable original collection receipt."""
+    """AI decisions are separate from the current local collection product."""
     __tablename__ = 'ops_sourcing_drafts'
     candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
     capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SkuDeletionReceipt(Base):
+    """Idempotency receipt for a caller's explicit batch deletion."""
+    __tablename__ = 'ops_sku_deletion_receipts'
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    request_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    result: Mapped[dict] = mapped_column(JSON, nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class SourcingJob(Base):

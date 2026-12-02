@@ -25,6 +25,8 @@ from app.rpa_queue import models as rpa_queue_models  # Register direct executio
 from app.rpa_queue.api import router as direct_worker_router
 from app.rpa_queue.reconcile import run_forever as reconcile_direct_workers
 from app.selection.schedules import run_forever as run_selection_schedules
+from app.reporting.api import router as reporting_router
+from app.reporting.dispatcher import run_forever as report_forever
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -42,6 +44,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         store_sync = None
         local_schedule = None
         direct_reconcile = None
+        reporting = None
         if settings.selection_enabled:
             if not settings.center_origin or not settings.center_token or not settings.public_origin:
                 raise RuntimeError('Worker 选品连接未配置')
@@ -56,6 +59,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 direct_reconcile = asyncio.create_task(reconcile_direct_workers(app), name='operations-direct-reconcile')
         if settings.collector_enabled and (settings.collector_submit_token or settings.collector_dispatch_token):
             collection_sync = asyncio.create_task(sync_collection_forever(app), name='operations-collection-sync')
+        if settings.reporting_enabled:
+            reporting = asyncio.create_task(report_forever(app), name='operations-reporting')
         try:
             yield
         finally:
@@ -79,6 +84,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 direct_reconcile.cancel()
                 with suppress(asyncio.CancelledError):
                     await direct_reconcile
+            if reporting is not None:
+                reporting.cancel()
+                with suppress(asyncio.CancelledError):
+                    await reporting
             app.state.database.engine.dispose()
 
     app = FastAPI(title="运营中心", lifespan=lifespan)
@@ -93,6 +102,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(store_products_router)
     app.include_router(store_products_delivery_router)
     app.include_router(direct_worker_router)
+    app.include_router(reporting_router)
 
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError):

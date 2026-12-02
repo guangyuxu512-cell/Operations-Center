@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session, sessionmaker
 
 from app.config import Settings
 from app.selection.models import Base, Group, READY_GROUP_ID, SOURCE_GROUP_ID
+from app.reporting import models as reporting_models  # Register reporting tables for local tests.
 
 
 class Database:

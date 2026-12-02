@@ -132,6 +132,8 @@ def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
         payload['ready'] = all(item.get('status') == 'matched' and item.get('unitPrice') is not None
                                and item.get('salePrice') is not None for item in rows)
     draft.payload, draft.updated_at = payload, int(time.time())
+    svc.session.flush()
+    report_ready(svc, principal, candidate_id)
     svc.commit()
     return read(svc, principal, candidate_id)
 
@@ -244,6 +246,13 @@ def read(svc, principal, candidate_id):
             'offers':[offer_read(offer) for offer in offers], 'ready':ready, 'skus':results}
 
 
+def report_ready(svc, principal, candidate_id):
+    value = read(svc, principal, candidate_id)
+    if value and value.get('ready') and not value.get('stale'):
+        from app.reporting.events import item_result
+        item_result(svc.session, svc.candidate(principal, candidate_id), 'sourcing.ready', 'sourcing:'+candidate_id)
+
+
 def save(svc, principal, candidate_id, body: DraftInput):
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
@@ -341,5 +350,6 @@ def save(svc, principal, candidate_id, body: DraftInput):
     else:
         row.capture_sha256, row.payload, row.updated_at = body.capture_version, payload, now
     svc.session.flush()
+    report_ready(svc, principal, candidate_id)
     svc.commit()
     return read(svc, principal, candidate_id)

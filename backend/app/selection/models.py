@@ -54,6 +54,8 @@ class Strategy(Base):
     name: Mapped[str] = mapped_column(String(120), nullable=False)
     name_key: Mapped[str] = mapped_column(String(200), nullable=False)
     conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
+    target_group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='RESTRICT'))
+    auto_writeback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))
     enabled: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     version: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
@@ -102,6 +104,14 @@ class SelectionRun(Base):
     strategy_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_strategies.id", ondelete="RESTRICT"))
     strategy_version: Mapped[int | None] = mapped_column(Integer)
     conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
+    target_group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='RESTRICT'))
+    writeback_state: Mapped[str] = mapped_column(String(24), nullable=False, default='disabled', server_default='disabled')
+    writeback_written: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    writeback_dup: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    writeback_skipped_terminal: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    writeback_failed: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default='0')
+    writeback_at: Mapped[int | None] = mapped_column(Integer)
+    writeback_error: Mapped[str | None] = mapped_column(String(64))
     state: Mapped[str] = mapped_column(String(24), nullable=False)
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(Integer, nullable=False, index=True)
@@ -184,6 +194,25 @@ class SelectionItem(Base):
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class CandidateTerminal(Base):
+    __tablename__ = 'ops_candidate_terminals'
+    platform: Mapped[str] = mapped_column(String(24), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    reason: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class SelectionWriteback(Base):
+    __tablename__ = 'ops_selection_writebacks'
+    __table_args__ = (CheckConstraint("outcome IN ('written','dup','skipped_terminal','failed')", name='ck_ops_writeback_outcome'),)
+    run_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_selection_runs.id', ondelete='CASCADE'), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    outcome: Mapped[str] = mapped_column(String(24), nullable=False)
+    candidate_id: Mapped[str | None] = mapped_column(String(36))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class CollectionSubmission(Base):
     __tablename__ = 'ops_collection_submissions'
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
@@ -242,6 +271,8 @@ class CapturedProduct(Base):
                                                nullable=False, unique=True)
     payload: Mapped[dict] = mapped_column(JSON, nullable=False)
     payload_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    # The original collector receipt keeps its digest when the local SKU list is edited.
+    original_payload_sha256: Mapped[str | None] = mapped_column(String(64))
     captured_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 

@@ -23,6 +23,8 @@
 `product.mainImages` 和 `product.skus`。每个可识别 SKU 的 `merchantCode` 由系统稳定生成，
 已有有效编码优先保留。不要重新编造或更换这些编码；无法唯一识别的规格要先核对。
 采集的 `priceSource: preset` 是默认售价，不是货源价。
+
+无需上架、确实没有货源的 SKU 可直接删除，操作方式和幂等要求见 `ai-operations-workflow.md`。删除后请重新读取 `captureVersion` 并仅对剩余 SKU 匹配和定价；已有商品库商品不会被此操作删除。
 历史商家编码原样保留；新采集且没有编码的 SKU 使用 `SY`、末级类目拼音首字母和递增序号，
 例如 `SYCF000001`。没有类目时使用 `SYWFL`；编码一经生成即固定，类目变更不重编。
 

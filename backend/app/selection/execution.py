@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from app.config import Settings
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
-from app.selection.models import SelectionDispatch, SelectionItem, SelectionRun, Strategy
+from app.selection.models import READY_GROUP_ID, SelectionDispatch, SelectionItem, SelectionRun, Strategy
 from app.selection.request_mapping import SelectionMappingError, prepare_selection
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
@@ -28,7 +28,10 @@ def category_from_rank_data(data):
 
 def run_read(row: SelectionRun) -> dict:
     return {'runId': row.id, 'submissionKey': row.submission_key, 'strategyId': row.strategy_id, 'strategyVersion': row.strategy_version,
-            'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at}
+            'state': row.state, 'errorCode': row.error_code, 'createdAt': row.created_at, 'updatedAt': row.updated_at,
+            'targetGroupId':row.target_group_id, 'writebackState':row.writeback_state,
+            'written':row.writeback_written, 'dup':row.writeback_dup, 'skippedTerminal':row.writeback_skipped_terminal,
+            'failed':row.writeback_failed, 'writebackAt':row.writeback_at, 'writebackErrorCode':row.writeback_error}
 
 
 def create_run(session: Session, settings: Settings, strategy_id: str, submission_key: str, expected_version: int,
@@ -55,13 +58,20 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
         raise DomainError(422, '选品条件不受支持或不完整') from None
     if not conditions.platform_shop_id:
         raise DomainError(409, '请先为策略选择店铺')
+    if strategy.auto_writeback and (conditions.ai_criteria or conditions.bad_comment_rate_max is not None
+                                    or conditions.first_on_shelf_after is not None):
+        raise DomainError(422, '自动入池包含未自动判断的条件')
     now = int(time.time())
     run_conditions = dict(strategy.conditions)
     if end_date is not None:
         run_conditions['endDate'] = end_date.isoformat()
     row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=strategy.id,
-        strategy_version=strategy.version, conditions=run_conditions, state='queued', created_at=now, updated_at=now)
+        strategy_version=strategy.version, conditions=run_conditions, target_group_id=strategy.target_group_id or READY_GROUP_ID,
+        writeback_state='pending' if settings.selection_auto_writeback_enabled and strategy.auto_writeback else 'disabled',
+        state='queued', created_at=now, updated_at=now)
     session.add(row)
+    from app.reporting.events import selection_status
+    selection_status(session, row)
     try:
         if commit:
             session.commit()
@@ -102,6 +112,8 @@ def create_direct_run(session: Session, settings: Settings, conditions: Strategy
     row = SelectionRun(id=str(uuid4()), submission_key=submission_key, strategy_id=None, strategy_version=None,
         conditions=data, state='queued', created_at=now, updated_at=now)
     session.add(row)
+    from app.reporting.events import selection_status
+    selection_status(session, row)
     try:
         session.commit()
     except IntegrityError:
@@ -153,10 +165,11 @@ def run_result(session: Session, run_id: str, offset: int = 0, limit: int | None
     return result
 
 
-def recent_runs(session: Session, limit: int = 30) -> dict:
-    rows = session.execute(select(SelectionRun, Strategy.name)
-        .outerjoin(Strategy, Strategy.id == SelectionRun.strategy_id)
-        .order_by(SelectionRun.created_at.desc(), SelectionRun.id.desc()).limit(limit)).all()
+def recent_runs(session: Session, limit: int = 30, allowed_groups=None) -> dict:
+    query = select(SelectionRun, Strategy.name).outerjoin(Strategy, Strategy.id == SelectionRun.strategy_id)
+    if allowed_groups is not None:
+        query = query.where(SelectionRun.target_group_id.in_(allowed_groups))
+    rows = session.execute(query.order_by(SelectionRun.created_at.desc(), SelectionRun.id.desc()).limit(limit)).all()
     return {'items': [{**run_read(row), 'strategyName': name or '临时选品'} for row, name in rows]}
 
 
@@ -220,6 +233,8 @@ def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: d
         run = session.get(SelectionRun, run_id)
         if run is not None:
             run.state, run.error_code, run.updated_at = 'running', None, now
+            from app.reporting.events import selection_status
+            selection_status(session, run)
     try:
         if commit:
             session.commit()

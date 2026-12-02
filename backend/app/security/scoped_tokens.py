@@ -23,6 +23,7 @@ PERMISSIONS = {
     "candidate.move": "调整候选商品分组",
     "candidate.source": "记录货源判断",
     "group.read": "查看分组",
+    "ai.group_status.write": "上报 AI 分组状态",
     "group.create": "创建分组",
     "group.update": "修改分组",
     "group.delete": "删除空分组",
