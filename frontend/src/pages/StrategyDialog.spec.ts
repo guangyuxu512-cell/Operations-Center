@@ -3,6 +3,7 @@ import { NConfigProvider, NInput, NMessageProvider, NSelect, NSwitch, NTreeSelec
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import StrategyDialog from './StrategyDialog.vue'
+import type { Group } from '@/api'
 
 const calls = vi.hoisted(() => ({ requestCategories: vi.fn(), createStrategy: vi.fn() }))
 vi.mock('@/api', () => ({ api: { requestCategories: calls.requestCategories, createStrategy: calls.createStrategy } }))
@@ -64,7 +65,7 @@ it('平台拒绝时显示实际业务码，不把它误判为失效', async () =
 
 it('策略可以选择目标组并启用自动入池', async () => {
   const shops = [{ platformShopId: '123', shopName: '店铺 A', available: true, reason: null }]
-  const groups = [{ groupId:'ready', name:'待采集', purpose:'ready', productCount:0 },
+  const groups: Group[] = [{ groupId:'ready', name:'待采集', purpose:'ready', productCount:0 },
     { groupId:'custom', name:'自定义组', purpose:'custom', productCount:0 }]
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(StrategyDialog, {
