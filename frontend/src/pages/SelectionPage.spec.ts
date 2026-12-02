@@ -119,19 +119,15 @@ it.each([
   wrapper.unmount()
 })
 
-it('结果可预览图片并仅对选中的商品获取上架时间和差评率', async () => {
+it('结果预览图片且不展示或触发受限制的基础信息', async () => {
   calls.permissions.mockResolvedValue({ items: [
     { id: 'selection.read', canGrant: true }, { id: 'selection.run', canGrant: true },
   ] })
   const items = ['101','102','103'].map(productId => ({ productId, rank: 1, categoryPath: ['厨房'],
     rankData: { product_info: { image_url: `https://example.test/${productId}.png` } },
-    basicState: 'not_requested', basicData: null }))
+    basicState: 'success', basicData: { first_on_shelf_time:'2026-01-01', bad_comment_rate:{value:{value:0.001,unit:4}} } }))
   const run = { runId:'run-1', strategyId:'strategy-1', state:'succeeded', errorCode:null, createdAt:1, items }
-  calls.selectionRun.mockResolvedValueOnce(run).mockResolvedValue({ ...run, items:items.map(item => ({ ...item,
-    basicState:'success', basicData:{ first_on_shelf_time:'2026-01-01', bad_comment_rate:{value:{value:0.001,unit:4}},
-      cid_info:['不应显示的字段'] } })) })
-  calls.requestBasic.mockResolvedValue({ basicRequestId:'batch-1', state:'queued' })
-  vi.stubGlobal('crypto', { randomUUID: () => '6d65eb61-4321-46a9-8b61-b94ddcf83771' })
+  calls.selectionRun.mockResolvedValue(run)
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
   }) })
@@ -142,20 +138,14 @@ it('结果可预览图片并仅对选中的商品获取上架时间和差评率'
   await wrapper.findAll('button').find(button => button.text() === '查看')!.trigger('click')
   await flushPromises()
   expect(document.querySelector('img[src="https://example.test/101.png"]')).not.toBeNull()
-  const table = wrapper.findAllComponents(DataTable).find(component => (component.props('data') as unknown[]).length === 3)!
-  table.vm.$emit('update:checkedRowKeys', ['101','102','103'])
-  await flushPromises()
-  const button = Array.from(document.querySelectorAll('button')).find(element => element.textContent?.trim() === '获取基础信息')!
-  button.click()
-  await flushPromises()
-  expect(calls.requestBasic).toHaveBeenCalledWith(['101','102','103'], 'run-1', '6d65eb61-4321-46a9-8b61-b94ddcf83771')
-  expect(document.body.textContent).toContain('2026-01-01')
-  expect(document.body.textContent).toContain('0.10%')
-  expect(document.body.textContent).not.toContain('不应显示的字段')
+  expect(document.body.textContent).not.toContain('上架时间')
+  expect(document.body.textContent).not.toContain('差评率')
+  expect(document.body.textContent).not.toContain('获取基础信息')
+  expect(calls.requestBasic).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
-it('选品结果按页读取，切换页后清除选择', async () => {
+it('选品结果按页读取', async () => {
   const item = (productId: string) => ({ productId, rank: 1, categoryPath: [],
     rankData: null, basicState: 'not_requested', basicData: null })
   calls.selectionRun.mockImplementation(async (_id: string, offset: number, limit: number) => ({
@@ -173,14 +163,10 @@ it('选品结果按页读取，切换页后清除选择', async () => {
   await wrapper.findAll('button').find(button => button.text() === '查看')!.trigger('click')
   await flushPromises()
   expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 0, 20)
-  const table = wrapper.findAllComponents(DataTable).find(component =>
-    (component.props('data') as { productId?: string }[]).some(row => row.productId === '10001'))!
-  table.vm.$emit('update:checkedRowKeys', ['10001'])
   const pagination = wrapper.findAllComponents(NPagination).find(component => component.props('itemCount') === 500001)!
   pagination.vm.$emit('update:page', 2)
   await flushPromises()
   expect(calls.selectionRun).toHaveBeenLastCalledWith('run-1', 20, 20)
-  expect(table.props('checkedRowKeys')).toEqual([])
   expect(document.body.textContent).toContain('10021')
   pagination.vm.$emit('update:page', 25001)
   await flushPromises()
@@ -408,37 +394,27 @@ it('各分组无需先确认货源，只有显式点击才提交采集', async (
   wrapper.unmount()
 })
 
-it('候选池预览图片并按需获取上架时间和差评率', async () => {
+it('候选池保留图片，移除受限制的字段和按钮', async () => {
   calls.permissions.mockResolvedValue({ items: [
     { id: 'candidate.read', canGrant: true }, { id: 'selection.read', canGrant: true },
     { id: 'selection.run', canGrant: true },
   ] })
   calls.capabilities.mockResolvedValue({ selectionExecution: true, centralSchedule: false, collector: false })
   const candidate = { candidateId: 'c1', productId: '123', categoryPath: ['厨房'], groupId: 'g1',
-    sourceStatus: 'pending', imageUrl: 'https://example.test/product.png', basicState: 'not_requested', basicData: null }
-  calls.candidates.mockResolvedValue({ items: [candidate], total: 1 })
-  calls.requestBasic.mockImplementation(async () => {
-    calls.candidates.mockResolvedValue({ items: [{ ...candidate, basicState: 'success', basicData: {
+    sourceStatus: 'pending', imageUrl: 'https://example.test/product.png', basicState: 'success', basicData: {
       first_on_shelf_time: '2026-01-01', bad_comment_rate: { value: { value: 0.001, unit: 4 } },
-    } }], total: 1 })
-    return { basicRequestId: 'batch-1', state: 'queued' }
-  })
-  vi.stubGlobal('crypto', { randomUUID: () => '6d65eb61-4321-46a9-8b61-b94ddcf83771' })
+    } }
+  calls.candidates.mockResolvedValue({ items: [candidate], total: 1 })
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
   }) })
   const wrapper = mount(App, { attachTo: document.body })
   await flushPromises()
   expect(document.querySelector('img[src="https://example.test/product.png"]')?.getAttribute('referrerpolicy')).toBe('no-referrer')
-  expect(wrapper.text()).toContain('未获取')
-  wrapper.findComponent(DataTable).vm.$emit('update:checkedRowKeys', ['c1'])
-  await flushPromises()
-  const button = wrapper.findAll('button').find(item => item.text() === '获取基础信息')!
-  await button.trigger('click')
-  await flushPromises()
-  expect(calls.requestBasic).toHaveBeenCalledExactlyOnceWith(['123'], undefined, '6d65eb61-4321-46a9-8b61-b94ddcf83771')
-  expect(wrapper.text()).toContain('2026-01-01')
-  expect(wrapper.text()).toContain('0.10%')
+  expect(wrapper.text()).not.toContain('上架时间')
+  expect(wrapper.text()).not.toContain('差评率')
+  expect(wrapper.text()).not.toContain('获取基础信息')
+  expect(calls.requestBasic).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

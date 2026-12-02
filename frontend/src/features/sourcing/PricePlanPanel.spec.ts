@@ -54,3 +54,22 @@ it('运费未知时不虚构利润，切换 SKU 会加载各自方案', async ()
   expect(wrapper.text()).not.toContain('前期')
   wrapper.unmount()
 })
+
+it('没有定价方案时显示已有上货价，填写参数后显示计算价', async () => {
+  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'c1', skuId:'s1', merchantCode:'SYCF000001',
+    captureVersion:'a'.repeat(64), version:0 })
+  const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
+    { default: () => h(PricePlanPanel, { candidateId:'c1', skuId:'s1', skuName:'白色', merchantCode:'SYCF000001',
+      writable:true, supplierCost:null, currentListingPrice:'44.17' }) }) }) })
+  const wrapper = mount(Host, { attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.text()).toContain('当前上货价')
+  expect(wrapper.text()).toContain('¥44.17')
+  const inputs = wrapper.findAllComponents(NInputNumber)
+  inputs[0].vm.$emit('update:value', 20)
+  inputs[1].vm.$emit('update:value', 5)
+  await flushPromises()
+  expect(wrapper.text()).toContain('¥40.00')
+  expect(wrapper.text()).not.toContain('¥44.17')
+  wrapper.unmount()
+})

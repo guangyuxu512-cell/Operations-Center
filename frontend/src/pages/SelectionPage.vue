@@ -47,17 +47,11 @@ const detailPage = ref(1)
 const detailPageSize = 20
 const detailLoading = ref(false)
 const detailError = ref('')
-const selectedItemKeys = ref<DataTableRowKey[]>([])
-const basicSubmitting = ref(false)
-let basicSubmission: { signature: string; key: string } | null = null
 let detailRequest = 0
 const runningStrategies = ref(new Set<string>())
 const pendingSubmissions = new Map<string, { key: string; version: number }>()
 const removingCandidates = ref(false)
-const candidateBasicSubmitting = ref(false)
-let candidateBasicSubmission: { signature: string; key: string } | null = null
 let candidateRequest = 0
-let candidatePolling = false
 let collectionPolling = false
 let collectionCursor = 0
 const collectionRefreshErrors = ref(new Set<string>())
@@ -118,8 +112,7 @@ function collectionCell(row: Candidate) {
 }
 
 const columns: DataTableColumns<Candidate> = [
-  { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete')
-      && !(can('selection.run') && can('selection.read')), width: 50 },
+  { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete'), width: 50 },
   { title: '商品 / 采集状态', key: 'productId', width: 250, render: row => h('div', {
     style: 'display:flex;align-items:center;gap:8px;white-space:nowrap',
   }, [
@@ -131,13 +124,6 @@ const columns: DataTableColumns<Candidate> = [
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
   { title: '筛选条件', key: 'selectionFilters', width: 160, render: row => selectionFilters(row) },
   { title: '榜单日期', key: 'selectionDate', width: 235, render: row => selectionDate(row) },
-  { title: '上架时间', key: 'firstOnShelf', width: 125,
-    render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time
-      : row.basicState === 'failed' ? h(NTooltip, {}, {
-      trigger: () => h('span', '获取失败'),
-      default: () => row.basicErrorCode ? errorLabels[row.basicErrorCode] ?? row.basicErrorCode : '获取失败',
-    }) : row.basicState === 'pending' ? '获取中' : row.basicState === 'not_requested' ? '未获取' : '—' },
-  { title: '差评率', key: 'badCommentRate', width: 90, render: row => formatBadRate(row.basicData) },
   { title: '所属分组 / 货源', key: 'groupId', width: 140,
     render: row => `${groups.value.find(group => group.groupId === row.groupId)?.name ?? '—'} · ${
       row.sourcing?.selectedCount ? `已选${row.sourcing.selectedCount}项` : row.sourcing?.offerCount ? '匹配中'
@@ -208,29 +194,11 @@ const runColumns: DataTableColumns<SelectionRun> = [
     onClick: () => openRun(row.runId) }, { default: () => '查看' }) },
 ]
 const itemColumns: DataTableColumns<SelectionItem> = [
-  { type: 'selection', width: 48, disabled: row => !can('selection.run') || row.basicState === 'pending' },
   { title: '图片', key: 'image', width: 76, render: row => renderProductImage(row.rankData?.product_info?.image_url) },
   { title: '排名', key: 'rank', width: 80 },
   { title: '商品 ID', key: 'productId', minWidth: 190 },
   { title: '类目', key: 'categoryPath', minWidth: 220, render: row => row.categoryPath?.join(' / ') || '—' },
-  { title: '上架时间', key: 'firstOnShelf', width: 135,
-    render: row => typeof row.basicData?.first_on_shelf_time === 'string' ? row.basicData.first_on_shelf_time : '—' },
-  { title: '差评率', key: 'badCommentRate', width: 100, render: row => formatBadRate(row.basicData) },
-  { title: '基础信息', key: 'basicState', width: 110,
-    render: row => row.basicState === 'success' ? '已获取' : row.basicState === 'failed' ? '获取失败'
-      : row.basicState === 'pending' ? '获取中' : '未获取' },
 ]
-
-function formatBadRate(data: Record<string, unknown> | null | undefined): string {
-  const outer = data?.bad_comment_rate
-  if (!outer || typeof outer !== 'object' || !('value' in outer)) return '—'
-  const inner = outer.value
-  if (!inner || typeof inner !== 'object' || !('value' in inner) || !('unit' in inner) || inner.unit !== 4) return '—'
-  const value = inner.value
-  if ((typeof value !== 'number' && typeof value !== 'string') || value === '') return '—'
-  const number = Number(value)
-  return Number.isFinite(number) && number >= 0 && number <= 1 ? `${(number * 100).toFixed(2)}%` : '—'
-}
 
 async function loadGroups() {
   const result = await api.groups()
@@ -306,7 +274,6 @@ async function openRun(id: string) {
   try {
     const result = await api.selectionRun(id, 0, detailPageSize)
     if (current !== detailRequest) return
-    selectedItemKeys.value = []
     detailError.value = ''
     detail.value = result
     detailDialog.value = true
@@ -320,7 +287,6 @@ async function changeDetailPage(pageNumber: number) {
   const id = detail.value.runId
   const current = ++detailRequest
   detailPage.value = pageNumber
-  selectedItemKeys.value = []
   detailError.value = ''
   detailLoading.value = true
   detail.value = { ...detail.value, items: [] }
@@ -341,46 +307,6 @@ async function refreshRunDetail(id: string) {
     if (current === detailRequest && detailDialog.value && detail.value?.runId === id) detail.value = result
   } catch { /* The next refresh will retry without clearing the displayed rows. */ }
   finally { detailPolling = false }
-}
-
-async function fetchSelectedBasic() {
-  const runId = detail.value?.runId
-  const ids = selectedItemKeys.value.map(String)
-  if (!runId || !ids.length || basicSubmitting.value) return
-  const current = detailRequest
-  const signature = `${runId}:${[...ids].sort().join(',')}`
-  if (!basicSubmission || basicSubmission.signature !== signature) basicSubmission = { signature, key: crypto.randomUUID() }
-  basicSubmitting.value = true
-  try {
-    await api.requestBasic(ids, runId, basicSubmission.key)
-    if (current !== detailRequest || detail.value?.runId !== runId) return
-    basicSubmission = null
-    selectedItemKeys.value = []
-    await refreshRunDetail(runId)
-    message.success('已发起基础信息获取')
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '发起失败') }
-  finally { basicSubmitting.value = false }
-}
-
-async function fetchCandidateBasic() {
-  if (candidateBasicSubmitting.value) return
-  const keys = new Set(selectedKeys.value.map(String))
-  const rows = candidates.value.filter(row => keys.has(row.candidateId) && row.basicState !== 'pending')
-  if (!rows.length) { message.warning('请选择尚未获取中的商品'); return }
-  const ids = rows.map(row => row.productId)
-  const signature = [...ids].sort().join(',')
-  if (!candidateBasicSubmission || candidateBasicSubmission.signature !== signature)
-    candidateBasicSubmission = { signature, key: crypto.randomUUID() }
-  candidateBasicSubmitting.value = true
-  try {
-    await api.requestBasic(ids, undefined, candidateBasicSubmission.key)
-    candidateBasicSubmission = null
-    const submitted = new Set(rows.map(row => row.candidateId))
-    selectedKeys.value = selectedKeys.value.filter(key => !submitted.has(String(key)))
-    await loadCandidates(true)
-    message.success('已发起基础信息获取')
-  } catch (failure) { message.error(failure instanceof Error ? failure.message : '发起失败') }
-  finally { candidateBasicSubmitting.value = false }
 }
 
 function selectGroup(value: string) {
@@ -588,7 +514,7 @@ async function runStrategy(strategy: Strategy) {
 
 watch(page, () => { selectedKeys.value = []; void loadCandidates() })
 watch(detailDialog, visible => {
-  if (!visible) { detailRequest++; selectedItemKeys.value = []; basicSubmission = null; detailLoading.value = false }
+  if (!visible) { detailRequest++; detailLoading.value = false }
 })
 watch(activeTab, tab => { if (tab === 'candidates' && can('candidate.read')) void loadCandidates() })
 watch([activeTab, permissions], ([tab]) => {
@@ -603,15 +529,9 @@ onMounted(async () => {
   } catch (failure) { error.value = failure instanceof Error ? failure.message : '加载失败' }
   runTimer = window.setInterval(() => {
     if (activeTab.value === 'candidates') void refreshCandidateCollections()
-    if (activeTab.value === 'candidates' && !loading.value && !candidatePolling
-        && candidates.value.some(candidate => candidate.basicState === 'pending')) {
-      candidatePolling = true
-      void loadCandidates(true).finally(() => { candidatePolling = false })
-    }
     if (activeTab.value === 'runs' && can('selection.read') && !runsLoading.value
         && runs.value.some(run => run.state === 'queued' || run.state === 'running')) void loadRuns()
-    if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running'
-        || detail.value.items?.some(item => item.basicState === 'pending'))) void refreshRunDetail(detail.value.runId)
+    if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running')) void refreshRunDetail(detail.value.runId)
   }, 5000)
 })
 onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
@@ -632,8 +552,6 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
           <NButton v-if="can('group.read')" @click="groupDialog = true">分组管理</NButton>
           <NButton v-if="can('candidate.move')" :disabled="!selectedKeys.length"
             @click="targetGroup = null; moveDialog = true">移动分组</NButton>
-          <NButton v-if="can('selection.run') && can('selection.read')" :disabled="!selectedKeys.length || !capabilities.selectionExecution"
-            :loading="candidateBasicSubmitting" @click="fetchCandidateBasic">获取基础信息</NButton>
           <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"
             @positive-click="removeCandidates(selectedKeys.map(String))">
             <template #trigger><NButton :disabled="!selectedKeys.length || removingCandidates" type="error">删除</NButton></template>
@@ -642,7 +560,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         </NSpace>
       </section>
       <section class="results">
-        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1470"
+        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1255"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
           viewport="fill" show-header-when-empty empty-description="暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />
@@ -717,14 +635,9 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       <div v-for="item in detail?.state === 'succeeded' ? [] : detail?.errorDetails ?? []" :key="`${item.operation}-${item.code}-${item.platformCode}`" class="detail-error">
         {{ item.code ? errorLabels[item.code] ?? item.code : '获取失败' }}<template v-if="item.platformCode !== null">（{{ item.platformCode }}）</template>
       </div>
-      <div class="result-actions">
-        <NButton v-if="can('selection.run')" type="primary" :disabled="!selectedItemKeys.length"
-          :loading="basicSubmitting" @click="fetchSelectedBasic">获取基础信息</NButton>
-      </div>
       <div class="detail-table">
         <DataTable :columns="itemColumns" :data="detail?.items ?? []" :row-key="row => row.productId" :loading="detailLoading"
-          :checked-row-keys="selectedItemKeys" :scroll-x="900" viewport="fill" show-header-when-empty empty-description="暂无商品"
-          @update:checked-row-keys="selectedItemKeys = $event" />
+          :scroll-x="600" viewport="fill" show-header-when-empty empty-description="暂无商品" />
       </div>
       <div v-if="detailError" class="detail-error">{{ detailError }} <NButton text @click="changeDetailPage(detailPage)">重试</NButton></div>
       <div class="pagination">
