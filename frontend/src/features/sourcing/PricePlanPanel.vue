@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, h, ref, watch } from 'vue'
-import { NAlert, NButton, NCard, NFormItem, NGi, NGrid, NInput, NInputNumber, NSpace, NTag, useMessage } from 'naive-ui'
+import { computed, h, nextTick, ref, watch } from 'vue'
+import { NAlert, NButton, NCard, NFormItem, NGi, NGrid, NInput, NInputNumber, NSpace, NTag, NTooltip, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 import DataTable from '@/shared/components/DataTable.vue'
 import { sourcingApi, type PricingPlan } from './api'
@@ -12,6 +12,7 @@ const props = defineProps<{ candidateId: string; skuId: string; skuName: string;
 const emit = defineEmits<{ close: []; saved: [] }>()
 const message = useMessage()
 const plan = ref<PricingPlan | null>(null), loading = ref(false), saving = ref(false), error = ref('')
+const planCard = ref<InstanceType<typeof NCard> | null>(null)
 const normal = ref<number | null>(null), discount = ref<number | null>(null), stages = ref<Stage[]>([])
 let loadGeneration = 0
 const listing = computed(() => normal.value != null && discount.value != null && discount.value > 0
@@ -31,14 +32,16 @@ function stageResult(stage: Stage) {
     rate: grossCents == null || buyerCents <= 0 ? null : grossCents * 100 / buyerCents }
 }
 const columns = computed<DataTableColumns<Stage>>(() => [
-  { title: '阶段', key: 'name', minWidth: 130, render: row => h(NInput, { value: row.name, maxlength: 80,
+  { title: '阶段', key: 'name', width: 180, render: row => h(NInput, { value: row.name, maxlength: 80,
     disabled: !props.writable, 'onUpdate:value': (value: string) => { row.name = value } }) },
-  { title: '新人礼金', key: 'gift', minWidth: 120, render: row => h(NInputNumber, { value: row.gift,
+  { title: '新人礼金', key: 'gift', width: 150, render: row => h(NInputNumber, { value: row.gift,
     min: 0, max: 9999999999.99, precision: 2, disabled: !props.writable,
     'onUpdate:value': (value: number | null) => { row.gift = value } }) },
-  { title: '新人到手价', key: 'buyer', width: 120, render: row => amount(stageResult(row).buyer) },
-  { title: '参考毛利', key: 'gross', width: 110, render: row => amount(stageResult(row).gross) },
-  { title: '毛利率', key: 'rate', width: 100, render: row => {
+  { title: '新人到手价', key: 'buyer', minWidth: 120, render: row => amount(stageResult(row).buyer) },
+  { title: () => h(NTooltip, {}, { trigger: () => h('span', '参考毛利'),
+    default: () => '按货源价和运费计算，未包含平台费用等其他成本' }),
+    key: 'gross', minWidth: 110, render: row => amount(stageResult(row).gross) },
+  { title: '毛利率', key: 'rate', minWidth: 100, render: row => {
     const rate = stageResult(row).rate
     return rate == null ? '—' : `${rate.toFixed(2)}%`
   } },
@@ -60,8 +63,22 @@ async function load() {
   } finally { if (generation === loadGeneration) loading.value = false }
 }
 watch(() => [props.candidateId, props.skuId], () => { void load() }, { immediate: true })
-function addStage() {
-  if (stages.value.length < 50) stages.value.push({ id: crypto.randomUUID(), name: '', gift: null })
+async function addStage() {
+  if (stages.value.length >= 50) return
+  stages.value.push({ id: crypto.randomUUID(), name: '', gift: null })
+  await nextTick()
+  const card = planCard.value?.$el as HTMLElement | undefined
+  const body = card?.querySelector<HTMLElement>('.n-data-table-base-table-body .n-scrollbar-container')
+  const rows = body?.querySelectorAll<HTMLElement>('.n-data-table-tbody .n-data-table-tr')
+  const row = rows?.item(rows.length - 1)
+  if (!body || !row) return
+  body.scrollTop = body.scrollHeight
+  const outer = card?.closest<HTMLElement>('.n-scrollbar-container')
+  if (outer) {
+    const offset = row.getBoundingClientRect().bottom - outer.getBoundingClientRect().bottom
+    if (offset > 0) outer.scrollTop += offset + 8
+  }
+  row.querySelector<HTMLInputElement>('input')?.focus({ preventScroll: true })
 }
 async function save() {
   if (!plan.value || normal.value == null || normal.value <= 0 || discount.value == null || discount.value <= 0 || discount.value > 10) {
@@ -85,9 +102,15 @@ async function save() {
 </script>
 
 <template>
-  <NCard class="pricing-plan" size="small" :bordered="true">
+  <NCard ref="planCard" class="pricing-plan" size="small" :bordered="true">
     <template #header><NSpace align="center"><strong>{{ skuName }} · 阶梯定价</strong><SkuCode :code="merchantCode" /></NSpace></template>
-    <template #header-extra><NButton text @click="emit('close')">收起</NButton></template>
+    <template #header-extra>
+      <NSpace align="center" size="small">
+        <NButton v-if="writable && !error && plan?.status !== 'stale'" size="small" :disabled="stages.length >= 50 || loading || !plan" @click="addStage">添加阶段</NButton>
+        <NButton v-if="writable && !error && plan?.status !== 'stale'" type="primary" size="small" :loading="saving" :disabled="loading || !plan" @click="save">保存方案</NButton>
+        <NButton text @click="emit('close')">收起</NButton>
+      </NSpace>
+    </template>
     <NAlert v-if="error" type="error">{{ error }} <NButton text type="primary" @click="load">重试</NButton></NAlert>
     <NAlert v-else-if="plan?.status === 'stale'" type="warning">采集资料已变化，请重新核对。</NAlert>
     <template v-else>
@@ -96,19 +119,14 @@ async function save() {
         <NGi><NFormItem label="折扣（折）"><NInputNumber v-model:value="discount" :min="0.01" :max="10" :precision="2" :disabled="!writable || loading" /></NFormItem></NGi>
         <NGi><NFormItem :label="listing == null && currentListing != null ? '当前上货价' : '上货价'"><NTag :bordered="false">{{ amount(listing ?? currentListing) }}</NTag></NFormItem></NGi>
       </NGrid>
-      <DataTable :columns="columns" :data="stages" :row-key="row => (row as Stage).id" :scroll-x="660" viewport="fill" show-header-when-empty empty-description="暂无定价阶段" />
-      <NSpace class="pricing-actions" justify="space-between" align="center">
-        <NButton v-if="writable" size="small" :disabled="stages.length >= 50 || loading" @click="addStage">添加阶段</NButton>
-        <span>参考毛利按货源价和运费计算</span>
-        <NButton v-if="writable" type="primary" size="small" :loading="saving" :disabled="loading || !plan" @click="save">保存方案</NButton>
-      </NSpace>
+      <DataTable :columns="columns" :data="stages" :row-key="row => (row as Stage).id" :scroll-x="736" viewport="fill" show-header-when-empty empty-description="暂无定价阶段" />
     </template>
   </NCard>
 </template>
 
 <style scoped>
-.pricing-plan { display: flex; height: 100%; min-height: 0; flex-direction: column; }
-.pricing-plan :deep(.n-card__content) { display: flex; min-height: 0; flex: 1; flex-direction: column; }
-.pricing-fields, .pricing-actions { flex-shrink: 0; }
-.pricing-actions { padding-top: var(--space-2); }
+.pricing-plan { display: flex; height: 100%; min-height: 320px; flex-direction: column; }
+.pricing-plan :deep(.n-card-content) { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+.pricing-plan :deep(.n-card-header) { position: sticky; top: 0; z-index: 2; background: var(--bg-surface); }
+.pricing-fields { flex-shrink: 0; }
 </style>

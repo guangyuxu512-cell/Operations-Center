@@ -1,7 +1,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { NConfigProvider, NInputNumber, NMessageProvider } from 'naive-ui'
 import { defineComponent, h } from 'vue'
-import { beforeEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import PricePlanPanel from './PricePlanPanel.vue'
 
 const calls = vi.hoisted(() => ({ pricing: vi.fn(), savePricing: vi.fn() }))
@@ -16,6 +16,7 @@ beforeEach(() => {
   calls.pricing.mockResolvedValue(first)
   calls.savePricing.mockResolvedValue({ ...first, version: 3 })
 })
+afterEach(() => { vi.unstubAllGlobals() })
 
 it('显示 SKU 编码及可编辑的分阶段价格，并按当前版本保存', async () => {
   const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
@@ -71,5 +72,32 @@ it('没有定价方案时显示已有上货价，填写参数后显示计算价'
   await flushPromises()
   expect(wrapper.text()).toContain('¥40.00')
   expect(wrapper.text()).not.toContain('¥44.17')
+  wrapper.unmount()
+})
+
+it('添加阶段后能填写并保存该阶段', async () => {
+  vi.stubGlobal('crypto', { randomUUID: () => 'stage-1' })
+  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'c1', skuId:'s1', merchantCode:'SYCF000001',
+    captureVersion:'a'.repeat(64), version:0 })
+  const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
+    { default: () => h(PricePlanPanel, { candidateId:'c1', skuId:'s1', skuName:'白色', merchantCode:'SYCF000001',
+      writable:true, supplierCost:null, currentListingPrice:'44.17' }) }) }) })
+  const wrapper = mount(Host, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
+  await flushPromises()
+  const row = wrapper.get('.pricing-plan .n-data-table-tbody .n-data-table-tr')
+  await row.get('input').setValue('前期')
+  const numbers = wrapper.findAllComponents(NInputNumber)
+  numbers[0].vm.$emit('update:value', 30)
+  numbers[1].vm.$emit('update:value', 5)
+  numbers[2].vm.$emit('update:value', 10)
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
+  await flushPromises()
+  expect(calls.savePricing).toHaveBeenCalledWith('c1', 's1', expect.objectContaining({
+    expectedVersion:0, normalPrice:'30.00', discountZhe:'5.00',
+    stages:[{ id:'stage-1', name:'前期', gift:'10.00' }],
+  }))
   wrapper.unmount()
 })
