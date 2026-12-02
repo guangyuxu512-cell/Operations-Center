@@ -15,7 +15,6 @@ import zipfile
 
 import httpx
 import pytest
-from cryptography.hazmat.primitives import serialization
 from sqlalchemy import select
 
 from app.rpa_queue.models import RpaTask
@@ -27,6 +26,8 @@ from dataclasses import replace
 
 @pytest.mark.skipif(not os.environ.get('NATIVE_SYNTHETIC_HOST'), reason='test-only frozen host not configured')
 def test_native_claim_signed_host_and_idempotent_exact_receipt(context, tmp_path):
+    from cryptography.hazmat.primitives import serialization
+
     client, app, device, token, task_id = _prepared(context)
     app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=True)
     app.state.center_transport = httpx.MockTransport(lambda _request: httpx.Response(
