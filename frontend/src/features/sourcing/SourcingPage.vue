@@ -268,28 +268,30 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
       onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
   ] }) },
 ])
-const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
-  { title: '商品 SKU', key: 'skuName', minWidth: 140, render: row => row.skuName || row.skuId },
-  { title: '货源', key: 'offerId', minWidth: 120, render: row => {
+const matchColumns = computed<DataTableColumns<SkuMatch>>(() => ([
+  { title: '货源', key: 'offerId', width: 180, render: row => {
     const offer = offerById.value.get(row.offerId), link = safeLink(offer?.url)
-    return offer && link ? h('a', { href: link, target: '_blank', rel: 'noopener noreferrer' }, offer.title || platformLabel(offer.platform)) : '—'
+    if (!offer || !link) return '—'
+    const title = offer.title || platformLabel(offer.platform)
+    return h('a', { href: link, target: '_blank', rel: 'noopener noreferrer', title, class: 'sku-cell__clamp' }, title)
   } },
-  { title: '货源规格', key: 'sourceSpec', minWidth: 180,
+  { title: '货源规格', key: 'sourceSpec', width: 156,
     render: row => sourceSpecCell(row.sourceSpec, row.supplierSkuImageUrl) },
-  { title: 'AI 评分', key: 'aiScore', width: 90, render: row => row.aiScore == null ? '—' : row.aiScore + ' 分' },
-  { title: '采购费用', key: 'price', width: 190, render: row => h('div', [
+  { title: 'AI 评分', key: 'aiScore', width: 82, render: row => row.aiScore == null ? '—' : row.aiScore + ' 分' },
+  { title: '采购费用', key: 'price', width: 180, render: row => h('div', [
     h('div', row.unitPrice == null ? '单价未知' : `¥${row.unitPrice} × ${row.quantity} = ¥${row.goodsCost}`),
     h('div', { class: 'muted' }, row.shipping == null ? '运费未知' : `运费 ¥${row.shipping} · 合计 ${row.totalCost == null ? '未知' : `¥${row.totalCost}`}`),
   ]) },
-  { title: '记录时间', key: 'priceRecordedAt', width: 155, render: row => formatTime(row.priceRecordedAt) },
-  { title: '状态', key: 'selected', width: 120, render: row => h(NTag, { bordered: false, size: 'small',
+  { title: '记录时间', key: 'priceRecordedAt', width: 144, render: row => formatTime(row.priceRecordedAt) },
+  { title: '状态', key: 'selected', width: 132, render: row => h(NTag, { bordered: false, size: 'small',
     type: ['原 SKU 已变化', '原商品不可用', '已选用（未核验）'].includes(sourceStatus(row)) ? 'warning' : row.selected ? 'success' : 'default' }, { default: () => sourceStatus(row) }) },
-  { title: '操作', key: 'actions', width: 170, render: row => can('candidate.source') ? h(NSpace, { size: 10 }, { default: () => [
+  { title: '操作', key: 'actions', width: 168, fixed: 'right', render: row => h(NSpace, { size: 8, wrap: false }, { default: () => [
     h(NButton, { text: true, type: 'primary', disabled: !row.selected && (productState.value !== 'available' || sourceStatus(row) === '原 SKU 已变化'), onClick: () => toggleMatch(row) }, { default: () => row.selected ? '取消选用' : '选用' }),
     h(NButton, { text: true, type: 'primary', onClick: () => editMatch(row) }, { default: () => '编辑' }),
     h(NPopconfirm, { onPositiveClick: () => removeMatch(row) }, { trigger: () => h(NButton, { text: true, type: 'error' }, { default: () => '删除' }), default: () => '删除这条对应关系？' }),
-  ] }) : null },
-])
+  ] }) },
+] satisfies DataTableColumns<SkuMatch>).filter(column => column.key !== 'actions' || can('candidate.source')))
+const matchTableWidth = computed(() => matchColumns.value.reduce((width, column) => width + Number(column.width), 0))
 </script>
 
 <template>
@@ -368,8 +370,11 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
       <NFormItem label="运费（元）"><NInput v-model:value="matchForm.shipping" placeholder="未知可留空" /></NFormItem>
       <template #action><NSpace><NButton @click="matchModal = false">取消</NButton><NButton type="primary" :loading="matchSaving" :disabled="!matchForm.sourceSpec.trim() || !matchOfferId" @click="saveMatch">保存</NButton></NSpace></template>
     </NModal>
-    <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')" class="alternatives-modal" :close-on-esc="false">
-      <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="1050" :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
+    <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')"
+      class="alternatives-modal" :close-on-esc="false"
+      content-style="display:flex;min-width:0;min-height:0;flex:1;flex-direction:column">
+      <DataTable :columns="matchColumns" :data="alternatives" :scroll-x="matchTableWidth"
+        :row-key="row => (row as SkuMatch).matchId" viewport="fill" show-header-when-empty empty-description="暂无对应关系" />
     </NModal>
     <NModal v-model:show="transferModal" preset="dialog" title="转入商品库">
       <p>商品将转入商品库未分组。</p>
@@ -396,8 +401,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
 .offer-score, .offer-card__actions { flex-shrink: 0; white-space: nowrap; }
 .offer-score { color: var(--color-primary); }
 .sourcing-footer { display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); flex-shrink: 0; }
-:global(.alternatives-modal) { display: flex; width: min(1100px, 94vw); height: min(540px, 82vh); flex-direction: column; }
-:global(.alternatives-modal > .n-card-content) { display: flex; min-height: 0; flex: 1; flex-direction: column; }
+:global(.alternatives-modal) { display: flex; width: min(1120px, calc(100vw - 2 * var(--space-4))); height: min(540px, 82dvh); flex-direction: column; }
 .page-heading, .overview, .panel-title { flex-shrink: 0; }
 .panel-title { margin-bottom: var(--space-3); }
 .muted { color: var(--text-secondary); font-size: var(--font-size-secondary); }
