@@ -172,7 +172,7 @@ async function save() {
       <NGrid v-if="stages.length" class="stage-grid" cols="1 456:2 690:3 924:4 1158:5 1392:6" responsive="self"
         :x-gap="12" :y-gap="8">
         <NGi v-for="(stage, index) in stages" :key="stage.id">
-          <NCard size="small" embedded class="stage-card">
+          <NCard size="small" embedded class="stage-card" header-style="column-gap: var(--space-2)">
             <template #header>
               <NInput v-if="canEdit" v-model:value="stage.name" size="small" :maxlength="80" :disabled="disabled"
                 placeholder="阶段名称" :input-props="{ 'aria-label': `阶段 ${index + 1} 名称` }" />
@@ -182,7 +182,7 @@ async function save() {
               <NButton text type="error" :disabled="disabled" :aria-label="`删除阶段 ${index + 1}`"
                 @click="removeStage(stage.id)">删除</NButton>
             </template>
-            <NFormItem v-if="canEdit" label="新人礼金（元）" size="small" label-placement="left" :show-feedback="false">
+            <NFormItem v-if="canEdit" label="新人礼金（元）" size="small" label-placement="top" :show-feedback="false">
               <NInputNumber v-model:value="stage.gift" size="small" :min="0" :max="9999999999.99" :precision="2"
                 :disabled="disabled" :input-props="{ 'aria-label': `阶段 ${index + 1} 新人礼金` }" />
             </NFormItem>
