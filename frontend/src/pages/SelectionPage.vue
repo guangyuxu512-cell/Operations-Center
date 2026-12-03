@@ -5,7 +5,7 @@ import {
 } from 'naive-ui'
 import type { DataTableColumns, DataTableRowKey } from 'naive-ui'
 
-import { api, type Candidate, type Capabilities, type CapturedProduct, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
+import { api, type Candidate, type CandidateProcessingStatus, type Capabilities, type CapturedProduct, type CollectionStatus, type Group, type SelectionItem, type SelectionRun, type SelectionShop, type Strategy } from '@/api'
 import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
@@ -113,6 +113,30 @@ function collectionCell(row: Candidate) {
   ])
 }
 
+const processingLabels = {
+  waiting_collection: ['待采集', 'default'],
+  collection_queued: ['排队采集', 'default'],
+  collecting: ['采集中', 'info'],
+  collection_failed: ['采集异常', 'error'],
+  collected: ['已采集', 'success'],
+  waiting_sourcing: ['待找货源', 'default'],
+  sourcing_queued: ['等货源任务', 'default'],
+  sourcing: ['找货源中', 'info'],
+  sourcing_failed: ['找货源异常', 'error'],
+  ready_to_transfer: ['待转入', 'info'],
+  transfer_pending: ['转入待确认', 'warning'],
+  transferred: ['已转入', 'success'],
+  rejected: ['不符合', 'warning'],
+} as const satisfies Record<CandidateProcessingStatus, readonly [string, string]>
+
+function processingCell(row: Candidate) {
+  const state = row.processingStatus && processingLabels[row.processingStatus]
+  if (!state) return '—'
+  const tag = () => h(NTag, { size: 'small', bordered: false, type: state[1] }, { default: () => state[0] })
+  const reason = row.processingErrorCode || (row.processingStatus === 'collection_failed' && row.collection?.message)
+  return reason ? h(NTooltip, {}, { trigger: tag, default: () => reason }) : tag()
+}
+
 const columns: DataTableColumns<Candidate> = [
   { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete'), width: 50 },
   { title: '商品 / 采集状态', key: 'productId', width: 250, render: row => h('div', {
@@ -126,6 +150,7 @@ const columns: DataTableColumns<Candidate> = [
     render: row => row.categoryPath.length ? row.categoryPath.join(' / ') : '—' },
   { title: '筛选条件', key: 'selectionFilters', width: 160, render: row => selectionFilters(row) },
   { title: '榜单日期', key: 'selectionDate', width: 235, render: row => selectionDate(row) },
+  { title: '处理状态', key: 'processingStatus', width: 118, render: processingCell },
   { title: '所属分组 / 货源', key: 'groupId', width: 140,
     render: row => `${groups.value.find(group => group.groupId === row.groupId)?.name ?? '—'} · ${
       row.sourcing?.selectedCount ? `已选${row.sourcing.selectedCount}项` : row.sourcing?.offerCount ? '匹配中'
@@ -410,6 +435,7 @@ async function collectCandidate(candidate: Candidate) {
     collectionResult.value = await api.submitCollection(candidate.candidateId)
     candidate.collection = collectionResult.value
     collectionDialog.value = true
+    if (candidate.processingStatus) await loadCandidates(true)
   }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '提交失败') }
   finally { const next = new Set(collectingIds.value); next.delete(candidate.candidateId); collectingIds.value = next }
@@ -422,6 +448,7 @@ async function showCollection(candidate: Candidate) {
     errors.delete(candidate.candidateId)
     collectionRefreshErrors.value = errors
     collectionDialog.value = true
+    if (candidate.processingStatus) await loadCandidates(true)
   }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '加载失败') }
 }
@@ -443,6 +470,7 @@ async function refreshCandidateCollections() {
     const results = await Promise.allSettled(batch.map(candidate => api.collectionStatus(candidate.candidateId)))
     if (request !== candidateRequest) return
     const errors = new Set(collectionRefreshErrors.value)
+    let phaseChanged = false
     results.forEach((result, index) => {
       const candidate = batch[index]!
       const current = candidates.value.find(row => row.candidateId === candidate.candidateId)
@@ -451,12 +479,14 @@ async function refreshCandidateCollections() {
         const old = current.collection
         if ((old.updatedAt ?? 0) > (result.value.updatedAt ?? 0)
             || (old.state === 'completed' && result.value.state !== 'completed')) return
+        if (current.processingStatus && (old.state !== result.value.state || old.itemStatus !== result.value.itemStatus)) phaseChanged = true
         current.collection = result.value
         errors.delete(candidate.candidateId)
       }
       else errors.add(candidate.candidateId)
     })
     collectionRefreshErrors.value = errors
+    if (phaseChanged) await loadCandidates(true)
   } finally { collectionPolling = false }
 }
 
@@ -574,7 +604,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
         </NSpace>
       </section>
       <section class="results">
-        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1255"
+        <DataTable :columns="columns" :data="candidates" :loading="loading" :error="error" :scroll-x="1373"
           :row-key="row => (row as Candidate).candidateId" :checked-row-keys="selectedKeys"
           viewport="fill" show-header-when-empty empty-description="暂无候选商品"
           @update:checked-row-keys="selectedKeys = $event" @retry="loadCandidates" />

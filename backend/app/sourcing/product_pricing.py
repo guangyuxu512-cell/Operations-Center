@@ -1,0 +1,180 @@
+"""Product-wide promotions and atomic updates to the associated SKU prices."""
+from dataclasses import dataclass
+from decimal import Decimal
+import time
+from typing import Annotated
+
+from pydantic import Field, StrictStr, model_validator
+from sqlalchemy import select
+
+from app.selection.models import CapturedProduct
+from app.selection.schemas import Input
+from app.selection.service import DomainError
+from app.sourcing.models import SourceMatch, SkuPricingPlan, SourcingDraft, SourcingTransfer
+from app.sourcing.pricing import (PositiveMoney, PromotionInput, _amount, _require_read, listing_price,
+    normal_price_for_listing, read_promotion, selected_cost, stage_values, write_promotion)
+from app.sourcing.sku_codes import with_merchant_codes
+
+
+class SkuPriceInput(Input):
+    sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='skuId')]
+    normal_price: PositiveMoney = Field(alias='normalPrice')
+
+
+class ProductPricingInput(PromotionInput):
+    sku_prices: list[SkuPriceInput] = Field(default_factory=list, max_length=2000, alias='skuPrices')
+
+    @model_validator(mode='after')
+    def unique_skus(self):
+        if len({item.sku_id for item in self.sku_prices}) != len(self.sku_prices):
+            raise ValueError('SKU 重复')
+        return self
+
+
+@dataclass
+class PricingContext:
+    capture: CapturedProduct
+    skus: dict
+    draft: SourcingDraft | None
+    decisions: dict
+    matches: dict
+    plans: dict
+    transfer: SourcingTransfer | None
+
+    def current_plan(self, sku_id):
+        row = self.plans.get(sku_id)
+        if row and row.capture_sha256 == self.capture.payload_sha256 and row.merchant_code == self.skus[sku_id].get('merchantCode'):
+            return row
+        return None
+
+    def matched(self, sku_id):
+        if sku_id not in self.skus or sku_id not in self.decisions or not self.skus[sku_id].get('merchantCode'):
+            return False
+        if self.draft.payload.get('schemaVersion') != 2:
+            return self.decisions[sku_id].get('status') == 'matched'
+        match = self.matches.get(sku_id)
+        return bool(match and (match.ai_info or {}).get('supplierSkuId'))
+
+    def prior_listing(self, sku_id):
+        value = self.decisions.get(sku_id, {}).get('salePrice')
+        return Decimal(str(value)) if value is not None else None
+
+
+def _context(session, candidate):
+    capture = session.get(CapturedProduct, candidate.id, populate_existing=True)
+    if capture is None:
+        raise DomainError(404, '没有采集资料')
+    skus = with_merchant_codes(candidate, capture.payload, session).get('skus') or []
+    skus = {sku['skuId']:sku for sku in skus if isinstance(sku, dict) and sku.get('skuId')}
+    draft = session.get(SourcingDraft, candidate.id, populate_existing=True)
+    decisions = {item['skuId']:item for item in draft.payload.get('skus', [])} if (
+        draft and draft.capture_sha256 == capture.payload_sha256) else {}
+    plans = {row.sku_id:row for row in session.scalars(select(SkuPricingPlan).where(
+        SkuPricingPlan.candidate_id == candidate.id).order_by(SkuPricingPlan.sku_id)
+        .execution_options(populate_existing=True))}
+    matches = {row.sku_id:row for row in session.scalars(select(SourceMatch).where(
+        SourceMatch.candidate_id == candidate.id, SourceMatch.library_product_id == 'operations:' + candidate.id,
+        SourceMatch.selected.is_(True)).execution_options(populate_existing=True))
+        if (row.ai_info or {}).get('captureVersion') == capture.payload_sha256}
+    transfer = session.get(SourcingTransfer, candidate.id, populate_existing=True)
+    return PricingContext(capture, skus, draft, decisions, matches, plans, transfer)
+
+
+def _promotion(svc, candidate, context):
+    plans = [row for sku_id in context.plans if sku_id in context.skus
+             and (row := context.current_plan(sku_id)) is not None]
+    return read_promotion(svc.session, candidate.id, context.capture.payload_sha256, legacy_plans=plans)
+
+
+def read(svc, principal, candidate_id):
+    _require_read(principal)
+    candidate = svc.candidate(principal, candidate_id, shared=True)
+    context = _context(svc.session, candidate)
+    promo = _promotion(svc, candidate, context)
+    skus = []
+    for sku_id, sku in context.skus.items():
+        plan = context.current_plan(sku_id)
+        listing = context.prior_listing(sku_id)
+        if listing is None and plan is not None:
+            listing = plan.listing_price
+        normal = plan.normal_price if plan else None
+        if normal is None and listing is not None and promo.discount:
+            normal = normal_price_for_listing(listing, promo.discount)
+        cost = selected_cost(context.matches.get(sku_id))
+        skus.append({'skuId':sku_id, 'name':sku.get('name') or sku_id, 'merchantCode':sku.get('merchantCode'),
+            'matched':context.matched(sku_id), 'normalPrice':_amount(normal) if normal is not None else None,
+            'listingPrice':_amount(listing) if listing is not None else None, 'supplierCost':_amount(cost) if cost is not None else None,
+            'priceBasis':'listing' if context.transfer or plan is None else 'normal'})
+    return {'candidateId':candidate.id, 'captureVersion':context.capture.payload_sha256, 'status':promo.status,
+        'version':promo.version, 'updatedAt':promo.updated_at, 'discountZhe':_amount(promo.discount) if promo.discount else None,
+        'stages':promo.stages, 'transferred':bool(context.transfer and context.transfer.product_id),
+        'transferPending':bool(context.transfer and not context.transfer.product_id), 'skus':skus}
+
+
+def save(svc, principal, candidate_id, body):
+    _require_read(principal)
+    candidate = svc.candidate(principal, candidate_id, lock=True)
+    context = _context(svc.session, candidate)
+    if context.capture.payload_sha256 != body.capture_version:
+        raise DomainError(409, '采集资料已变化，请刷新')
+    promo = _promotion(svc, candidate, context)
+    if promo.version != body.expected_version:
+        raise DomainError(409, '商品定价方案已更新，请刷新后重试')
+    if context.transfer and not context.transfer.product_id:
+        raise DomainError(409, '商品正在转入商品库，请稍后再试')
+    requested = {item.sku_id:item.normal_price for item in body.sku_prices}
+    if any(not context.matched(sku_id) for sku_id in requested):
+        raise DomainError(409, '请先匹配需要定价的 SKU')
+    if context.transfer and requested:
+        raise DomainError(409, '商品已转入商品库，请按现有上货价测算优惠')
+    largest_gift = max((stage.gift for stage in body.stages), default=Decimal(0))
+    prices = {}
+    for sku_id in context.skus:
+        if not context.matched(sku_id):
+            continue
+        current = context.current_plan(sku_id)
+        previous = context.prior_listing(sku_id)
+        if sku_id in requested:
+            normal = requested[sku_id]
+            listing = listing_price(normal, body.discount_zhe)
+        elif current is not None and not context.transfer:
+            normal = current.normal_price
+            listing = listing_price(normal, body.discount_zhe)
+        elif previous is not None and previous > 0:
+            # Keep an existing legacy or transferred listing price. Derive
+            # the effective regular price at the newly selected discount.
+            listing = previous
+            normal = normal_price_for_listing(listing, body.discount_zhe)
+        else:
+            continue
+        if normal <= 0 or largest_gift > normal:
+            sku = context.skus[sku_id]
+            raise DomainError(422, f"新人礼金超过该 SKU 的常规售价或折后价过低（{sku.get('merchantCode') or sku_id}）")
+        prices[sku_id] = normal, listing
+
+    now = int(time.time())
+    for sku_id, (normal, listing) in prices.items():
+        row = context.plans.get(sku_id)
+        if row is None:
+            row = SkuPricingPlan(candidate_id=candidate_id, sku_id=sku_id, stages=[], version=0)
+            svc.session.add(row)
+        row.capture_sha256 = body.capture_version
+        row.merchant_code = context.skus[sku_id]['merchantCode']
+        row.normal_price, row.listing_price, row.discount_zhe = normal, listing, body.discount_zhe
+        row.version += 1
+        row.updated_at = now
+    if prices and not context.transfer:
+        payload = dict(context.draft.payload)
+        payload['skus'] = [{**item, 'salePrice':_amount(prices[item['skuId']][1])}
+                           if item['skuId'] in prices else item for item in payload.get('skus', [])]
+        if payload.get('schemaVersion') != 2:
+            payload['ready'] = bool(payload['skus']) and all(item.get('status') == 'matched'
+                and item.get('unitPrice') is not None and item.get('salePrice') is not None for item in payload['skus'])
+        context.draft.payload, context.draft.updated_at = payload, now
+    write_promotion(svc.session, candidate_id, body.discount_zhe, stage_values(body.stages), now)
+    svc.session.flush()
+    if prices and not context.transfer:
+        from app.sourcing.ai_draft import report_ready
+        report_ready(svc, principal, candidate_id)
+    svc.commit()
+    return read(svc, principal, candidate_id)

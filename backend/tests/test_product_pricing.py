@@ -1,0 +1,159 @@
+from dataclasses import replace
+from decimal import Decimal
+from uuid import uuid4
+
+import httpx
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from app.selection.models import CapturedProduct, NativeCollectionJob
+from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourcingJob
+from test_sourcing import candidate, setup_app
+from test_sourcing_pricing import prepared
+
+
+def matched_draft():
+    return {'captureVersion':'a' * 64, 'offerUrl':'https://detail.1688.com/offer/123456789.html', 'skus':[
+        {'skuId':'white', 'status':'matched', 'supplierSkuId':'supplier-white', 'supplierSpec':'白色',
+         'unitPrice':'10', 'shipping':'0'},
+        {'skuId':'black', 'status':'matched', 'supplierSkuId':'supplier-black', 'supplierSpec':'黑色',
+         'unitPrice':'12', 'shipping':'3'},
+    ]}
+
+
+def multiple_skus(client, admin):
+    candidate_id, _, base, _ = prepared(client, admin)
+    with client.app.state.database.sessions.begin() as session:
+        capture = session.get(CapturedProduct, candidate_id)
+        capture.payload = {**capture.payload, 'skus':[*capture.payload['skus'], {
+            'skuId':'black', 'stock':999, 'image':None, 'specs':[{'name':'颜色','value':'黑色','image':None}]}]}
+        detail = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate_id))
+        detail.result = {**detail.result, 'skus':[*detail.result['skus'],
+            {'skuId':'supplier-black', 'spec':'黑色', 'unitPrice':'12.00', 'stock':10}]}
+    response = client.put(base + '/ai-draft', headers=admin, json=matched_draft())
+    assert response.status_code == 200, response.text
+    return candidate_id, base, response.json()['skus']
+
+
+def plan_body(version=0, discount='5', gifts=(10, 5, 3, 2, 0), *, with_prices=True):
+    return {'captureVersion':'a' * 64, 'expectedVersion':version, 'discountZhe':discount,
+            'stages':[{'id':f'phase-{index}', 'name':f'第 {index + 1} 阶段', 'gift':str(gift)}
+                      for index, gift in enumerate(gifts)],
+            'skuPrices':[{'skuId':'white', 'normalPrice':'20'}, {'skuId':'black', 'normalPrice':'24'}] if with_prices else []}
+
+
+def candidate_phase(client, admin, candidate_id):
+    page = client.get('/api/v1/candidates', headers=admin)
+    assert page.status_code == 200, page.text
+    return next(item for item in page.json()['items'] if item['candidateId'] == candidate_id)
+
+
+def test_shared_stages_atomic_prices_and_transfer(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    token = tmp_path / 'write-token'
+    token.write_text('synthetic-token', encoding='utf-8')
+    token.chmod(0o600)
+    submitted = []
+
+    def library(request):
+        if request.url.path.endswith('/sku-identities'):
+            rows = submitted[0]['edit']['specStructure']['skus']
+            return httpx.Response(200, json={'productId':'manual:987654321', 'version':'b' * 64,
+                'skus':[{'skuId':str(i), 'merchantCode':row['merchantCode']} for i, row in enumerate(rows)]})
+        if request.method == 'GET':
+            return httpx.Response(200, json={'items':[]})
+        import json
+        submitted.append(json.loads(request.content))
+        return httpx.Response(200, json={'productId':'manual:987654321'})
+
+    app.state.product_library_transport = httpx.MockTransport(library)
+    with TestClient(app) as client:
+        app.state.settings = replace(app.state.settings, product_library_write_token_file=token)
+        candidate_id, base, _ = multiple_skus(client, admin)
+        pricing = base + '/pricing-plan'
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'waiting_sourcing'
+        assert client.get(pricing, headers=admin).json()['discountZhe'] is None
+        response = client.put(pricing, headers=admin, json=plan_body())
+        assert response.status_code == 200, response.text
+        plan = response.json()
+        assert plan['version'] == 1
+        assert len(plan['stages']) == 5
+        assert [(row['normalPrice'], row['listingPrice']) for row in plan['skus']] == [('20.00','40.00'), ('24.00','48.00')]
+        white = client.get(base+'/skus/white/pricing-plan', headers=admin).json()
+        black = client.get(base+'/skus/black/pricing-plan', headers=admin).json()
+        assert white['discountZhe'] == black['discountZhe'] == '5.00'
+        assert [item['id'] for item in white['stages']] == [item['id'] for item in black['stages']]
+        assert white['stages'][0]['grossProfit'] == '0.00'
+        assert black['stages'][0]['grossProfit'] == '-1.00'
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'ready_to_transfer'
+
+        rejected = client.put(pricing, headers=admin, json=plan_body(1, '6', (21,)))
+        assert rejected.status_code == 422
+        assert client.get(pricing, headers=admin).json() == plan
+        assert client.put(pricing, headers=admin, json=plan_body()).status_code == 409
+        legacy = {'captureVersion':'a' * 64, 'expectedVersion':1, 'normalPrice':'24', 'discountZhe':'6', 'stages':[]}
+        assert client.put(base+'/skus/black/pricing-plan', headers=admin, json=legacy).status_code == 409
+
+        rematch = client.put(base + '/ai-draft', headers=admin, json=matched_draft())
+        assert rematch.status_code == 200, rematch.text
+        assert [row['salePrice'] for row in rematch.json()['skus']] == ['40.00','48.00']
+        assert client.post(base+'/transfer', headers=admin, json={}).status_code == 200
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'transferred'
+        assert sorted(row['price'] for row in submitted[0]['edit']['specStructure']['skus']) == ['40.00','48.00']
+
+        assert client.put(pricing, headers=admin, json=plan_body(1, '6')).status_code == 409
+        response = client.put(pricing, headers=admin, json=plan_body(1, '6', (5, 0), with_prices=False))
+        assert response.status_code == 200, response.text
+        adjusted = response.json()
+        assert [(row['normalPrice'], row['listingPrice']) for row in adjusted['skus']] == [('24.00','40.00'), ('28.80','48.00')]
+        code = adjusted['skus'][0]['merchantCode']
+        url = f'/api/v1/sourcing/products/manual:987654321/skus/{code}/pricing'
+        lookup = client.get(url, headers=admin).json()
+        assert lookup['discountZhe'] == '6.00' and lookup['stages'][0]['buyerPrice'] == '19.00'
+        assert lookup['listingPrice'] == '40.00' and len(submitted) == 1
+
+
+def test_legacy_conflict_requires_explicit_product_plan(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, base, skus = multiple_skus(client, admin)
+        with app.state.database.sessions.begin() as session:
+            for sku, discount, gift in zip(skus, ('5','6'), ('10','5')):
+                session.add(SkuPricingPlan(candidate_id=candidate_id, sku_id=sku['skuId'],
+                    merchant_code=sku['merchantCode'], capture_sha256='a' * 64, normal_price=Decimal('20'),
+                    listing_price=Decimal('40'), discount_zhe=Decimal(discount),
+                    stages=[{'id':sku['skuId'], 'name':'起步期', 'gift':gift}], version=1, updated_at=1))
+        assert client.get(base+'/pricing-plan', headers=admin).json()['status'] == 'needs_review'
+        assert client.get(base+'/skus/white/pricing-plan', headers=admin).json()['stages'] == []
+        with app.state.database.sessions.begin() as session:
+            assert session.get(ProductPricingPlan, candidate_id) is None
+            black = session.get(SkuPricingPlan, (candidate_id, 'black'))
+            black.discount_zhe = Decimal('5')
+            black.stages = [{'id':'black-id', 'name':'起步期', 'gift':'10.00'}]
+        legacy = client.get(base+'/pricing-plan', headers=admin).json()
+        assert legacy['status'] == 'legacy' and legacy['discountZhe'] == '5.00'
+        assert client.put(base+'/pricing-plan', headers=admin, json=plan_body()).status_code == 200
+        assert client.get(base+'/skus/black/pricing-plan', headers=admin).json()['promotionStatus'] == 'configured'
+
+
+def test_candidate_collection_stage_and_error(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, admin, legacy=False)
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'waiting_collection'
+        with app.state.database.sessions.begin() as session:
+            job_id = str(uuid4())
+            session.add(NativeCollectionJob(id=job_id, candidate_id=candidate_id, task_id=uuid4().hex,
+                state='queued', item_status='queued', created_at=1, updated_at=1))
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'collection_queued'
+        with app.state.database.sessions.begin() as session:
+            job = session.get(NativeCollectionJob, job_id)
+            job.state, job.item_status = 'running', 'collecting'
+        assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'collecting'
+        with app.state.database.sessions.begin() as session:
+            job = session.get(NativeCollectionJob, job_id)
+            job.state, job.item_status, job.error_code = 'completed', 'failed', 'COLLECTION_FAILED'
+        row = candidate_phase(client, admin, candidate_id)
+        assert row['processingStatus'] == 'collection_failed'
+        assert row['processingErrorCode'] == 'COLLECTION_FAILED'
+        assert 'attempts' not in row

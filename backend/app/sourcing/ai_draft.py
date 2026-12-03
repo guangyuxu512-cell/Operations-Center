@@ -13,7 +13,7 @@ from sqlalchemy import select, update
 from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
-from app.sourcing.models import SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
+from app.sourcing.models import ProductPricingPlan, SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
 from app.sourcing.schemas import OfferInput
 from app.sourcing.sku_codes import with_merchant_codes
 from app.sourcing.supplier_images import supplier_sku_images
@@ -125,7 +125,7 @@ def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
         raise DomainError(404, '商品 SKU 不存在')
     plan = svc.session.get(SkuPricingPlan, (candidate_id, sku_id))
     if plan is not None and (body.sale_price is None or body.sale_price != plan.listing_price):
-        raise DomainError(409, '该 SKU 已有阶梯定价，请在定价方案中修改上货价')
+        raise DomainError(409, '该 SKU 的上货价已计算，请在商品定价中修改常规售价')
     sku['salePrice'] = str(body.sale_price) if body.sale_price is not None else None
     payload['skus'] = rows
     if payload.get('schemaVersion') != 2:
@@ -273,6 +273,14 @@ def save(svc, principal, candidate_id, body: DraftInput):
             or len(set(ids)) != len(ids) or len(set(submitted)) != len(submitted) or set(ids) != set(submitted)):
         raise DomainError(409, '结果必须对应采集商品的全部 SKU')
     original_by_id = {item['skuId']:item for item in original}
+    prices = {}
+    if svc.session.get(ProductPricingPlan, candidate_id) is not None:
+        prices = {row.sku_id:row.listing_price for row in svc.session.scalars(select(SkuPricingPlan).where(
+            SkuPricingPlan.candidate_id == candidate_id, SkuPricingPlan.capture_sha256 == body.capture_version))
+            if row.sku_id in original_by_id and row.merchant_code == original_by_id[row.sku_id].get('merchantCode')}
+        if any(item.status == 'matched' and item.sku_id in prices and item.sale_price not in (None, prices[item.sku_id])
+               for item in body.skus):
+            raise DomainError(409, '该 SKU 的上货价已计算，请在商品定价中修改常规售价')
     declared = {offer.url:offer for offer in body.offers}
     if body.offer_url and body.offer_url not in declared:
         declared[body.offer_url] = OfferInput(platform='1688', url=body.offer_url)
@@ -340,9 +348,12 @@ def save(svc, principal, candidate_id, body: DraftInput):
                 'reason':choice.reason, 'captureVersion':body.capture_version,
                 'priceSource':'dropship_selector' if offer.platform == '1688' else 'ai_supplied'}
             match.selected, match.updated_at = choice.selected, now
-    payload = {'schemaVersion':2, 'skus':[{'skuId':item.sku_id, 'status':item.status,
-        'salePrice':str(item.sale_price) if item.sale_price is not None else None,
-        'reason':item.reason} for item in body.skus]}
+    skus = []
+    for item in body.skus:
+        price = prices.get(item.sku_id, item.sale_price) if item.status == 'matched' else item.sale_price
+        skus.append({'skuId':item.sku_id, 'status':item.status, 'salePrice':str(price) if price is not None else None,
+                     'reason':item.reason})
+    payload = {'schemaVersion':2, 'skus':skus}
     row = svc.session.get(SourcingDraft, candidate_id)
     if row is None:
         row = SourcingDraft(candidate_id=candidate_id, capture_sha256=body.capture_version, payload=payload, updated_at=now)

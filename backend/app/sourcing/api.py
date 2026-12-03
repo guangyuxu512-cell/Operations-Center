@@ -15,7 +15,7 @@ from app.sourcing.ai_draft import DraftInput, SalePriceInput, read as read_ai_dr
 from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
 from app.sourcing.models import SourceMatch, SourceOffer
-from app.sourcing import pricing
+from app.sourcing import pricing, product_pricing
 from app.sourcing.product_library import image as product_image
 from app.sourcing.supplier_images import supplier_sku_images
 from app.sourcing.sku_delete import DeleteSkus, delete_skus
@@ -43,6 +43,17 @@ async def product_sku_pricing(product_id: str, merchant_code: str, request: Requ
 def get_pricing_plan(candidate_id: UUID, sku_id: str, response: Response, svc: Service, principal: Reader):
     response.headers['Cache-Control'] = 'no-store'
     return pricing.read(svc, principal, str(candidate_id), sku_id)
+
+
+@router.get('/pricing-plan')
+def get_product_pricing_plan(candidate_id: UUID, response: Response, svc: Service, principal: Reader):
+    response.headers['Cache-Control'] = 'no-store'
+    return product_pricing.read(svc, principal, str(candidate_id))
+
+
+@router.put('/pricing-plan')
+def put_product_pricing_plan(candidate_id: UUID, body: product_pricing.ProductPricingInput, svc: Service, principal: Writer):
+    return product_pricing.save(svc, principal, str(candidate_id), body)
 
 
 @router.put('/skus/{sku_id}/pricing-plan')

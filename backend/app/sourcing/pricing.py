@@ -1,6 +1,7 @@
 """Per-SKU listing price and planned newcomer-gift stages."""
 import time
 import re
+from dataclasses import dataclass
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Annotated
 from urllib.parse import quote
@@ -14,7 +15,7 @@ from sqlalchemy import select
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
-from app.sourcing.models import SourceMatch, SkuPricingPlan, SourcingDraft, SourcingTransfer
+from app.sourcing.models import ProductPricingPlan, SourceMatch, SkuPricingPlan, SourcingDraft, SourcingTransfer
 from app.sourcing.sku_codes import with_merchant_codes
 from app.sourcing.product_library import _PRODUCT_ID, _token
 from app.selection.worker_delivery import _safe_origin
@@ -31,20 +32,36 @@ class StageInput(Input):
     gift: Money
 
 
-class PricingInput(Input):
+class PromotionInput(Input):
     capture_version: Annotated[StrictStr, Field(pattern=r'^[a-f0-9]{64}$', alias='captureVersion')]
     expected_version: Annotated[int, Field(ge=0, alias='expectedVersion', strict=True)]
-    normal_price: PositiveMoney = Field(alias='normalPrice')
     discount_zhe: Discount = Field(alias='discountZhe')
     stages: list[StageInput] = Field(default_factory=list, max_length=50)
 
     @model_validator(mode='after')
-    def validate_stages(self):
+    def unique_stages(self):
         if len({stage.id for stage in self.stages}) != len(self.stages):
             raise ValueError('阶段标识重复')
+        return self
+
+
+class PricingInput(PromotionInput):
+    normal_price: PositiveMoney = Field(alias='normalPrice')
+
+    @model_validator(mode='after')
+    def validate_gifts(self):
         if any(stage.gift > self.normal_price for stage in self.stages):
             raise ValueError('新人礼金不能超过常规售价')
         return self
+
+
+@dataclass(frozen=True)
+class Promotion:
+    status: str
+    discount: Decimal | None
+    stages: list
+    version: int = 0
+    updated_at: int | None = None
 
 
 def _amount(value):
@@ -56,6 +73,46 @@ def listing_price(normal_price, discount_zhe):
     if result > Decimal('9999999999.99'):
         raise DomainError(422, '计算出的上货价过大')
     return result
+
+
+def normal_price_for_listing(listing, discount):
+    return (listing * discount / 10).quantize(CENT, rounding=ROUND_HALF_UP)
+
+
+def stage_values(stages):
+    return [{'id': stage.id, 'name': stage.name, 'gift': _amount(stage.gift)} for stage in stages]
+
+
+def promotion_terms(discount, stages):
+    # Old SKU plans generated their stage IDs independently.
+    return discount, tuple((item['name'], Decimal(item['gift'])) for item in stages)
+
+
+def read_promotion(session, candidate_id, capture_version, *, legacy_plans=None):
+    shared = session.get(ProductPricingPlan, candidate_id, populate_existing=True)
+    if shared is not None:
+        return Promotion('configured', shared.discount_zhe, shared.stages, shared.version, shared.updated_at)
+    if legacy_plans is None:
+        legacy_plans = session.scalars(select(SkuPricingPlan).where(
+            SkuPricingPlan.candidate_id == candidate_id,
+            SkuPricingPlan.capture_sha256 == capture_version).order_by(SkuPricingPlan.sku_id)).all()
+    if not legacy_plans:
+        return Promotion('not_configured', None, [])
+    first = legacy_plans[0]
+    terms = promotion_terms(first.discount_zhe, first.stages)
+    if any(promotion_terms(plan.discount_zhe, plan.stages) != terms for plan in legacy_plans[1:]):
+        return Promotion('needs_review', None, [])
+    return Promotion('legacy', first.discount_zhe, first.stages)
+
+
+def write_promotion(session, candidate_id, discount, stages, now):
+    shared = session.get(ProductPricingPlan, candidate_id)
+    if shared is None:
+        shared = ProductPricingPlan(candidate_id=candidate_id, version=0)
+        session.add(shared)
+    shared.discount_zhe, shared.stages = discount, stages
+    shared.version += 1
+    shared.updated_at = now
 
 
 def _require_read(principal):
@@ -74,20 +131,34 @@ def _capture_sku(session, candidate, sku_id):
     return capture, matches[0]
 
 
+def selected_cost(selected):
+    if selected and selected.unit_price is not None and selected.shipping is not None:
+        return selected.unit_price * selected.quantity + selected.shipping
+    return None
+
+
 def _render(session, candidate, capture, sku, row):
+    promo = read_promotion(session, candidate.id, capture.payload_sha256)
     if row is None:
         return {'status': 'not_configured', 'candidateId': candidate.id, 'skuId': sku['skuId'],
-                'merchantCode': sku['merchantCode'], 'captureVersion': capture.payload_sha256, 'version': 0}
+                'merchantCode': sku['merchantCode'], 'captureVersion': capture.payload_sha256, 'version': 0,
+                'promotionVersion': promo.version, 'promotionStatus': promo.status}
     stale = row.capture_sha256 != capture.payload_sha256 or row.merchant_code != sku['merchantCode']
+    result = {'status': 'stale' if stale else 'configured', 'candidateId': candidate.id, 'skuId': sku['skuId'],
+              'merchantCode': sku['merchantCode'], 'captureVersion': row.capture_sha256, 'version': row.version,
+              'normalPrice': _amount(row.normal_price), 'listingPrice': _amount(row.listing_price),
+              'promotionVersion': promo.version, 'promotionStatus': promo.status, 'updatedAt': row.updated_at}
+    if promo.status == 'needs_review' and not stale:
+        return {**result, 'status': 'needs_review', 'discountZhe': None, 'supplierCost': None, 'stages': []}
     selected = session.scalar(select(SourceMatch).where(SourceMatch.candidate_id == candidate.id,
         SourceMatch.library_product_id == 'operations:' + candidate.id, SourceMatch.sku_id == sku['skuId'],
         SourceMatch.selected.is_(True)))
     if selected and (selected.ai_info or {}).get('captureVersion') != capture.payload_sha256:
         selected = None
-    cost = (selected.unit_price * selected.quantity + selected.shipping
-            if selected and selected.unit_price is not None and selected.shipping is not None else None)
+    cost = selected_cost(selected)
+    discount, gift_stages = (row.discount_zhe, row.stages) if stale or promo.discount is None else (promo.discount, promo.stages)
     stages = []
-    for item in row.stages:
+    for item in gift_stages:
         gift = Decimal(item['gift'])
         buyer = row.normal_price - gift
         gross = buyer - cost if cost is not None else None
@@ -95,11 +166,8 @@ def _render(session, candidate, capture, sku, row):
         stages.append({'id': item['id'], 'name': item['name'], 'gift': _amount(gift),
                        'buyerPrice': _amount(buyer), 'grossProfit': _amount(gross) if gross is not None else None,
                        'grossMarginPercent': _amount(rate) if rate is not None else None})
-    return {'status': 'stale' if stale else 'configured', 'candidateId': candidate.id, 'skuId': sku['skuId'],
-            'merchantCode': sku['merchantCode'], 'captureVersion': row.capture_sha256, 'version': row.version,
-            'normalPrice': _amount(row.normal_price), 'discountZhe': _amount(row.discount_zhe),
-            'listingPrice': _amount(row.listing_price), 'supplierCost': _amount(cost) if cost is not None else None,
-            'stages': stages, 'updatedAt': row.updated_at}
+    return {**result, 'discountZhe': _amount(discount), 'supplierCost': _amount(cost) if cost is not None else None,
+            'stages': stages}
 
 
 def read(svc, principal, candidate_id, sku_id):
@@ -136,6 +204,12 @@ def save(svc, principal, candidate_id, sku_id, body):
         raise DomainError(409, '定价方案已更新，请刷新后重试')
     if current and (current.capture_sha256 != capture.payload_sha256 or current.merchant_code != sku['merchantCode']):
         raise DomainError(409, '商品 SKU 已变化，请重新确认')
+    stages = stage_values(body.stages)
+    promo = read_promotion(svc.session, candidate_id, capture.payload_sha256)
+    if len(capture.payload.get('skus', [])) > 1 and promo.status != 'not_configured':
+        if promo.discount is None or promotion_terms(body.discount_zhe, stages) != promotion_terms(promo.discount, promo.stages):
+            raise DomainError(409, '该商品的折扣和新人礼金统一设置，请修改商品定价方案')
+        stages = promo.stages
     if transfer is None:
         item['salePrice'] = _amount(calculated)
         data['skus'] = rows
@@ -149,9 +223,11 @@ def save(svc, principal, candidate_id, sku_id, body):
                                  merchant_code=sku['merchantCode'], version=0, updated_at=now)
         svc.session.add(current)
     current.normal_price, current.discount_zhe, current.listing_price = body.normal_price, body.discount_zhe, calculated
-    current.stages = [{'id': stage.id, 'name': stage.name, 'gift': _amount(stage.gift)} for stage in body.stages]
+    if current.version == 0:
+        current.stages = []
     current.version += 1
     current.updated_at = now
+    write_promotion(svc.session, candidate_id, body.discount_zhe, stages, now)
     svc.session.flush()
     from app.sourcing.ai_draft import report_ready
     report_ready(svc, principal, candidate_id)

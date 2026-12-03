@@ -112,30 +112,32 @@ AI 查看原商品和候选图片、标题及代发区间后，可以对多个�
 手工修改货源规格、单价、数量或运费后，来源标记为 `manual`；如需确认当前代发价，请重新读取详情。
 `salePrice` 仍按旧契约作为转入商品库的上货价，旧版单货源 `offerUrl` 输入继续可用。
 
-### SKU 阶梯定价
+### 商品优惠与 SKU 定价
 
-按原商品 SKU 读取 `GET /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan`；
-`not_configured` 表示尚未设置，版本号为 0。匹配该 SKU 后，使用 `candidate.source`、
-`candidate.read`、`collection.read` 和候选分组权限写入：
+用 `GET /api/v1/candidates/{candidateId}/sourcing/pricing-plan` 一次读取商品折扣、全部阶段及各 SKU 的常规售价、上货价和货源成本。
+候选分组、`candidate.read` 和 `collection.read` 权限用于读取。写入还需要 `candidate.source`。
+先匹配要定价的 SKU，再提交商品共用的折扣和阶段。只需在 `skuPrices` 中列出本次要设置常规售价的规格。
 
 ```http
-PUT /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan
+PUT /api/v1/candidates/{candidateId}/sourcing/pricing-plan
 Content-Type: application/json
 
-{"captureVersion":"<采集版本>","expectedVersion":0,"normalPrice":"20.00","discountZhe":"5.00",
- "stages":[{"id":"early","name":"前期","gift":"10.00"},{"id":"later","name":"后期","gift":"5.00"}]}
+{"captureVersion":"<采集版本>","expectedVersion":0,"discountZhe":"5.00",
+ "stages":[{"id":"early","name":"前期","gift":"10.00"},{"id":"later","name":"后期","gift":"5.00"}],
+ "skuPrices":[{"skuId":"<原商品SKU ID>","normalPrice":"20.00"}]}
 ```
 
-`normalPrice` 是折扣后、使用新人礼金前的常规售价；`discountZhe` 是折数，5 表示五折。
-上货价按常规售价除以折扣计算并四舍五入到分，转库前同步至草稿的 `salePrice`。
-每个阶段的 `gift` 是新人礼金，返回 `buyerPrice`、`grossProfit` 和 `grossMarginPercent`。
-毛利是仅按选中货源的单价、份数和已知运费估算的参考值，不含平台佣金等未知成本；
-运费或货源价未知时，成本与毛利返回 `null`，不能视为零。阶段数和礼金由业务确定；
-方案不会替 AI 在平台设置优惠券或折扣。已转库商品可更新阶段，但不能通过此接口更改已转入的上货价。
+`discountZhe` 为商品折数，5 表示五折。`stages` 按传入顺序保存，支持 0 至 50 个阶段。
+`normalPrice` 是折扣后、使用领取的新人礼金前的常规售价。上货价按常规售价除以折扣系数计算并四舍五入到分，转库前写入草稿的 `salePrice`。
+已转入商品可根据既有上货价更新统一折扣及礼金，`skuPrices` 传空数组。
 
-更新时提交上次读取的 `version` 作为 `expectedVersion`，冲突返回 409；先重新读取后再决定。
-`stale` 表示采集资料或编码已变化，需要重新核实。返回的阶段是定价计划，不代表某家店已执行。
-店铺侧新人礼金规则及每 SKU 是否可独立设置，仍需按平台实际能力验证。
+读取返回的 `version` 作为下次的 `expectedVersion`。并发覆盖、采集资料变化或转库尚待确认会返回 409。券额超过已定价的任一 SKU 常规售价时返回 422。
+同商品旧 SKU 的折扣与阶段一致时返回 `legacy`，可首次保存为商品方案。旧规则不一致时返回 `needs_review`，需要一次明确的商品定价。
+
+按单个原商品 SKU 调用 `GET /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan`，
+返回共用阶段下该规格的 `buyerPrice`、`grossProfit` 和 `grossMarginPercent`。
+参考毛利按新人到手价减去货源单价乘数量及已知运费估算。缺少货源价或运费时成本与毛利为 `null`。
+平台执行以店铺商品为单位设置折扣和当前阶段新人礼金，规格编码用于查询价格与利润。历史单 SKU 写入接口继续支持单规格商品及多规格商品共用同一优惠的修改。
 
 转库完成后，使用 `GET /api/v1/sourcing/products/{productLibraryId}/skus/{merchantCode}/pricing`
 按商品库商品 ID 和商家 SKU 编码读取阶段计划。路径参数应分别做 URL 编码；
@@ -150,9 +152,8 @@ Content-Type: application/json
 `GET /api/v1/candidates/{candidateId}/sourcing` 读取同一套链接与对应关系。
 1688 对应关系中的 `supplierSkuImageUrl` 是该货源 SKU 的规格图片；选中项和备选项各自返回，
 没有可确认的图片时为 `null`。图片按货源、采集版本、SKU 和规格核对，不用商品主图代替。
-可用已有 `PATCH .../sourcing/matches/{matchId}/selection` 切换选用货源；
-`PATCH .../sourcing/skus/{skuId}/sale-price` 用
-`{"captureVersion":"<采集版本>","salePrice":"20.00"}` 修改转库前售价。
+可用已有 `PATCH .../sourcing/matches/{matchId}/selection` 切换选用货源。
+商品方案已计算的上货价通过修改常规售价重新生成。历史未定价草稿仍可以使用旧的 `sale-price` 入口填写上货价。
 按编码读取：`GET /api/v1/sourcing/sku/{merchantCode}`，返回选用及备选，
 需要 `candidate.read`、`collection.read` 与候选所在分组权限；`stale: true` 的关系不能当成当前有效匹配。
 

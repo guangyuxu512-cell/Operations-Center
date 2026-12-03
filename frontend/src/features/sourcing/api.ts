@@ -72,29 +72,34 @@ export interface PricingStage {
   id: string
   name: string
   gift: string
-  buyerPrice: string
-  grossProfit: string | null
-  grossMarginPercent: string | null
 }
-export interface PricingPlan {
-  status: 'not_configured' | 'configured' | 'stale'
-  candidateId: string
+export interface ProductPricingSku {
   skuId: string
-  merchantCode: string
+  name: string
+  merchantCode: string | null
+  matched: boolean
+  normalPrice: string | null
+  listingPrice: string | null
+  supplierCost: string | null
+  priceBasis: 'normal' | 'listing'
+}
+export interface ProductPricingPlan {
+  status: 'not_configured' | 'configured' | 'legacy' | 'needs_review'
+  candidateId: string
   captureVersion: string
   version: number
-  normalPrice?: string
-  discountZhe?: string
-  listingPrice?: string
-  supplierCost?: string | null
-  stages?: PricingStage[]
+  discountZhe: string | null
+  stages: PricingStage[]
+  transferred: boolean
+  transferPending: boolean
+  skus: ProductPricingSku[]
 }
-export interface PricingPlanInput {
+export interface ProductPricingInput {
   captureVersion: string
   expectedVersion: number
-  normalPrice: string
   discountZhe: string
-  stages: { id: string; name: string; gift: string }[]
+  stages: PricingStage[]
+  skuPrices: { skuId: string; normalPrice: string }[]
 }
 export interface OfferInput { platform: SourcePlatform; url: string; title: string }
 export interface MatchInput {
@@ -116,10 +121,9 @@ export const sourcingApi = {
   workspace: (candidateId: string) => request<Workspace>(root(candidateId)),
   product: (candidateId: string) => request<{ state: 'available' | 'not_found'; product: SourceProduct | null }>(`${root(candidateId)}/product`),
   aiDraft: (candidateId: string) => request<AiSourcingDraft | null>(`${root(candidateId)}/ai-draft`),
-  pricing: (candidateId: string, skuId: string) =>
-    request<PricingPlan>(`${root(candidateId)}/skus/${encoded(skuId)}/pricing-plan`),
-  savePricing: (candidateId: string, skuId: string, data: PricingPlanInput) =>
-    request<PricingPlan>(`${root(candidateId)}/skus/${encoded(skuId)}/pricing-plan`,
+  pricing: (candidateId: string) => request<ProductPricingPlan>(`${root(candidateId)}/pricing-plan`),
+  savePricing: (candidateId: string, data: ProductPricingInput) =>
+    request<ProductPricingPlan>(`${root(candidateId)}/pricing-plan`,
       { method: 'PUT', body: JSON.stringify(data) }),
   transfer: (candidateId: string, groupId: string | null = null) =>
     request<{ status: string; productId: string }>(`${root(candidateId)}/transfer`,

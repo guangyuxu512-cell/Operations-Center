@@ -33,3 +33,12 @@ AI 显式上报自己的工作状态：`POST /ai-workflow/group-status`，权限
 状态可以是 `working`、`waiting`、`paused`、`idle`、`offline`、`unknown`、`completed` 或 `failed`；`ttlSeconds` 为 30–3600。每次新的状态使用新 `eventId`；网络不确定时原样重试旧事件。响应中的 `stateSequence` 保证同一分组同一 AI 的顺序，`delivery` 显示 `pending`、`delivered` 或 `conflict`。查询 `GET /ai-workflow/group-status?groupId=...&actorId=...`；`leaseState=unconfirmed` 表示状态过期未确认，不等于任务失败。
 
 运营中心在业务事务中持久保存并异步回传候选创建、采集成功或失败、货源匹配就绪和转入商品库的结果，以及选品运行状态；分组商品数量另以快照汇总。中控汇总读取接口仍按昨晚的统一协议使用。业务事件和 AI 的状态属于不同数据：后台不会臆造哪个 AI 在工作，AI 要显式上报。汇总仅覆盖功能启用后的事件，不自动虚构历史记录；发布和来源绑定的实际状态以部署验收结果为准。
+
+## 候选商品处理状态
+
+具备 `candidate.read` 和 `collection.read` 的 AI 可从 `GET /candidates` 的每条候选读取 `processingStatus`。它根据采集、货源和转入记录自动得出。
+
+- `waiting_collection` 待采集，`collection_queued` 排队采集，`collecting` 采集中，`collected` 旧链路已采集。
+- `waiting_sourcing` 待找货源，`sourcing_queued` 等待货源任务，`sourcing` 找货源中。
+- `ready_to_transfer` 待转入，`transfer_pending` 转入待确认，`transferred` 已转入。
+- `collection_failed` 采集异常，`sourcing_failed` 找货源异常，`rejected` 不符合。异常时可读取 `processingErrorCode`，详情沿用原任务接口。

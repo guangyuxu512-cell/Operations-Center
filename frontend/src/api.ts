@@ -5,6 +5,9 @@ export interface Group {
   productCount: number
 }
 
+export type CandidateProcessingStatus = 'waiting_collection' | 'collection_queued' | 'collecting' | 'collection_failed' | 'collected'
+  | 'waiting_sourcing' | 'sourcing_queued' | 'sourcing' | 'sourcing_failed' | 'ready_to_transfer' | 'transfer_pending' | 'transferred' | 'rejected'
+
 export interface Candidate {
   candidateId: string
   productId: string
@@ -19,6 +22,8 @@ export interface Candidate {
   selectedAt?: number
   collection?: CollectionStatus | null
   sourcing?: { offerCount: number; selectedCount: number }
+  processingStatus?: CandidateProcessingStatus
+  processingErrorCode?: string | null
 }
 
 export interface SelectionContext {

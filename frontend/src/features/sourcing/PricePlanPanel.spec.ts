@@ -1,103 +1,95 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { NConfigProvider, NInputNumber, NMessageProvider } from 'naive-ui'
+import { NConfigProvider, NInputNumber, NMessageProvider, NSelect } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import PricePlanPanel from './PricePlanPanel.vue'
+import type { ProductPricingPlan } from './api'
 
 const calls = vi.hoisted(() => ({ pricing: vi.fn(), savePricing: vi.fn() }))
 vi.mock('./api', () => ({ sourcingApi: calls }))
-const first = { status: 'configured', candidateId: 'c1', skuId: 's1', merchantCode: 'SYCF000001',
-  captureVersion: 'a'.repeat(64), version: 2, normalPrice: '20.00', discountZhe: '5.00', listingPrice: '40.00',
-  stages: [{ id: 'a', name: '前期', gift: '10.00' }, { id: 'b', name: '后期', gift: '5.00' }] }
+
+const plan: ProductPricingPlan = {
+  status: 'configured', candidateId: 'c1', captureVersion: 'a'.repeat(64), version: 2, discountZhe: '5.00',
+  transferred: false, transferPending: false,
+  stages: [{ id: 'a', name: '前期', gift: '10.00' }, { id: 'b', name: '后期', gift: '5.00' }],
+  skus: [
+    { skuId: 's1', name: '白色', merchantCode: 'SYCF000001', matched: true,
+      normalPrice: '20.00', listingPrice: '40.00', supplierCost: '10.00', priceBasis: 'normal' },
+    { skuId: 's2', name: '黑色', merchantCode: 'SYCF000002', matched: true,
+      normalPrice: '24.00', listingPrice: '48.00', supplierCost: '15.00', priceBasis: 'normal' },
+  ],
+}
+const mountPlan = () => mount(defineComponent({ render: () => h(NConfigProvider, null, {
+  default: () => h(NMessageProvider, null, { default: () => h(PricePlanPanel, { candidateId: 'c1', writable: true }) }),
+}) }), { attachTo: document.body })
 
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} })
-  calls.pricing.mockResolvedValue(first)
-  calls.savePricing.mockResolvedValue({ ...first, version: 3 })
+  calls.pricing.mockResolvedValue(structuredClone(plan))
+  calls.savePricing.mockResolvedValue({ ...structuredClone(plan), version: 3 })
 })
 afterEach(() => { vi.unstubAllGlobals() })
 
-it('显示 SKU 编码及可编辑的分阶段价格，并按当前版本保存', async () => {
-  const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
-    { default: () => h(PricePlanPanel, { candidateId: 'c1', skuId: 's1', skuName: '白色',
-      merchantCode: 'SYCF000001', writable: true, supplierCost: '10.00' }) }) }) })
-  const wrapper = mount(Host, { attachTo: document.body })
+it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async () => {
+  const wrapper = mountPlan()
   await flushPromises()
-  expect(wrapper.text()).toContain('SKU 编码：SYCF000001')
+  expect(calls.pricing).toHaveBeenCalledWith('c1')
+  expect(wrapper.text()).toContain('常规售价')
+  expect(wrapper.text()).toContain('上货价')
   expect(wrapper.text()).toContain('¥40.00')
-  expect(wrapper.text()).toContain('¥15.00')
-  expect(wrapper.text()).toContain('33.33%')
-  wrapper.findAllComponents(NInputNumber)[0].vm.$emit('update:value', 30)
+  expect(wrapper.text()).toContain('¥48.00')
+  expect(wrapper.text()).toContain('-¥1.00')
+  wrapper.findComponent(NSelect).vm.$emit('update:value', 'b')
+  await flushPromises()
+  expect(wrapper.text()).toContain('¥5.00')
+  expect(wrapper.text()).toContain('¥4.00')
+  expect(wrapper.text()).not.toContain('毛利为负')
+  await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
+  await flushPromises()
+  expect(calls.savePricing).toHaveBeenCalledWith('c1', {
+    captureVersion: plan.captureVersion, expectedVersion: 2, discountZhe: '5.00', stages: plan.stages, skuPrices: [],
+  })
+  wrapper.unmount()
+})
+
+it('能选择、添加和删除四个以上的阶段，保存时只提交改过的 SKU 价格', async () => {
+  let index = 0
+  vi.stubGlobal('crypto', { randomUUID: () => `stage-${++index}` })
+  const wrapper = mountPlan()
+  await flushPromises()
+  for (let i = 0; i < 4; i += 1) {
+    await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
+  }
+  expect(wrapper.findComponent(NSelect).props('options')).toHaveLength(6)
+  await wrapper.findAll('button').find(button => button.text() === '删除')!.trigger('click')
+  expect(wrapper.findComponent(NSelect).props('options')).toHaveLength(5)
+  const normal = wrapper.findAllComponents(NInputNumber)
+    .find(input => input.props('inputProps')?.['aria-label'] === '白色常规售价')
+  normal!.vm.$emit('update:value', 30)
   await flushPromises()
   expect(wrapper.text()).toContain('¥60.00')
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
-  expect(calls.savePricing).toHaveBeenCalledWith('c1', 's1', expect.objectContaining({
-    expectedVersion: 2, normalPrice: '30.00', discountZhe: '5.00',
-    stages: [{ id: 'a', name: '前期', gift: '10.00' }, { id: 'b', name: '后期', gift: '5.00' }],
+  expect(calls.savePricing).toHaveBeenCalledWith('c1', expect.objectContaining({
+    skuPrices: [{ skuId: 's1', normalPrice: '30.00' }],
+    stages: expect.arrayContaining([{ id: 'stage-3', name: '阶段 5', gift: '0.00' }]),
   }))
   wrapper.unmount()
 })
 
-it('运费未知时不虚构利润，切换 SKU 会加载各自方案', async () => {
-  const Host = defineComponent({ props: ['skuId'], render() { return h(NConfigProvider, null,
-    { default: () => h(NMessageProvider, null, { default: () => h(PricePlanPanel, { candidateId: 'c1',
-      skuId: this.skuId, skuName: '白色', merchantCode: 'SYCF000001', writable: true, supplierCost: null }) }) }) } })
-  calls.pricing.mockResolvedValueOnce(first).mockResolvedValueOnce({ status: 'not_configured', candidateId: 'c1',
-    skuId: 's2', merchantCode: 'SYCF000002', captureVersion: 'a'.repeat(64), version: 0 })
-  const wrapper = mount(Host, { props: { skuId: 's1' }, attachTo: document.body })
+it('已转入商品保留上货价，按新折扣预览常规售价，未知成本显示待确认', async () => {
+  calls.pricing.mockResolvedValue({ ...plan, transferred: true,
+    skus: [{ ...plan.skus[0], priceBasis: 'listing', supplierCost: null }] })
+  const wrapper = mountPlan()
   await flushPromises()
-  expect(wrapper.text()).not.toContain('33.33%')
-  await wrapper.setProps({ skuId: 's2' })
-  await flushPromises()
-  expect(calls.pricing).toHaveBeenLastCalledWith('c1', 's2')
-  expect(wrapper.text()).not.toContain('前期')
-  wrapper.unmount()
-})
-
-it('没有定价方案时显示已有上货价，填写参数后显示计算价', async () => {
-  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'c1', skuId:'s1', merchantCode:'SYCF000001',
-    captureVersion:'a'.repeat(64), version:0 })
-  const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
-    { default: () => h(PricePlanPanel, { candidateId:'c1', skuId:'s1', skuName:'白色', merchantCode:'SYCF000001',
-      writable:true, supplierCost:null, currentListingPrice:'44.17' }) }) }) })
-  const wrapper = mount(Host, { attachTo: document.body })
-  await flushPromises()
-  expect(wrapper.text()).toContain('当前上货价')
-  expect(wrapper.text()).toContain('¥44.17')
   const inputs = wrapper.findAllComponents(NInputNumber)
-  inputs[0].vm.$emit('update:value', 20)
-  inputs[1].vm.$emit('update:value', 5)
+  expect(inputs).toHaveLength(2)
+  inputs[0].vm.$emit('update:value', 6)
   await flushPromises()
+  expect(wrapper.text()).toContain('¥24.00')
   expect(wrapper.text()).toContain('¥40.00')
-  expect(wrapper.text()).not.toContain('¥44.17')
-  wrapper.unmount()
-})
-
-it('添加阶段后能填写并保存该阶段', async () => {
-  vi.stubGlobal('crypto', { randomUUID: () => 'stage-1' })
-  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'c1', skuId:'s1', merchantCode:'SYCF000001',
-    captureVersion:'a'.repeat(64), version:0 })
-  const Host = defineComponent({ render: () => h(NConfigProvider, null, { default: () => h(NMessageProvider, null,
-    { default: () => h(PricePlanPanel, { candidateId:'c1', skuId:'s1', skuName:'白色', merchantCode:'SYCF000001',
-      writable:true, supplierCost:null, currentListingPrice:'44.17' }) }) }) })
-  const wrapper = mount(Host, { attachTo: document.body })
-  await flushPromises()
-  await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
-  await flushPromises()
-  const row = wrapper.get('.pricing-plan .n-data-table-tbody .n-data-table-tr')
-  await row.get('input').setValue('前期')
-  const numbers = wrapper.findAllComponents(NInputNumber)
-  numbers[0].vm.$emit('update:value', 30)
-  numbers[1].vm.$emit('update:value', 5)
-  numbers[2].vm.$emit('update:value', 10)
-  await flushPromises()
-  await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
-  await flushPromises()
-  expect(calls.savePricing).toHaveBeenCalledWith('c1', 's1', expect.objectContaining({
-    expectedVersion:0, normalPrice:'30.00', discountZhe:'5.00',
-    stages:[{ id:'stage-1', name:'前期', gift:'10.00' }],
-  }))
+  expect(wrapper.text()).toContain('待确认')
+  expect(wrapper.text()).not.toContain('33.33%')
   wrapper.unmount()
 })
