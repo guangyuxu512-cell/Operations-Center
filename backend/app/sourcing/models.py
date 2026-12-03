@@ -140,8 +140,19 @@ class SkuCodeAssignment(Base):
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class ProductPricingPlan(Base):
+    """One promotion shared by every SKU of the candidate."""
+    __tablename__ = 'ops_product_pricing_plans'
+    __table_args__ = (CheckConstraint('discount_zhe > 0 AND discount_zhe <= 10', name='ck_product_plan_discount'),)
+    candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), primary_key=True)
+    discount_zhe: Mapped[Decimal] = mapped_column(Numeric(4, 2), nullable=False)
+    stages: Mapped[list] = mapped_column(JSON, nullable=False)
+    version: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class SkuPricingPlan(Base):
-    """Editable SKU pricing stages, independent from the transferred draft."""
+    """SKU prices and the promotion snapshot from before shared pricing."""
     __tablename__ = 'ops_sku_pricing_plans'
     __table_args__ = (
         CheckConstraint('normal_price > 0 AND listing_price > 0', name='ck_sku_plan_prices'),

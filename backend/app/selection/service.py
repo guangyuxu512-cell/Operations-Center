@@ -10,6 +10,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
+from app.selection.candidate_progress import candidate_progress
 from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
 from app.selection.candidate_context import contexts_for_items, legacy_contexts, possible_legacy_date_match
 from app.selection.repository import Repository
@@ -156,6 +157,10 @@ class SelectionService:
                 from app.selection.native_collector import read as read_native
                 overview['collection'] = read_native(native)
             output.append(candidate_read(row, overview))
+        if principal.has('collection.read'):
+            statuses = candidate_progress(self.session, rows, {item['candidateId']:item['collection'] for item in output})
+            for item in output:
+                item.update(statuses[item['candidateId']])
         return output
 
     def candidate_view(self, row: Candidate, principal: Principal) -> dict:

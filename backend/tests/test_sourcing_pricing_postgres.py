@@ -17,6 +17,7 @@ from app.sourcing.models import SkuCodeAssignment, SkuPricingPlan, SourcingDraft
 from app.sourcing.sku_codes import assign_new_capture_codes, with_merchant_codes
 from test_sourcing_postgres import sourcing_database_url  # noqa: F401
 from test_sourcing_pricing import prepared
+from test_product_pricing import multiple_skus, plan_body
 
 
 def test_same_sku_concurrent_allocation_is_idempotent(sourcing_database_url):
@@ -56,6 +57,32 @@ def test_pricing_concurrent_edits_reject_stale_versions(tmp_path, sourcing_datab
                       'discountZhe':'5', 'stages':[]}).status_code
         with ThreadPoolExecutor(max_workers=2) as pool:
             assert sorted(pool.map(edit, ['20','30'])) == [200,409]
+
+
+def test_shared_promotion_concurrent_writes_are_atomic(tmp_path, sourcing_database_url):
+    app = create_app(Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+        admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
+        product_library_origin='https://pdc.example.test'))
+    with TestClient(app) as client:
+        admin = {'Authorization':'Bearer ' + app.state.settings.admin_token}
+        with app.state.database.sessions.begin() as session:
+            session.add(Group(id=str(uuid4()), name='找货源', name_key='找货源', purpose='sourcing', created_at=1))
+        _, base, _ = multiple_skus(client, admin)
+        url = base + '/pricing-plan'
+        barrier = Barrier(2)
+
+        def edit(discount):
+            barrier.wait()
+            return client.put(url, headers=admin, json=plan_body(discount=discount))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(edit, ['5','6']))
+        assert sorted(result.status_code for result in results) == [200,409]
+        winner = next(result.json() for result in results if result.status_code == 200)
+        assert winner['version'] == 1
+        assert client.get(url, headers=admin).json() == winner
+        assert [sku['listingPrice'] for sku in winner['skus']] == (
+            ['40.00','48.00'] if winner['discountZhe'] == '5.00' else ['33.33','40.00'])
 
 
 def test_100000_codes_concurrent_without_duplicates(sourcing_database_url):

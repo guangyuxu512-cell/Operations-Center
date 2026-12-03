@@ -45,34 +45,32 @@ beforeEach(() => {
   calls.addMatch.mockResolvedValue({})
 })
 
-it('在同一弹窗内切换 SKU 的定价，保留对应表和编码', async () => {
+it('在同一弹窗打开整件商品的定价，显示全部 SKU 和原上货价', async () => {
   const version = 'a'.repeat(64)
   calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:version,
     skus:product.skus.map((sku, index) => ({ ...sku, merchantCode:`SYCF00000${index+1}` })) } })
   calls.aiDraft.mockResolvedValue({ captureVersion:version, stale:false, ready:true, updatedAt:1, offerUrl:null,
     skus:product.skus.map((sku, index) => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
       supplierSpec:'白色', unitPrice:'8.50', salePrice:index === 0 ? '20.00' : '25.00', shipping:null, reason:'' })) })
-  calls.pricing.mockImplementation(async (_candidate, skuId) => ({ status:'not_configured', candidateId:'candidate-1',
-    skuId, merchantCode:skuId === 'sku-1' ? 'SYCF000001' : 'SYCF000002', captureVersion:version, version:0 }))
+  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'candidate-1',
+    captureVersion:version, version:0, discountZhe:null, stages:[], transferred:false, transferPending:false,
+    skus:product.skus.map((sku, index) => ({ skuId:sku.skuId, name:sku.name, merchantCode:`SYCF00000${index+1}`,
+      priceBasis:'listing', matched:true, normalPrice:null, supplierCost:null, listingPrice:index === 0 ? '20.00' : '25.00' })) })
   const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
   await flushPromises()
   expect(wrapper.findAll('button').filter(button => button.text() === '上货价')).toHaveLength(0)
-  const priceButtons = () => wrapper.findAll('button').filter(button => button.text() === '定价')
-  await priceButtons()[0].trigger('click')
+  await wrapper.findAll('button').find(button => button.text() === '商品定价')!.trigger('click')
   await flushPromises()
   expect(wrapper.text()).toContain('SKU 编码：SYCF000001')
-  expect(wrapper.text()).toContain('白色两只装 · 阶梯定价')
-  expect(wrapper.text()).toContain('SKU 对应明细')
-  expect(wrapper.text()).toContain('当前上货价')
+  expect(wrapper.text()).toContain('黑色两只装')
+  expect(wrapper.text()).toContain('SKU 利润')
+  expect(wrapper.text()).toContain('上货价')
   expect(wrapper.text()).toContain('¥20.00')
   expect(wrapper.find('.offers-panel').exists()).toBe(false)
-  expect(wrapper.find('.n-split').exists()).toBe(true)
-  await priceButtons()[1].trigger('click')
-  await flushPromises()
-  expect(calls.pricing).toHaveBeenLastCalledWith('candidate-1', 'sku-2')
-  expect(wrapper.text()).toContain('黑色两只装 · 阶梯定价')
+  expect(wrapper.find('.n-split').exists()).toBe(false)
+  expect(calls.pricing).toHaveBeenCalledExactlyOnceWith('candidate-1')
   expect(wrapper.get('.pricing-plan').text()).toContain('¥25.00')
-  await wrapper.findAll('button').find(button => button.text() === '收起')!.trigger('click')
+  await wrapper.findAll('button').find(button => button.text() === '返回货源匹配')!.trigger('click')
   await flushPromises()
   expect(wrapper.find('.offers-panel').exists()).toBe(true)
   wrapper.unmount()

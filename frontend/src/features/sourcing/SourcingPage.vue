@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, h, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NScrollbar, NSelect, NSpace, NSplit, NTag, useMessage } from 'naive-ui'
+import { NButton, NFormItem, NImage, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpace, NTag, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 
 import { api, type Candidate, type Capabilities } from '@/api'
@@ -34,7 +34,8 @@ const offerById = computed(() => new Map((workspace.value?.offers ?? []).map(off
 const skuIds = computed(() => new Set((product.value?.skus ?? []).map(sku => sku.skuId)))
 const aiSkuById = computed(() => new Map((aiDraft.value?.skus ?? []).map(sku => [sku.skuId, sku])))
 const alternativesModal = ref(false), activeSku = ref<Sku | null>(null)
-const pricingSku = ref<Sku | null>(null)
+const pricingOpen = ref(false)
+function refreshPricingState() { void Promise.all([loadAiDraft(), loadWorkspace()]) }
 const alternatives = computed(() => (workspace.value?.matches ?? []).filter(match =>
   match.libraryProductId === product.value?.productLibraryId && match.skuId === activeSku.value?.skuId))
 const skuMatches = (sku: Sku) => (workspace.value?.matches ?? []).filter(match =>
@@ -93,7 +94,7 @@ async function loadAiDraft(id = candidateId.value, current = generation) {
 }
 async function initialize(id: string) {
   const current = ++generation
-  workspace.value = null; product.value = null; aiDraft.value = null; pricingSku.value = null; productState.value = 'unknown'; error.value = ''; productError.value = ''; aiDraftError.value = ''
+  workspace.value = null; product.value = null; aiDraft.value = null; pricingOpen.value = false; productState.value = 'unknown'; error.value = ''; productError.value = ''; aiDraftError.value = ''
   loading.value = true
   try {
     if (props.initialPermissions && props.initialCapabilities) {
@@ -265,8 +266,6 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
       { default: () => '备选 ' + skuMatches(row).filter(match => !match.selected).length }),
     can('candidate.source') ? h(NButton, { text: true, type: 'primary', disabled: !offerOptions.value.length,
       onClick: () => openMatch(row) }, { default: () => '对应货源' }) : null,
-    product.value?.captureVersion && aiSkuById.value.has(row.skuId) ? h(NButton, { text: true, type: 'primary',
-      onClick: () => { pricingSku.value = row } }, { default: () => '定价' }) : null,
   ] }) },
 ])
 const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
@@ -301,7 +300,7 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
     </header>
     <div v-if="error" class="panel error">{{ error }} <NButton text type="primary" @click="initialize(candidateId)">重试</NButton></div>
     <template v-else-if="workspace">
-      <div v-if="pricingSku" class="panel pricing-overview"><strong>{{ product?.title || workspace.candidate.productId }}</strong></div>
+      <div v-if="pricingOpen" class="panel pricing-overview"><strong>{{ product?.title || workspace.candidate.productId }}</strong></div>
       <div v-else class="overview panel">
         <NImage v-if="product?.imageUrl || workspace.candidate.imageUrl" :src="product?.imageUrl || workspace.candidate.imageUrl || ''" :width="56" :height="56" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
         <div><strong>{{ product?.title || workspace.candidate.productId }}</strong><div v-if="embedded" class="muted">商品 ID：{{ workspace.candidate.productId }}</div><div class="muted">{{ workspace.candidate.categoryPath.join(' / ') || '—' }}</div>
@@ -310,9 +309,10 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
           <NButton v-if="can('collection.submit') && capabilities.collector && !workspace.candidate.collection?.taskId" size="small" :loading="collecting" @click="collect">采集商品</NButton>
           <NButton v-if="can('collection.read') && workspace.candidate.collection?.taskId" size="small" @click="refreshCollection">刷新采集状态</NButton>
           <NButton v-if="can('collection.read')" size="small" :loading="productLoading" @click="refreshProduct()">刷新商品</NButton>
+          <NButton v-if="can('collection.read') && product?.captureVersion" size="small" type="primary" @click="pricingOpen = true">商品定价</NButton>
         </NSpace>
       </div>
-      <section v-if="!pricingSku" class="panel offers-panel">
+      <section v-if="!pricingOpen" class="panel offers-panel">
         <div class="panel-title"><strong>候选货源</strong><NButton v-if="can('candidate.source')" size="small" type="primary" @click="openOffer()">添加货源</NButton></div>
         <div class="offer-list">
           <div v-for="offer in workspace.offers" :key="offer.offerId" class="offer-card">
@@ -334,23 +334,16 @@ const matchColumns = computed<DataTableColumns<SkuMatch>>(() => [
           <NButton v-if="can('candidate.source') && safeLink(workspace.previousSource.reference)" text type="primary" @click="importPreviousSource">加入货源</NButton>
         </div>
       </section>
-      <section class="panel list-panel sku-panel">
+      <PricePlanPanel v-if="pricingOpen" :candidate-id="candidateId" :writable="can('candidate.source')"
+        @close="pricingOpen = false" @saved="refreshPricingState" />
+      <section v-else class="panel list-panel sku-panel">
         <div class="panel-title"><strong>SKU 对应明细</strong><NSpace align="center"><a v-if="safeLink(aiDraft?.offerUrl)" :href="safeLink(aiDraft?.offerUrl) || ''" target="_blank" rel="noopener noreferrer">AI 货源</a><NTag v-if="aiDraft?.stale" size="small" type="warning">采集资料已变化</NTag><span class="muted">{{ product?.skus.length ?? 0 }} 项</span></NSpace></div>
         <div v-if="aiDraftError" class="muted">AI 匹配读取失败：{{ aiDraftError }}</div>
         <div v-if="productError" class="muted">{{ productError }}</div>
         <div v-else-if="productState === 'not_found'" class="muted">暂无采集商品</div>
-        <NSplit v-else-if="pricingSku" direction="vertical" :default-size="0.3" :min="0.18" :max="0.7" style="flex: 1; min-height: 0">
-          <template #1><DataTable :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading"
-            :row-key="row => (row as Sku).skuId" :scroll-x="1120" viewport="fill" style="height: 100%" empty-description="暂无 SKU" /></template>
-          <template #2><NScrollbar style="height: 100%" content-style="height: 100%"><PricePlanPanel :candidate-id="candidateId" :sku-id="pricingSku.skuId" :sku-name="pricingSku.name"
-            :merchant-code="pricingSku.merchantCode || null" :writable="can('candidate.source')"
-            :current-listing-price="aiSkuById.get(pricingSku.skuId)?.salePrice ?? null"
-            :supplier-cost="selectedMatch(pricingSku)?.totalCost ?? null"
-            @close="pricingSku = null" @saved="loadAiDraft()" /></NScrollbar></template>
-        </NSplit>
         <DataTable v-else :columns="skuColumns" :data="product?.skus ?? []" :loading="productLoading" :row-key="row => (row as Sku).skuId" :scroll-x="1120" viewport="fill" empty-description="暂无 SKU" />
       </section>
-      <div class="sourcing-footer">
+      <div v-if="!pricingOpen" class="sourcing-footer">
         <span class="muted">{{ workspace.offers.length }} 个货源 · {{ product?.skus.length ?? 0 }} 个 SKU</span>
         <NButton v-if="can('candidate.source') && can('collection.read')" type="primary" :disabled="!aiDraft?.ready || !!aiDraft?.stale" @click="transferModal = true">确认并转入商品库</NButton>
       </div>
