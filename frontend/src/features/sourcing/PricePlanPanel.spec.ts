@@ -39,7 +39,7 @@ it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async
   expect(wrapper.text()).toContain('上货价')
   expect(wrapper.text()).toContain('¥40.00')
   expect(wrapper.text()).toContain('¥48.00')
-  const visibleStages = wrapper.findAll<HTMLInputElement>('.stage-table input[aria-label$="名称"]')
+  const visibleStages = wrapper.findAll<HTMLInputElement>('.stage-grid input[aria-label$="名称"]')
   expect(visibleStages.map(input => input.element.value)).toEqual(['前期', '后期'])
   expect(wrapper.find('.pricing-plan .n-select').exists()).toBe(false)
   const [white, black] = wrapper.findAll('.profit-table tbody tr')
@@ -63,10 +63,10 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
   for (let i = 0; i < 4; i += 1) {
     await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
   }
-  expect(wrapper.findAll('.stage-table tbody tr')).toHaveLength(6)
+  expect(wrapper.findAll('.stage-grid .stage-card')).toHaveLength(6)
   expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[4].findAll('.profit-line')).toHaveLength(6)
   await wrapper.get('button[aria-label="删除阶段 2"]').trigger('click')
-  expect(wrapper.findAll('.stage-table tbody tr')).toHaveLength(5)
+  expect(wrapper.findAll('.stage-grid .stage-card')).toHaveLength(5)
   expect(wrapper.findAll('.profit-table tbody tr')[1].findAll('td')[4].text()).not.toContain('后期')
   const gift = wrapper.findAllComponents(NInputNumber)
     .find(input => input.props('inputProps')?.['aria-label'] === '阶段 5 新人礼金')

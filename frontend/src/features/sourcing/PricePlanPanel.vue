@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, h, ref, watch } from 'vue'
-import { NAlert, NButton, NCard, NFormItem, NInput, NInputNumber, NSpace, NText, useMessage } from 'naive-ui'
+import { NAlert, NButton, NCard, NEllipsis, NFormItem, NGi, NGrid, NInput, NInputNumber, NSpace, NText, useMessage } from 'naive-ui'
 import type { DataTableColumns } from 'naive-ui'
 
 import DataTable from '@/shared/components/DataTable.vue'
@@ -90,22 +90,6 @@ const columns: DataTableColumns<PricingRow> = [
 ]
 const profitWidth = columns.reduce((width, column) => width + Number(column.width), 0)
 
-const stageColumns = computed<DataTableColumns<Stage>>(() => [
-  { title: '阶段名称', key: 'name', render: (stage, index) => canEdit.value ? h(NInput, {
-    value: stage.name, size: 'small', maxlength: 80, disabled: disabled.value,
-    inputProps: { 'aria-label': `阶段 ${index + 1} 名称` },
-    'onUpdate:value': (value: string) => { stage.name = value },
-  }) : stage.name },
-  { title: '新人礼金（元）', key: 'gift', width: 142, render: (stage, index) => canEdit.value ? h(NInputNumber, {
-    value: stage.gift, size: 'small', min: 0, max: 9999999999.99, precision: 2, disabled: disabled.value,
-    inputProps: { 'aria-label': `阶段 ${index + 1} 新人礼金` },
-    'onUpdate:value': (value: number | null) => { stage.gift = value },
-  }) : amount(stage.gift) },
-  ...(canEdit.value ? [{ title: '操作', key: 'actions', width: 64, render: (stage: Stage, index: number) =>
-    h(NButton, { text: true, type: 'error', disabled: disabled.value, 'aria-label': `删除阶段 ${index + 1}`,
-      onClick: () => removeStage(stage.id) }, { default: () => '删除' }) }] : []),
-])
-
 function apply(value: ProductPricingPlan) {
   plan.value = value
   discount.value = value.discountZhe == null ? (value.status === 'needs_review' ? null : 10) : Number(value.discountZhe)
@@ -180,13 +164,35 @@ async function save() {
     <div v-else-if="plan" class="pricing-body">
       <NAlert v-if="plan.status === 'needs_review'" type="warning">旧 SKU 的优惠方案有差异，请设置商品统一优惠。</NAlert>
       <NAlert v-if="plan.transferPending" type="warning">转入商品库待确认，当前方案暂不可编辑。</NAlert>
-      <NSpace align="end" class="pricing-controls">
+      <NSpace align="end" justify="space-between" class="pricing-controls">
         <NFormItem label="统一折扣（折）" :show-feedback="false"><NInputNumber v-model:value="discount" :min="0.01" :max="10"
           :precision="2" size="small" :disabled="disabled" :input-props="{ 'aria-label': '统一折扣' }" /></NFormItem>
         <NButton v-if="canEdit" size="small" :disabled="disabled || stages.length >= 50" @click="addStage">添加阶段</NButton>
       </NSpace>
-      <DataTable v-if="stages.length" class="stage-table" :columns="stageColumns" :data="stages"
-        :row-key="row => (row as Stage).id" />
+      <NGrid v-if="stages.length" class="stage-grid" cols="1 456:2 690:3 924:4 1158:5 1392:6" responsive="self"
+        :x-gap="12" :y-gap="8">
+        <NGi v-for="(stage, index) in stages" :key="stage.id">
+          <NCard size="small" embedded class="stage-card">
+            <template #header>
+              <NInput v-if="canEdit" v-model:value="stage.name" size="small" :maxlength="80" :disabled="disabled"
+                placeholder="阶段名称" :input-props="{ 'aria-label': `阶段 ${index + 1} 名称` }" />
+              <NEllipsis v-else>{{ stage.name }}</NEllipsis>
+            </template>
+            <template v-if="canEdit" #header-extra>
+              <NButton text type="error" :disabled="disabled" :aria-label="`删除阶段 ${index + 1}`"
+                @click="removeStage(stage.id)">删除</NButton>
+            </template>
+            <NFormItem v-if="canEdit" label="新人礼金（元）" size="small" label-placement="left" :show-feedback="false">
+              <NInputNumber v-model:value="stage.gift" size="small" :min="0" :max="9999999999.99" :precision="2"
+                :disabled="disabled" :input-props="{ 'aria-label': `阶段 ${index + 1} 新人礼金` }" />
+            </NFormItem>
+            <NSpace v-else justify="space-between" align="center">
+              <NText depth="3">新人礼金</NText>
+              <NText>{{ amount(stage.gift) }}</NText>
+            </NSpace>
+          </NCard>
+        </NGi>
+      </NGrid>
       <NText v-else depth="3">暂无新人礼金阶段</NText>
       <NSpace class="profit-heading" align="center" justify="space-between">
         <strong>SKU 利润</strong>
@@ -202,7 +208,6 @@ async function save() {
 .pricing-plan { min-height: 0; flex: 1; }
 .pricing-body { min-height: 0; flex: 1; overflow: auto; }
 .pricing-controls { margin-block: var(--space-2); }
-.stage-table { max-width: 520px; }
 .profit-heading { margin-block: var(--space-4) var(--space-2); }
 .profit-table :deep(.profit-line) {
   overflow: hidden;
