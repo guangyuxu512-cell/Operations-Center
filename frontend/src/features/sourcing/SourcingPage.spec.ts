@@ -2,6 +2,7 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { NConfigProvider, NDialogProvider, NMessageProvider, NModal } from 'naive-ui'
 import { defineComponent, h, ref } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import DataTable from '@/shared/components/DataTable.vue'
 import SourcingPage from './SourcingPage.vue'
 
 const calls = vi.hoisted(() => ({ workspace: vi.fn(), product: vi.fn(), aiDraft: vi.fn(), addOffer: vi.fn(), editOffer: vi.fn(),
@@ -61,7 +62,7 @@ it('在同一弹窗打开整件商品的定价，显示全部 SKU 和原上货�
   expect(wrapper.findAll('button').filter(button => button.text() === '上货价')).toHaveLength(0)
   await wrapper.findAll('button').find(button => button.text() === '商品定价')!.trigger('click')
   await flushPromises()
-  expect(wrapper.text()).toContain('SKU 编码：SYCF000001')
+  expect(wrapper.get('button[aria-label="查看完整 SKU 编码 SYCF000001"]').text()).toBe('SYCF000001')
   expect(wrapper.text()).toContain('黑色两只装')
   expect(wrapper.text()).toContain('SKU 利润')
   expect(wrapper.text()).toContain('上货价')
@@ -166,6 +167,10 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   await wrapper.findAll('button').find(button => button.text() === '备选 1')!.trigger('click')
   await flushPromises()
   expect(wrapper.findAllComponents(NModal).find(modal => String(modal.props('title')).startsWith('SKU 备选货源'))?.props('closeOnEsc')).toBe(false)
+  const alternativesTable = wrapper.findAllComponents(DataTable).find(table => table.props('data')?.[0]?.matchId === 'match-1')!
+  const columns = alternativesTable.props('columns')!
+  expect(columns.at(-1)).toMatchObject({ key: 'actions', fixed: 'right' })
+  expect(alternativesTable.props('scrollX')).toBe(columns.reduce((total, column) => total + Number(column.width), 0))
   expect(document.body.textContent).toContain('白色两件')
   expect(document.body.textContent).toContain('91 分')
   const alternatives = [...document.querySelectorAll<HTMLImageElement>('.alternatives-modal img[alt="货源 SKU 图片"]')]

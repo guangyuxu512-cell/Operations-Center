@@ -1,5 +1,5 @@
 import { flushPromises, mount } from '@vue/test-utils'
-import { NConfigProvider, NInputNumber, NMessageProvider, NSelect } from 'naive-ui'
+import { NConfigProvider, NInputNumber, NMessageProvider } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import PricePlanPanel from './PricePlanPanel.vue'
@@ -39,12 +39,14 @@ it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async
   expect(wrapper.text()).toContain('上货价')
   expect(wrapper.text()).toContain('¥40.00')
   expect(wrapper.text()).toContain('¥48.00')
-  expect(wrapper.text()).toContain('-¥1.00')
-  wrapper.findComponent(NSelect).vm.$emit('update:value', 'b')
-  await flushPromises()
-  expect(wrapper.text()).toContain('¥5.00')
-  expect(wrapper.text()).toContain('¥4.00')
-  expect(wrapper.text()).not.toContain('毛利为负')
+  const visibleStages = wrapper.findAll<HTMLInputElement>('.stage-table input[aria-label$="名称"]')
+  expect(visibleStages.map(input => input.element.value)).toEqual(['前期', '后期'])
+  expect(wrapper.find('.pricing-plan .n-select').exists()).toBe(false)
+  const [white, black] = wrapper.findAll('.profit-table tbody tr')
+  for (const row of [white, black]) expect(row.findAll('td')[4].text()).toBe('前期后期')
+  expect(white.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['¥0.00', '¥5.00'])
+  expect(black.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['-¥1.00', '¥4.00'])
+  expect(wrapper.text()).toContain('1 个 SKU 有阶段毛利为负')
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   expect(calls.savePricing).toHaveBeenCalledWith('c1', {
@@ -53,7 +55,7 @@ it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async
   wrapper.unmount()
 })
 
-it('能选择、添加和删除四个以上的阶段，保存时只提交改过的 SKU 价格', async () => {
+it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只提交改过的价格', async () => {
   let index = 0
   vi.stubGlobal('crypto', { randomUUID: () => `stage-${++index}` })
   const wrapper = mountPlan()
@@ -61,19 +63,31 @@ it('能选择、添加和删除四个以上的阶段，保存时只提交改过�
   for (let i = 0; i < 4; i += 1) {
     await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
   }
-  expect(wrapper.findComponent(NSelect).props('options')).toHaveLength(6)
-  await wrapper.findAll('button').find(button => button.text() === '删除')!.trigger('click')
-  expect(wrapper.findComponent(NSelect).props('options')).toHaveLength(5)
+  expect(wrapper.findAll('.stage-table tbody tr')).toHaveLength(6)
+  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[4].findAll('.profit-line')).toHaveLength(6)
+  await wrapper.get('button[aria-label="删除阶段 2"]').trigger('click')
+  expect(wrapper.findAll('.stage-table tbody tr')).toHaveLength(5)
+  expect(wrapper.findAll('.profit-table tbody tr')[1].findAll('td')[4].text()).not.toContain('后期')
+  const gift = wrapper.findAllComponents(NInputNumber)
+    .find(input => input.props('inputProps')?.['aria-label'] === '阶段 5 新人礼金')
+  gift!.vm.$emit('update:value', 3)
   const normal = wrapper.findAllComponents(NInputNumber)
     .find(input => input.props('inputProps')?.['aria-label'] === '白色常规售价')
   normal!.vm.$emit('update:value', 30)
   await flushPromises()
   expect(wrapper.text()).toContain('¥60.00')
+  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[6].findAll('.profit-line').at(-1)?.text()).toBe('¥17.00')
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   expect(calls.savePricing).toHaveBeenCalledWith('c1', expect.objectContaining({
     skuPrices: [{ skuId: 's1', normalPrice: '30.00' }],
-    stages: expect.arrayContaining([{ id: 'stage-3', name: '阶段 5', gift: '0.00' }]),
+    stages: [
+      plan.stages[0],
+      { id: 'stage-1', name: '阶段 3', gift: '0.00' },
+      { id: 'stage-2', name: '阶段 4', gift: '0.00' },
+      { id: 'stage-3', name: '阶段 5', gift: '0.00' },
+      { id: 'stage-4', name: '阶段 6', gift: '3.00' },
+    ],
   }))
   wrapper.unmount()
 })
@@ -84,8 +98,8 @@ it('已转入商品保留上货价，按新折扣预览常规售价，未知成�
   const wrapper = mountPlan()
   await flushPromises()
   const inputs = wrapper.findAllComponents(NInputNumber)
-  expect(inputs).toHaveLength(2)
-  inputs[0].vm.$emit('update:value', 6)
+  expect(inputs).toHaveLength(3)
+  inputs.find(input => input.props('inputProps')?.['aria-label'] === '统一折扣')!.vm.$emit('update:value', 6)
   await flushPromises()
   expect(wrapper.text()).toContain('¥24.00')
   expect(wrapper.text()).toContain('¥40.00')
