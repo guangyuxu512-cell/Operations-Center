@@ -83,7 +83,7 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
-    if capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation'):
+    if capability not in (None, 'douyin.marketing', 'douyin.marketing.v2') or (capability and executor != 'workstation'):
         raise HTTPException(422, '执行端能力无效')
     workstation = None
     if executor == 'workstation':
@@ -104,7 +104,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
             and str(device_id) in request.app.state.settings.native_workstation_only_devices):
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
     task = claim_task(session, str(device_id), digest,
-                      allow_marketing=executor == 'workstation' and capability == 'douyin.marketing')
+                      allow_marketing=executor == 'workstation' and capability in ('douyin.marketing', 'douyin.marketing.v2'),
+                      allow_gift=executor == 'workstation' and capability == 'douyin.marketing.v2')
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     return task if task else Response(status_code=204, headers={'Cache-Control': 'no-store'})

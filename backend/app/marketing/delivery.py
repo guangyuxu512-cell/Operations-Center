@@ -57,6 +57,81 @@ class AddData(Receipt):
         return self
 
 
+class GiftActivity(Receipt):
+    activity_id: ProductId
+    name: str = Field(max_length=200)
+    activity_status: int
+    start_time: int = Field(ge=0)
+    end_time: int = Field(ge=0)
+    product_count: int = Field(ge=0)
+
+
+class GiftListData(Receipt):
+    items: list[GiftActivity] = Field(max_length=100)
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total: int = Field(ge=0)
+
+
+class GiftDetailProduct(Receipt):
+    product_id: ProductId
+    amount_fen: int = Field(ge=0)
+    amount_yuan: int | None = Field(ge=0)
+
+    @model_validator(mode='after')
+    def coherent_amount(self):
+        if self.amount_yuan != (self.amount_fen // 100 if self.amount_fen % 100 == 0 else None):
+            raise ValueError('inconsistent gift amount')
+        return self
+
+
+class GiftDetailData(Receipt):
+    activity_id: ProductId
+    name: str = Field(max_length=200)
+    items: list[GiftDetailProduct] = Field(max_length=100)
+    page: int = Field(ge=1)
+    page_size: int = Field(ge=1, le=100)
+    total: int = Field(ge=0)
+
+    @model_validator(mode='after')
+    def coherent_page(self):
+        if len(self.items) > self.page_size or len(self.items) > self.total:
+            raise ValueError('inconsistent gift page')
+        if len({item.product_id for item in self.items}) != len(self.items):
+            raise ValueError('duplicate gift products')
+        return self
+
+
+class GiftAmount(Receipt):
+    product_id: ProductId
+    amount_yuan: int = Field(ge=1, le=90071992547409)
+
+
+class GiftAddData(Receipt):
+    activity_id: ProductId
+    requested_product_ids: list[ProductId] = Field(min_length=1, max_length=50)
+    product_amounts: list[GiftAmount] = Field(min_length=1, max_length=50)
+    added_product_ids: list[ProductId] = Field(max_length=50)
+    updated_product_ids: list[ProductId] = Field(max_length=50)
+    already_product_ids: list[ProductId] = Field(max_length=50)
+    before_count: int = Field(ge=0)
+    after_count: int = Field(ge=0)
+    preserved_originals: bool
+
+    @model_validator(mode='after')
+    def coherent_counts(self):
+        requested = set(self.requested_product_ids)
+        parts = [self.added_product_ids, self.updated_product_ids, self.already_product_ids]
+        grouped = [set(values) for values in parts]
+        if (len(requested) != len(self.requested_product_ids)
+                or any(len(values) != len(grouped[index]) for index, values in enumerate(parts))
+                or sum(map(len, grouped)) != len(set().union(*grouped)) or set().union(*grouped) != requested
+                or [item.product_id for item in self.product_amounts] != self.requested_product_ids
+                or self.preserved_originals is not True or self.after_count != self.before_count + len(grouped[0])):
+            raise ValueError('inconsistent gift receipt')
+        return self
+
+
 # Only failures that the Workstation detects before the write may release the
 # activity for a new request. All other write failures require reconciliation.
 _BEFORE_WRITE = {'SESSION_INVALID', 'SHOP_MISMATCH', 'SIGNER_UNAVAILABLE', 'PLATFORM_READ_FAILED',
@@ -76,13 +151,23 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
                 or result['kind'] != 'douyin.marketing' or result['operation'] != run.operation
                 or result['platform_shop_id'] != run.platform_shop_id):
             raise HTTPException(422, '营销结果与任务不一致')
+        gift = run.request.get('promotionType', 'full_discount') == 'newcomer_gift'
+        detail = gift and run.operation == 'list' and run.activity_id is not None
+        model = (GiftDetailData if detail else GiftListData if gift and run.operation == 'list'
+                 else GiftAddData if gift else ListData if run.operation == 'list' else AddData)
         try:
-            parsed = (ListData if run.operation == 'list' else AddData).model_validate(result['data'])
+            parsed = model.model_validate(result['data'])
         except (ValueError, ValidationError, TypeError):
             raise HTTPException(422, '营销结果格式无效') from None
-        if run.operation == 'add' and (parsed.activity_id != run.activity_id
-                or parsed.requested_product_ids != run.request['productIds']):
-            raise HTTPException(422, '营销结果与请求商品不一致')
+        if run.operation == 'add':
+            wanted = run.request.get('giftProducts', []) if gift else run.request['productIds']
+            ids = [item['productId'] for item in wanted] if gift else wanted
+            if (parsed.activity_id != run.activity_id or parsed.requested_product_ids != ids
+                    or (gift and [item.model_dump() for item in parsed.product_amounts] != [
+                        {'product_id': item['productId'], 'amount_yuan': item['amountYuan']} for item in wanted])):
+                raise HTTPException(422, '营销结果与请求商品不一致')
+        if detail and parsed.activity_id != run.activity_id:
+            raise HTTPException(422, '营销结果与请求活动不一致')
         if run.operation == 'list' and (parsed.page != run.request['page']
                 or parsed.page_size != run.request['pageSize'] or len(parsed.items) > parsed.page_size):
             raise HTTPException(422, '营销分页结果与请求不一致')

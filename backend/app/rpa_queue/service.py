@@ -5,7 +5,7 @@ import hmac
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -80,7 +80,7 @@ def expire_marketing_leases(session: Session, *, now: int) -> int:
 
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False) -> dict | None:
+          allow_marketing: bool = False, allow_gift: bool = False) -> dict | None:
     now = int(time.time()) if now is None else now
     device_id = str(UUID(device_id))
     # A fenced attempt may be redelivered only after its lease expires. A late
@@ -96,15 +96,24 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     session.flush()
     # Consider the oldest pending task for each shop. Limiting raw task rows
     # lets a backlog for one busy shop hide all work for other shops.
+    def unsupported(task):
+        if not allow_marketing:
+            return task.kind != 'marketing'
+        if not allow_gift:
+            return or_(task.kind != 'marketing',
+                       func.coalesce(task.request['promotion_type'].as_string(), 'full_discount') != 'newcomer_gift')
+        return None
+
     earlier = aliased(RpaTask)
+    earlier_filter, task_filter = unsupported(earlier), unsupported(RpaTask)
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
         earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state == 'pending',
-        *([] if allow_marketing else [earlier.kind != 'marketing']),
+        *([earlier_filter] if earlier_filter is not None else []),
         or_(earlier.created_at < RpaTask.created_at,
             and_(earlier.created_at == RpaTask.created_at, earlier.id < RpaTask.id))))
     candidates = session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
         RpaTask.state == 'pending', or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
-        *([] if allow_marketing else [RpaTask.kind != 'marketing']),
+        *([task_filter] if task_filter is not None else []),
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:
