@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import UTC, datetime
 import secrets
 from uuid import uuid4
 
@@ -148,3 +149,38 @@ def test_activity_list_is_paginated_and_read_only(context, monkeypatch):
     assert client.post(url, headers=delivery, json=invalid).status_code == 422
     assert client.post(url, headers=delivery, json=result).status_code == 200
     assert client.get('/api/v1/marketing/runs/' + run_id, headers=admin).json()['result'] == data
+
+
+def test_marketing_discovery_requires_actual_workstation_capability(context):
+    client, app, admin, settings = context
+    device = str(uuid4())
+    app.state.settings = replace(settings, direct_rpa_enabled=True, native_workstation_operations_enabled=True,
+        center_origin='https://center.test', center_token='fixture-token', public_origin='https://ops.test',
+        native_workstation_only_devices=(device,))
+    advertised = [True]
+
+    def center(request):
+        if request.url.path == '/api/v1/devices':
+            return httpx.Response(200, json={'items': [{'device_id': device, 'enabled': True,
+                'workstation_runtime': {'app_version': '0.6.0-dev.112', 'connection_status': 'online',
+                                        'last_seen_at': datetime.now(UTC).isoformat()}}], 'total': 1})
+        if request.url.path.endswith('/skill-capabilities'):
+            skills = [{'skill_id': 'douyin.marketing', 'runtime': 'rpa', 'version': '1.0.0',
+                       'classification': 'business'}] if advertised[0] else []
+            return httpx.Response(200, json=skills)
+        assert request.url.path.endswith('/local-shops')
+        assert request.url.params.get('executor_kind') == 'workstation'
+        return httpx.Response(200, json={'available': True, 'shops': [{'local_shop_id': 'local-a',
+            'platform_shop_id': '123', 'shop_name': '测试店', 'platform': 'douyin', 'session_status': 'valid'}]})
+
+    app.state.center_transport = httpx.MockTransport(center)
+    shops = client.get('/api/v1/marketing/shops', headers=admin).json()['shops']
+    assert len(shops) == 1 and shops[0]['available'] is True
+    body = {'requestKey': str(uuid4()), 'deviceId': device, 'localShopId': 'local-a',
+            'platformShopId': '123', 'operation': 'list'}
+    assert client.post('/api/v1/marketing/runs', headers=admin, json=body).status_code == 202
+    advertised[0] = False
+    shops = client.get('/api/v1/marketing/shops', headers=admin).json()['shops']
+    assert len(shops) == 1 and shops[0]['reason'] == 'SKILL_UNAVAILABLE'
+    assert client.post('/api/v1/marketing/runs', headers=admin,
+                       json={**body, 'requestKey': str(uuid4())}).status_code == 409
