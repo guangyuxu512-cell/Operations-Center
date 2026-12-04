@@ -21,6 +21,7 @@ async def tick(app, *, now: int | None = None) -> int:
     now = int(time.time()) if now is None else now
     with app.state.database.sessions() as session:
         kinds = set(session.scalars(select(RpaTask.kind).where(RpaTask.state == 'pending',
+            RpaTask.kind.in_(('selection', 'store')),
             RpaTask.updated_at <= now - 30).distinct()).all())
     if not kinds:
         return 0
@@ -37,6 +38,7 @@ async def tick(app, *, now: int | None = None) -> int:
     moved = 0
     with app.state.database.sessions.begin() as session:
         rows = session.scalars(select(RpaTask).where(RpaTask.state == 'pending',
+            RpaTask.kind.in_(('selection', 'store')),
             RpaTask.updated_at <= now - 30).order_by(RpaTask.created_at, RpaTask.id)
             .with_for_update(skip_locked=True).limit(100)).all()
         for task in rows:

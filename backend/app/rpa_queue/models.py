@@ -9,7 +9,7 @@ class RpaTask(Base):
     __tablename__ = 'ops_rpa_tasks'
     __table_args__ = (
         UniqueConstraint('kind', 'dispatch_id', name='uq_ops_rpa_dispatch'),
-        CheckConstraint("kind IN ('selection', 'store')", name='ck_ops_rpa_kind'),
+        CheckConstraint("kind IN ('selection', 'store', 'marketing')", name='ck_ops_rpa_kind'),
         CheckConstraint("state IN ('pending', 'running', 'done')", name='ck_ops_rpa_state'),
         Index('ix_ops_rpa_device_queue', 'device_id', 'state', 'created_at', 'id'),
         Index('ix_ops_rpa_device_shop_queue', 'device_id', 'state', 'platform_shop_id', 'created_at', 'id'),
