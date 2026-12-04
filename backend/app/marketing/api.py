@@ -101,10 +101,15 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
     if body.promotion_type == 'newcomer_gift' and not _gift_available(chosen[0]):
         raise DomainError(409, '工作站尚未安装新人礼金能力')
     now = int(time.time())
+    snapshot = body.model_dump(mode='json', by_alias=True)
+    if body.promotion_type == 'full_discount':
+        # Keep old requests readable by the earlier Operations release on rollback.
+        snapshot.pop('promotionType')
+        snapshot.pop('giftProducts')
     run = MarketingRun(id=str(uuid4()), request_key=str(body.request_key), device_id=str(body.device_id),
                        local_shop_id=body.local_shop_id, platform_shop_id=body.platform_shop_id,
                        operation=body.operation, activity_id=body.activity_id,
-                       request=body.model_dump(mode='json', by_alias=True), state='queued',
+                       request=snapshot, state='queued',
                        created_at=now, updated_at=now)
     payload = {'correlation_id': run.id, 'operation': body.operation}
     if body.promotion_type == 'newcomer_gift':

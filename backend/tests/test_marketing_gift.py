@@ -34,10 +34,13 @@ def prepared(context, monkeypatch, *, skill='2.0.0', version='0.6.0-dev.113'):
     return client, app, admin, device, body
 
 
-def auth(device, capability='douyin.marketing.v2'):
-    return {'Authorization': 'Bearer ' + secrets.token_urlsafe(40), 'X-Device-ID': device,
+def auth(device, version='2'):
+    headers = {'Authorization': 'Bearer ' + secrets.token_urlsafe(40), 'X-Device-ID': device,
             'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
-            'X-Workstation-Generation': '1', 'X-Operations-Capability': capability}
+            'X-Workstation-Generation': '1', 'X-Operations-Capability': 'douyin.marketing'}
+    if version is not None:
+        headers['X-Operations-Capability-Version'] = version
+    return headers
 
 
 @pytest.mark.parametrize('amount', [1.1, 2.0, '2', True, 0, -1])
@@ -60,13 +63,15 @@ def test_gift_is_device_bound_idempotent_and_old_workstation_cannot_claim(contex
     with app.state.database.sessions() as session:
         row = session.scalar(select(RpaTask))
         assert row.request['promotion_type'] == 'newcomer_gift'
+        assert row.state == 'pending_v2'
         assert row.request['gift_products'] == [{'product_id': '1001', 'amount_yuan': 1},
                                                 {'product_id': '1002', 'amount_yuan': 2}]
-    old = auth(device, 'douyin.marketing')
+    old = auth(device, None)
     assert client.post('/internal/worker/v1/direct/claim', headers=old).status_code == 204
-    current = {**old, 'X-Operations-Capability': 'douyin.marketing.v2'}
+    current = {**old, 'X-Operations-Capability-Version': '2'}
     claimed = client.post('/internal/worker/v1/direct/claim', headers=current)
     assert claimed.status_code == 200 and claimed.json()['input']['promotion_type'] == 'newcomer_gift'
+    assert claimed.headers['X-Operations-Capability-Version'] == '2'
     receipt = {'status': 'success', 'result': {'kind': 'douyin.marketing', 'operation': 'add',
         'platform_shop_id': '123', 'data': {'activity_id': '456', 'requested_product_ids': ['1001', '1002'],
         'product_amounts': [{'product_id': '1001', 'amount_yuan': 1}, {'product_id': '1002', 'amount_yuan': 2}],
@@ -104,7 +109,7 @@ def test_gift_detail_and_old_discount_idempotency(context, monkeypatch):
     assert first.status_code == 202
     with app.state.database.sessions.begin() as session:
         saved = session.get(MarketingRun, first.json()['runId'])
-        saved.request = {k: v for k, v in saved.request.items() if k not in ('promotionType', 'giftProducts')}
+        assert 'promotionType' not in saved.request and 'giftProducts' not in saved.request
     assert client.post('/api/v1/marketing/runs', headers=admin, json=discount).json() == first.json()
 
 
@@ -119,12 +124,12 @@ def test_older_marketing_client_skips_gift_backlog_for_same_shop(context, monkey
         for dispatch_id, when in ((gift.json()['runId'], 1), (existing.json()['runId'], 2)):
             row = session.scalar(select(RpaTask).where(RpaTask.dispatch_id == dispatch_id))
             row.created_at = when
-    response = client.post('/internal/worker/v1/direct/claim', headers=auth(device, 'douyin.marketing'))
+    response = client.post('/internal/worker/v1/direct/claim', headers=auth(device, None))
     assert response.status_code == 200
     assert response.json()['input']['activity_id'] == '789'
     with app.state.database.sessions() as session:
         gift_task = session.scalar(select(RpaTask).where(RpaTask.dispatch_id == gift.json()['runId']))
-        assert gift_task.state == 'pending'
+        assert gift_task.state == 'pending_v2'
 
 
 def test_postgres_old_client_skips_gift_backlog(sourcing_database_url):
@@ -136,10 +141,65 @@ def test_postgres_old_client_skips_gift_backlog(sourcing_database_url):
             _full_run, full_id = add_run(session, device=device, activity='789')
             gift = session.get(RpaTask, gift_id)
             gift.request = {**gift.request, 'promotion_type': 'newcomer_gift'}
+            gift.state = 'pending_v2'
             session.get(RpaTask, full_id).created_at = 2
         with Session(engine) as session, session.begin():
             selected = claim(session, device, 'a' * 64, now=100, allow_marketing=True)
             assert selected is not None and selected['task_id'] == full_id
-            assert session.get(RpaTask, gift_id).state == 'pending'
+            assert session.get(RpaTask, gift_id).state == 'pending_v2'
     finally:
         engine.dispose()
+
+
+def test_gift_unknown_result_keeps_activity_write_locked(context, monkeypatch):
+    client, _app, admin, device, body = prepared(context, monkeypatch)
+    run = client.post('/api/v1/marketing/runs', headers=admin, json=body)
+    headers = auth(device)
+    task = client.post('/internal/worker/v1/direct/claim', headers=headers).json()
+    delivery = {'Authorization': headers['Authorization'], 'X-Device-ID': device, 'X-Operations-Attempt': '1'}
+    receipt = {'status': 'failed', 'result': {'kind': 'douyin.marketing'},
+               'error_code': 'MARKETING_RESULT_UNKNOWN', 'error_message': '活动需要核对'}
+    assert client.post(f"/internal/worker/v1/direct/{task['task_id']}/result", headers=delivery, json=receipt).status_code == 200
+    result = client.get('/api/v1/marketing/runs/' + run.json()['runId'], headers=admin).json()
+    assert (result['state'], result['errorCode']) == ('unknown', 'MARKETING_RESULT_UNKNOWN')
+    assert client.post('/api/v1/marketing/runs', headers=admin,
+                       json={**body, 'requestKey': str(uuid4())}).status_code == 409
+
+
+def test_gift_read_retry_remains_in_v2_queue(context, monkeypatch):
+    client, app, admin, device, body = prepared(context, monkeypatch)
+    body = {key: value for key, value in body.items() if key != 'giftProducts'}
+    body['operation'] = 'list'
+    assert client.post('/api/v1/marketing/runs', headers=admin, json=body).status_code == 202
+    headers = auth(device)
+    task = client.post('/internal/worker/v1/direct/claim', headers=headers).json()
+    delivery = {'Authorization': headers['Authorization'], 'X-Device-ID': device, 'X-Operations-Attempt': '1'}
+    receipt = {'status': 'failed', 'result': {'kind': 'douyin.marketing'},
+               'error_code': 'SIGNER_UNAVAILABLE', 'error_message': '签名暂不可用'}
+    assert client.post(f"/internal/worker/v1/direct/{task['task_id']}/result", headers=delivery, json=receipt).status_code == 200
+    with app.state.database.sessions.begin() as session:
+        queued = session.get(RpaTask, task['task_id'])
+        assert queued.state == 'pending_v2'
+        queued.lease_until = 0
+    assert client.post('/internal/worker/v1/direct/claim', headers=auth(device, None)).status_code == 204
+    assert client.post('/internal/worker/v1/direct/claim', headers=headers).json()['task_id'] == task['task_id']
+
+
+def test_expired_gift_read_returns_to_v2_queue(context, monkeypatch):
+    client, app, admin, device, body = prepared(context, monkeypatch)
+    body = {key: value for key, value in body.items() if key != 'giftProducts'}
+    body['operation'] = 'list'
+    assert client.post('/api/v1/marketing/runs', headers=admin, json=body).status_code == 202
+    headers = auth(device)
+    first = client.post('/internal/worker/v1/direct/claim', headers=headers).json()
+    with app.state.database.sessions.begin() as session:
+        session.get(RpaTask, first['task_id']).lease_until = 0
+    assert client.post('/internal/worker/v1/direct/claim', headers=auth(device, None)).status_code == 204
+    with app.state.database.sessions() as session:
+        assert session.get(RpaTask, first['task_id']).state == 'pending_v2'
+    assert client.post('/internal/worker/v1/direct/claim', headers=headers).json()['direct_attempt'] == 2
+
+
+def test_invalid_v2_header_is_rejected(context, monkeypatch):
+    client, _app, _admin, device, _body = prepared(context, monkeypatch)
+    assert client.post('/internal/worker/v1/direct/claim', headers=auth(device, '3')).status_code == 422

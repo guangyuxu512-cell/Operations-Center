@@ -60,3 +60,60 @@ def test_postgres_upgrade_preserves_queue_and_unknown_write(tmp_path, monkeypatc
         with admin.begin() as db:
             db.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+def exercise_v2_queue(url, tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, '0028_marketing_runs')
+    engine = create_engine(url)
+    insert = text("INSERT INTO ops_rpa_tasks "
+        "(id,kind,dispatch_id,device_id,local_shop_id,platform_shop_id,skill_id,request,state,attempt,created_at,updated_at) "
+        "VALUES (:id,:kind,:id,'device','local',:shop,'skill','{}',:state,0,1,1)")
+    with engine.begin() as db:
+        db.execute(insert, {'id': 'old', 'kind': 'store', 'shop': '123', 'state': 'pending'})
+    command.upgrade(config, 'head')
+    with engine.begin() as db:
+        db.execute(insert, {'id': 'gift', 'kind': 'marketing', 'shop': '456', 'state': 'pending_v2'})
+        assert db.scalar(text("SELECT count(*) FROM ops_rpa_tasks WHERE state='pending' AND id='gift'")) == 0
+        assert db.scalar(text("SELECT count(*) FROM ops_rpa_tasks WHERE state='pending' AND id='old'")) == 1
+    with pytest.raises(RuntimeError, match='queued v2, running marketing or unconfirmed receipts'):
+        command.downgrade(config, '0028_marketing_runs')
+    with engine.begin() as db:
+        assert db.scalar(text("SELECT state FROM ops_rpa_tasks WHERE id='gift'")) == 'pending_v2'
+        db.execute(text("UPDATE ops_rpa_tasks SET state='running' WHERE id='gift'"))
+    with pytest.raises(RuntimeError, match='queued v2, running marketing or unconfirmed receipts'):
+        command.downgrade(config, '0028_marketing_runs')
+    with engine.begin() as db:
+        db.execute(text("UPDATE ops_rpa_tasks SET state='done' WHERE id='gift'"))
+    with pytest.raises(RuntimeError, match='queued v2, running marketing or unconfirmed receipts'):
+        command.downgrade(config, '0028_marketing_runs')
+    with engine.begin() as db:
+        db.execute(text("UPDATE ops_rpa_tasks SET payload_sha256='" + 'a' * 64 + "' WHERE id='gift'"))
+    command.downgrade(config, '0028_marketing_runs')
+    with engine.connect() as db:
+        assert db.scalar(text("SELECT state FROM ops_rpa_tasks WHERE id='gift'")) == 'done'
+        assert db.scalar(text("SELECT state FROM ops_rpa_tasks WHERE id='old'")) == 'pending'
+    engine.dispose()
+
+
+def test_sqlite_v2_queue_upgrade_and_downgrade_guard(tmp_path, monkeypatch):
+    exercise_v2_queue(f"sqlite+pysqlite:///{(tmp_path / 'marketing-v2.sqlite').as_posix()}", tmp_path, monkeypatch)
+
+
+def test_postgres_v2_queue_upgrade_and_downgrade_guard(tmp_path, monkeypatch, sourcing_database_url):
+    parsed = make_url(sourcing_database_url).set(query={})
+    admin = create_engine(parsed)
+    schema = 'marketing_v2_test_' + uuid4().hex
+    with admin.begin() as db:
+        db.execute(text(f'CREATE SCHEMA "{schema}"'))
+    scoped = parsed.update_query_dict({'options': '-csearch_path=' + schema}).render_as_string(hide_password=False)
+    try:
+        exercise_v2_queue(scoped, tmp_path, monkeypatch)
+    finally:
+        with admin.begin() as db:
+            db.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
+        admin.dispose()
