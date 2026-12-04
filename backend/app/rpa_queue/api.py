@@ -76,12 +76,15 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                 device: str | None = Header(default=None, alias='X-Device-ID'),
                 executor: str | None = Header(default=None, alias='X-Executor-Kind'),
                 instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
-                generation: str | None = Header(default=None, alias='X-Workstation-Generation')):
+                generation: str | None = Header(default=None, alias='X-Workstation-Generation'),
+                capability: str | None = Header(default=None, alias='X-Operations-Capability')):
     if not request.app.state.settings.direct_rpa_enabled:
         raise HTTPException(404, '接口不存在')
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
+    if capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation'):
+        raise HTTPException(422, '执行端能力无效')
     workstation = None
     if executor == 'workstation':
         if not request.app.state.settings.native_workstation_operations_enabled:
@@ -100,7 +103,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if (executor is None and request.app.state.settings.native_workstation_operations_enabled
             and str(device_id) in request.app.state.settings.native_workstation_only_devices):
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
-    task = claim_task(session, str(device_id), digest, allow_marketing=executor == 'workstation')
+    task = claim_task(session, str(device_id), digest,
+                      allow_marketing=executor == 'workstation' and capability == 'douyin.marketing')
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     return task if task else Response(status_code=204, headers={'Cache-Control': 'no-store'})

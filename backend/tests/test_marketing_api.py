@@ -1,6 +1,8 @@
 from dataclasses import replace
 from datetime import UTC, datetime
+import asyncio
 import secrets
+import time
 from uuid import uuid4
 
 import httpx
@@ -71,7 +73,7 @@ def test_workstation_receipt_checks_original_products_and_is_idempotent(context,
     token = secrets.token_urlsafe(40)
     auth = {'Authorization': 'Bearer ' + token, 'X-Device-ID': device,
             'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
-            'X-Workstation-Generation': '1'}
+            'X-Workstation-Generation': '1', 'X-Operations-Capability': 'douyin.marketing'}
     claimed = client.post('/internal/worker/v1/direct/claim', headers=auth)
     assert claimed.status_code == 200 and claimed.json()['skill_id'] == 'douyin.marketing'
     task_id = claimed.json()['task_id']
@@ -97,7 +99,7 @@ def test_uncertain_write_is_not_retried_or_released(context, monkeypatch):
     token = secrets.token_urlsafe(40)
     auth = {'Authorization': 'Bearer ' + token, 'X-Device-ID': device,
             'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
-            'X-Workstation-Generation': '1'}
+            'X-Workstation-Generation': '1', 'X-Operations-Capability': 'douyin.marketing'}
     task = client.post('/internal/worker/v1/direct/claim', headers=auth).json()
     delivery = {'Authorization': auth['Authorization'], 'X-Device-ID': device, 'X-Operations-Attempt': '1'}
     response = client.post(f"/internal/worker/v1/direct/{task['task_id']}/result", headers=delivery, json={
@@ -135,7 +137,7 @@ def test_activity_list_is_paginated_and_read_only(context, monkeypatch):
     token = secrets.token_urlsafe(40)
     auth = {'Authorization': 'Bearer ' + token, 'X-Device-ID': device,
             'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
-            'X-Workstation-Generation': '1'}
+            'X-Workstation-Generation': '1', 'X-Operations-Capability': 'douyin.marketing'}
     task = client.post('/internal/worker/v1/direct/claim', headers=auth).json()
     assert task['input']['page'] == 1 and task['input']['page_size'] == 20
     delivery = {'Authorization': auth['Authorization'], 'X-Device-ID': device, 'X-Operations-Attempt': '1'}
@@ -184,3 +186,41 @@ def test_marketing_discovery_requires_actual_workstation_capability(context):
     assert len(shops) == 1 and shops[0]['reason'] == 'SKILL_UNAVAILABLE'
     assert client.post('/api/v1/marketing/runs', headers=admin,
                        json={**body, 'requestKey': str(uuid4())}).status_code == 409
+
+
+def test_old_workstation_cannot_claim_a_marketing_task(context, monkeypatch):
+    client, _app, admin, device, body = prepared(context, monkeypatch)
+    run_id = client.post('/api/v1/marketing/runs', headers=admin, json=body).json()['runId']
+    auth = {'Authorization': 'Bearer ' + secrets.token_urlsafe(40), 'X-Device-ID': device,
+            'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
+            'X-Workstation-Generation': '1'}
+    url = '/internal/worker/v1/direct/claim'
+    assert client.post(url, headers=auth).status_code == 204
+    assert client.get('/api/v1/marketing/runs/' + run_id, headers=admin).json()['state'] == 'queued'
+    current = client.post(url, headers={**auth, 'X-Operations-Capability': 'douyin.marketing'})
+    assert current.status_code == 200 and current.json()['skill_id'] == 'douyin.marketing'
+
+
+def test_offline_expiry_is_reconciled_without_device_and_late_receipt_is_accepted(context, monkeypatch):
+    from app.rpa_queue.reconcile import tick
+    client, app, admin, device, body = prepared(context, monkeypatch)
+    run_id = client.post('/api/v1/marketing/runs', headers=admin, json=body).json()['runId']
+    token = secrets.token_urlsafe(40)
+    auth = {'Authorization': 'Bearer ' + token, 'X-Device-ID': device,
+            'X-Executor-Kind': 'workstation', 'X-Workstation-Instance': str(uuid4()),
+            'X-Workstation-Generation': '1', 'X-Operations-Capability': 'douyin.marketing'}
+    task = client.post('/internal/worker/v1/direct/claim', headers=auth).json()
+    with app.state.database.sessions.begin() as session:
+        session.get(RpaTask, task['task_id']).lease_until = int(time.time()) - 1
+    assert asyncio.run(tick(app)) == 1
+    status = client.get('/api/v1/marketing/runs/' + run_id, headers=admin).json()
+    assert (status['state'], status['errorCode']) == ('unknown', 'MARKETING_RESULT_UNKNOWN')
+    assert client.post('/api/v1/marketing/runs', headers=admin,
+                       json={**body, 'requestKey': str(uuid4())}).status_code == 409
+    receipt = {'status': 'success', 'result': {'kind': 'douyin.marketing', 'operation': 'add',
+        'platform_shop_id': '123', 'data': {'activity_id': '456', 'requested_product_ids': ['1001', '1002'],
+        'added_product_ids': ['1001'], 'already_product_ids': ['1002'], 'before_count': 703,
+        'after_count': 704, 'preserved_originals': True}}}
+    delivery = {'Authorization': auth['Authorization'], 'X-Device-ID': device, 'X-Operations-Attempt': '1'}
+    assert client.post(f"/internal/worker/v1/direct/{task['task_id']}/result", headers=delivery, json=receipt).status_code == 200
+    assert client.get('/api/v1/marketing/runs/' + run_id, headers=admin).json()['state'] == 'succeeded'

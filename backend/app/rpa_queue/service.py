@@ -54,6 +54,31 @@ def _gap(previous: RpaTask, current: RpaTask) -> int:
     return lower + sample % (upper - lower + 1)
 
 
+def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
+    from app.marketing.models import MarketingRun
+    run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
+    if task.request.get('operation') == 'add':
+        # The platform may have committed a write even when the device went offline.
+        if run is not None and run.state in ('queued', 'running'):
+            run.state, run.error_code, run.updated_at = 'unknown', 'MARKETING_RESULT_UNKNOWN', now
+        task.state, task.finished_at, task.updated_at = 'done', now, now
+    else:
+        if run is not None and run.state == 'running':
+            run.state, run.updated_at = 'queued', now
+        task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, None, now
+
+
+def expire_marketing_leases(session: Session, *, now: int) -> int:
+    """Settle expired marketing attempts without waiting for a device to reconnect."""
+    expired = session.scalars(select(RpaTask).where(RpaTask.kind == 'marketing', RpaTask.state == 'running',
+        RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
+        .with_for_update(skip_locked=True).limit(100)).all()
+    for task in expired:
+        _expire_marketing(session, task, now)
+    session.flush()
+    return len(expired)
+
+
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
           allow_marketing: bool = False) -> dict | None:
     now = int(time.time()) if now is None else now
@@ -64,13 +89,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for old in expired:
-        if old.kind == 'marketing' and old.request.get('operation') == 'add':
-            # A timed-out write may have reached the platform. Do not replay it.
-            from app.marketing.models import MarketingRun
-            run = session.scalar(select(MarketingRun).where(MarketingRun.id == old.dispatch_id).with_for_update())
-            if run is not None and run.state in ('queued', 'running'):
-                run.state, run.error_code, run.updated_at = 'unknown', 'MARKETING_RESULT_UNKNOWN', now
-            old.state, old.finished_at, old.updated_at = 'done', now, now
+        if old.kind == 'marketing':
+            _expire_marketing(session, old, now)
         else:
             old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
     session.flush()
