@@ -1,0 +1,1 @@
+"""Store-scoped marketing operations."""

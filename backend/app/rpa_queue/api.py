@@ -18,6 +18,7 @@ from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
 from app.store_products.worker_delivery import apply_store_result
+from app.marketing.delivery import apply_marketing_result
 
 
 router = APIRouter(prefix='/internal/worker/v1/direct', tags=['operations-direct-worker'])
@@ -75,12 +76,15 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                 device: str | None = Header(default=None, alias='X-Device-ID'),
                 executor: str | None = Header(default=None, alias='X-Executor-Kind'),
                 instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
-                generation: str | None = Header(default=None, alias='X-Workstation-Generation')):
+                generation: str | None = Header(default=None, alias='X-Workstation-Generation'),
+                capability: str | None = Header(default=None, alias='X-Operations-Capability')):
     if not request.app.state.settings.direct_rpa_enabled:
         raise HTTPException(404, '接口不存在')
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
+    if capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation'):
+        raise HTTPException(422, '执行端能力无效')
     workstation = None
     if executor == 'workstation':
         if not request.app.state.settings.native_workstation_operations_enabled:
@@ -99,7 +103,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if (executor is None and request.app.state.settings.native_workstation_operations_enabled
             and str(device_id) in request.app.state.settings.native_workstation_only_devices):
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
-    task = claim_task(session, str(device_id), digest)
+    task = claim_task(session, str(device_id), digest,
+                      allow_marketing=executor == 'workstation' and capability == 'douyin.marketing')
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     return task if task else Response(status_code=204, headers={'Cache-Control': 'no-store'})
@@ -157,7 +162,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
         elif task.payload_sha256 is not None:
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
-        elif terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE':
+        elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
+              and not (task.kind == 'marketing' and task.request.get('operation') == 'add')):
             # No platform request has occurred. Keep the same dispatch and
             # shop; remember this receipt before safely making it claimable.
             now = int(time.time())
@@ -173,6 +179,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
                 apply_selection_result(session, task_id, device_id, context, terminal, digest)
             elif task.kind == 'store':
                 apply_store_result(session, task_id, device_id, context, terminal, digest)
+            elif task.kind == 'marketing':
+                apply_marketing_result(session, device_id, context, terminal)
             else:
                 raise HTTPException(409, '任务类型无效')
             task.state, task.payload_sha256 = 'done', digest

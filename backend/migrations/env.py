@@ -8,6 +8,7 @@ from app.selection.models import Base
 from app.sourcing import models as sourcing_models  # Register sourcing tables in Alembic metadata.
 from app.store_products import models as store_product_models  # Register store product tables.
 from app.rpa_queue import models as rpa_queue_models  # Register direct execution tables.
+from app.marketing import models as marketing_models  # Register marketing receipts.
 from app.reporting import models as reporting_models  # Register reporting tables.
 
 

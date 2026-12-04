@@ -22,6 +22,8 @@ from app.store_products.api import router as store_products_router
 from app.store_products.worker_delivery import router as store_products_delivery_router
 from app.store_products.orchestrator import run_forever as store_product_dispatcher
 from app.rpa_queue import models as rpa_queue_models  # Register direct execution tables.
+from app.marketing import models as marketing_models  # Register marketing receipts.
+from app.marketing.api import router as marketing_router
 from app.rpa_queue.api import router as direct_worker_router
 from app.rpa_queue.reconcile import run_forever as reconcile_direct_workers
 from app.selection.schedules import run_forever as run_selection_schedules
@@ -101,6 +103,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(worker_delivery_router)
     app.include_router(store_products_router)
     app.include_router(store_products_delivery_router)
+    app.include_router(marketing_router)
     app.include_router(direct_worker_router)
     app.include_router(reporting_router)
 

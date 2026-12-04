@@ -13,7 +13,8 @@ from app.rpa_queue.models import RpaTask
 
 
 LEASE_SECONDS = 180
-SKILLS = {'selection': 'douyin.compass_selection', 'store': 'douyin.merchant_products'}
+SKILLS = {'selection': 'douyin.compass_selection', 'store': 'douyin.merchant_products',
+          'marketing': 'douyin.marketing'}
 
 
 class QueueConflict(ValueError):
@@ -53,7 +54,33 @@ def _gap(previous: RpaTask, current: RpaTask) -> int:
     return lower + sample % (upper - lower + 1)
 
 
-def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None) -> dict | None:
+def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
+    from app.marketing.models import MarketingRun
+    run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
+    if task.request.get('operation') == 'add':
+        # The platform may have committed a write even when the device went offline.
+        if run is not None and run.state in ('queued', 'running'):
+            run.state, run.error_code, run.updated_at = 'unknown', 'MARKETING_RESULT_UNKNOWN', now
+        task.state, task.finished_at, task.updated_at = 'done', now, now
+    else:
+        if run is not None and run.state == 'running':
+            run.state, run.updated_at = 'queued', now
+        task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, None, now
+
+
+def expire_marketing_leases(session: Session, *, now: int) -> int:
+    """Settle expired marketing attempts without waiting for a device to reconnect."""
+    expired = session.scalars(select(RpaTask).where(RpaTask.kind == 'marketing', RpaTask.state == 'running',
+        RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
+        .with_for_update(skip_locked=True).limit(100)).all()
+    for task in expired:
+        _expire_marketing(session, task, now)
+    session.flush()
+    return len(expired)
+
+
+def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
+          allow_marketing: bool = False) -> dict | None:
     now = int(time.time()) if now is None else now
     device_id = str(UUID(device_id))
     # A fenced attempt may be redelivered only after its lease expires. A late
@@ -62,17 +89,22 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for old in expired:
-        old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
+        if old.kind == 'marketing':
+            _expire_marketing(session, old, now)
+        else:
+            old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
     session.flush()
     # Consider the oldest pending task for each shop. Limiting raw task rows
     # lets a backlog for one busy shop hide all work for other shops.
     earlier = aliased(RpaTask)
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
         earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state == 'pending',
+        *([] if allow_marketing else [earlier.kind != 'marketing']),
         or_(earlier.created_at < RpaTask.created_at,
             and_(earlier.created_at == RpaTask.created_at, earlier.id < RpaTask.id))))
     candidates = session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
         RpaTask.state == 'pending', or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
+        *([] if allow_marketing else [RpaTask.kind != 'marketing']),
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:
@@ -87,6 +119,12 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             continue
         task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
         task.lease_until, task.updated_at = now + LEASE_SECONDS, now
+        if task.kind == 'marketing':
+            from app.marketing.models import MarketingRun
+            run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
+            if run is None or run.state not in ('queued', 'running'):
+                raise QueueConflict('marketing run is no longer available')
+            run.state, run.updated_at = 'running', now
         try:
             session.flush()
         except IntegrityError:

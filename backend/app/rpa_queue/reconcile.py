@@ -6,6 +6,7 @@ import time
 from sqlalchemy import select
 
 from app.rpa_queue.models import RpaTask
+from app.rpa_queue.service import expire_marketing_leases
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionDispatch
 from app.store_products.models import StoreDispatch, StoreSync
@@ -19,11 +20,14 @@ async def tick(app, *, now: int | None = None) -> int:
     if not app.state.settings.direct_rpa_enabled:
         return 0
     now = int(time.time()) if now is None else now
+    with app.state.database.sessions.begin() as session:
+        expired = expire_marketing_leases(session, now=now)
     with app.state.database.sessions() as session:
         kinds = set(session.scalars(select(RpaTask.kind).where(RpaTask.state == 'pending',
+            RpaTask.kind.in_(('selection', 'store')),
             RpaTask.updated_at <= now - 30).distinct()).all())
     if not kinds:
-        return 0
+        return expired
     center = CenterClient(app.state.settings, transport=getattr(app.state, 'center_transport', None))
     eligible = {}
     try:
@@ -33,10 +37,11 @@ async def tick(app, *, now: int | None = None) -> int:
             eligible['store'] = await center.mapped_shops(include_unavailable=False, skill_id=STORE_SKILL,
                                                            require_compass=False)
     except CenterError:
-        return 0  # An unknown network state is not evidence a device is offline.
-    moved = 0
+        return expired  # An unknown network state is not evidence a device is offline.
+    moved = expired
     with app.state.database.sessions.begin() as session:
         rows = session.scalars(select(RpaTask).where(RpaTask.state == 'pending',
+            RpaTask.kind.in_(('selection', 'store')),
             RpaTask.updated_at <= now - 30).order_by(RpaTask.created_at, RpaTask.id)
             .with_for_update(skip_locked=True).limit(100)).all()
         for task in rows:
