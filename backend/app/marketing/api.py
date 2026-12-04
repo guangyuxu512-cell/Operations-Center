@@ -1,5 +1,6 @@
 """Submit only device-bound, explicitly authorised marketing operations."""
 import time
+import re
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -13,7 +14,7 @@ from app.marketing.schemas import ReconcileInput, RunInput
 from app.rpa_queue.service import enqueue
 from app.security.access import require_permission
 from app.security.scoped_tokens import Principal
-from app.selection.center_client import CenterClient, CenterError
+from app.selection.center_client import CenterClient, CenterError, _supported_worker
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _session
 
@@ -24,6 +25,15 @@ Reader = Annotated[Principal, Depends(require_permission('marketing.read'))]
 Writer = Annotated[Principal, Depends(require_permission('marketing.write'))]
 Reconciler = Annotated[Principal, Depends(require_permission('marketing.reconcile'))]
 SKILL_ID = 'douyin.marketing'
+
+
+def _gift_available(shop):
+    version = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?', shop.workstation_version or '')
+    if not version or not _supported_worker(shop.skill_version, (2, 0, 0)):
+        return False
+    base = tuple(map(int, version.group(1, 2, 3)))
+    return base > (0, 6, 0) or (base == (0, 6, 0) and
+        (version.group(4) is None or int(version.group(4)) >= 113))
 
 
 def _unscoped(principal: Principal):
@@ -40,8 +50,13 @@ def _view(run: MarketingRun):
 
 def _existing(session: Session, body: RunInput):
     row = session.scalar(select(MarketingRun).where(MarketingRun.request_key == str(body.request_key)))
-    if row is not None and row.request != body.model_dump(mode='json', by_alias=True):
-        raise DomainError(409, '请求标识已用于其他营销操作')
+    if row is not None:
+        try:
+            previous = RunInput.model_validate(row.request).model_dump(mode='json', by_alias=True)
+        except ValueError:
+            raise DomainError(409, '已有营销请求格式无法核对') from None
+        if previous != body.model_dump(mode='json', by_alias=True):
+            raise DomainError(409, '请求标识已用于其他营销操作')
     return row
 
 
@@ -58,7 +73,8 @@ async def shops(request: Request, principal: Reader):
         raise DomainError(503, '设备店铺清单暂不可用') from None
     return {'shops': [{'deviceId': row.device_id, 'deviceName': row.device_name,
                        'localShopId': row.local_shop_id, 'platformShopId': row.platform_shop_id,
-                       'shopName': row.shop_name, 'available': row.available, 'reason': row.reason}
+                       'shopName': row.shop_name, 'available': row.available, 'reason': row.reason,
+                       'newcomerGiftAvailable': row.available and _gift_available(row)}
                       for row in rows if row.executor_kind == 'workstation']}
 
 
@@ -82,14 +98,29 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
               == (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
     if len(chosen) != 1:
         raise DomainError(409, '所选工作站或店铺当前不可用')
+    if body.promotion_type == 'newcomer_gift' and not _gift_available(chosen[0]):
+        raise DomainError(409, '工作站尚未安装新人礼金能力')
     now = int(time.time())
+    snapshot = body.model_dump(mode='json', by_alias=True)
+    if body.promotion_type == 'full_discount':
+        # Keep old requests readable by the earlier Operations release on rollback.
+        snapshot.pop('promotionType')
+        snapshot.pop('giftProducts')
     run = MarketingRun(id=str(uuid4()), request_key=str(body.request_key), device_id=str(body.device_id),
                        local_shop_id=body.local_shop_id, platform_shop_id=body.platform_shop_id,
                        operation=body.operation, activity_id=body.activity_id,
-                       request=body.model_dump(mode='json', by_alias=True), state='queued',
+                       request=snapshot, state='queued',
                        created_at=now, updated_at=now)
     payload = {'correlation_id': run.id, 'operation': body.operation}
-    if body.operation == 'add':
+    if body.promotion_type == 'newcomer_gift':
+        payload['promotion_type'] = 'newcomer_gift'
+        if body.activity_id is not None:
+            payload['activity_id'] = body.activity_id
+        if body.operation == 'add':
+            payload['gift_products'] = [item.model_dump() for item in body.gift_products]
+        else:
+            payload.update(page=body.page, page_size=body.page_size)
+    elif body.operation == 'add':
         payload.update(activity_id=body.activity_id, discount_tenths=int(body.discount * 10),
                        product_ids=body.product_ids)
     else:

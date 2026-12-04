@@ -5,7 +5,7 @@ import hmac
 import time
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, exists, or_, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
@@ -19,6 +19,11 @@ SKILLS = {'selection': 'douyin.compass_selection', 'store': 'douyin.merchant_pro
 
 class QueueConflict(ValueError):
     pass
+
+
+def pending_state(kind: str, request: dict) -> str:
+    # Old servers only claim "pending", so they cannot take a v2 gift task.
+    return 'pending_v2' if kind == 'marketing' and request.get('promotion_type') == 'newcomer_gift' else 'pending'
 
 
 def enqueue(session: Session, *, kind: str, dispatch_id: str, device_id: str,
@@ -39,7 +44,7 @@ def enqueue(session: Session, *, kind: str, dispatch_id: str, device_id: str,
     task = RpaTask(id=str(uuid4()), kind=kind, dispatch_id=dispatch_id, device_id=device_id,
                    local_shop_id=local_shop_id, platform_shop_id=platform_shop_id,
                    skill_id=SKILLS[kind], request=request, pace_scope=pace_scope, page_key=page_key,
-                   state='pending', attempt=0, created_at=now, updated_at=now)
+                   state=pending_state(kind, request), attempt=0, created_at=now, updated_at=now)
     session.add(task)
     session.flush()
     return task
@@ -65,7 +70,7 @@ def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
     else:
         if run is not None and run.state == 'running':
             run.state, run.updated_at = 'queued', now
-        task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, None, now
+        task.state, task.credential_hash, task.lease_until, task.updated_at = pending_state(task.kind, task.request), None, None, now
 
 
 def expire_marketing_leases(session: Session, *, now: int) -> int:
@@ -80,7 +85,9 @@ def expire_marketing_leases(session: Session, *, now: int) -> int:
 
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False) -> dict | None:
+          allow_marketing: bool = False, allow_gift: bool = False) -> dict | None:
+    if allow_gift and not allow_marketing:
+        raise ValueError('gift capability requires marketing capability')
     now = int(time.time()) if now is None else now
     device_id = str(UUID(device_id))
     # A fenced attempt may be redelivered only after its lease expires. A late
@@ -96,15 +103,25 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     session.flush()
     # Consider the oldest pending task for each shop. Limiting raw task rows
     # lets a backlog for one busy shop hide all work for other shops.
+    def unsupported(task):
+        if not allow_marketing:
+            return task.kind != 'marketing'
+        if not allow_gift:
+            return or_(task.kind != 'marketing',
+                       func.coalesce(task.request['promotion_type'].as_string(), 'full_discount') != 'newcomer_gift')
+        return None
+
     earlier = aliased(RpaTask)
+    earlier_filter, task_filter = unsupported(earlier), unsupported(RpaTask)
+    waiting_states = ('pending', 'pending_v2') if allow_gift else ('pending',)
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
-        earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state == 'pending',
-        *([] if allow_marketing else [earlier.kind != 'marketing']),
+        earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state.in_(waiting_states),
+        *([earlier_filter] if earlier_filter is not None else []),
         or_(earlier.created_at < RpaTask.created_at,
             and_(earlier.created_at == RpaTask.created_at, earlier.id < RpaTask.id))))
     candidates = session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
-        RpaTask.state == 'pending', or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
-        *([] if allow_marketing else [RpaTask.kind != 'marketing']),
+        RpaTask.state.in_(waiting_states), or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
+        *([task_filter] if task_filter is not None else []),
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:

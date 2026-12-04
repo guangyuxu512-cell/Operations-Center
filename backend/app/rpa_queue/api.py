@@ -15,7 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.rpa_queue.models import RpaRetryReceipt, RpaTask
-from app.rpa_queue.service import QueueConflict, claim as claim_task, current, renew as renew_task
+from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
 from app.store_products.worker_delivery import apply_store_result
 from app.marketing.delivery import apply_marketing_result
@@ -77,13 +77,16 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                 executor: str | None = Header(default=None, alias='X-Executor-Kind'),
                 instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
                 generation: str | None = Header(default=None, alias='X-Workstation-Generation'),
-                capability: str | None = Header(default=None, alias='X-Operations-Capability')):
+                capability: str | None = Header(default=None, alias='X-Operations-Capability'),
+                capability_version: str | None = Header(default=None, alias='X-Operations-Capability-Version')):
     if not request.app.state.settings.direct_rpa_enabled:
         raise HTTPException(404, '接口不存在')
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
-    if capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation'):
+    if (capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation')
+            or capability_version not in (None, '2')
+            or (capability_version and (executor != 'workstation' or capability != 'douyin.marketing'))):
         raise HTTPException(422, '执行端能力无效')
     workstation = None
     if executor == 'workstation':
@@ -103,11 +106,15 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if (executor is None and request.app.state.settings.native_workstation_operations_enabled
             and str(device_id) in request.app.state.settings.native_workstation_only_devices):
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
+    gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '2'
     task = claim_task(session, str(device_id), digest,
-                      allow_marketing=executor == 'workstation' and capability == 'douyin.marketing')
+                      allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
+                      allow_gift=gift)
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
-    return task if task else Response(status_code=204, headers={'Cache-Control': 'no-store'})
+    if gift:
+        response.headers['X-Operations-Capability-Version'] = '2'
+    return task if task else Response(status_code=204, headers=dict(response.headers))
 
 
 @router.post('/{task_id}/renew')
@@ -171,7 +178,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
             session.add(RpaRetryReceipt(task_id=str(task_id), attempt=attempt_number,
                 device_id=str(device_id), credential_hash=credential_hash,
                 payload_sha256=digest, created_at=now))
-            task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, now + delay, now
+            task.state = pending_state(task.kind, task.request)
+            task.credential_hash, task.lease_until, task.updated_at = None, now + delay, now
         else:
             context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
                        'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
