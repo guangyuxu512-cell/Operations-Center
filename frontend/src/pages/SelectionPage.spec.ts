@@ -119,6 +119,22 @@ it.each([
   wrapper.unmount()
 })
 
+it('等待重试时展示明确状态，不把请求写成成功', async () => {
+  calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-retry', strategyId: 'strategy-1',
+    strategyName: '测试策略', state: 'running', errorCode: 'PLATFORM_RETRY_PENDING', createdAt: 1 }] })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '获取记录')!.trigger('click')
+  await flushPromises()
+  expect(document.body.textContent).toContain('平台拒绝，等待重试')
+  expect(document.body.textContent).toContain('进行中')
+  expect(document.body.textContent).not.toContain('PLATFORM_RETRY_PENDING')
+  wrapper.unmount()
+})
+
 it('结果预览图片且不展示或触发受限制的基础信息', async () => {
   calls.permissions.mockResolvedValue({ items: [
     { id: 'selection.read', canGrant: true }, { id: 'selection.run', canGrant: true },

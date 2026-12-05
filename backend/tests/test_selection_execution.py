@@ -158,6 +158,166 @@ def test_successful_fallback_reports_its_real_dates_and_keeps_failed_attempt_for
         assert result['errorDetails'][0]['platformCode'] == 621000704
 
 
+@pytest.mark.parametrize('direct', [False, True])
+def test_621_waits_then_retries_once_on_the_same_shop_and_exact_scope(state, direct):
+    database, settings, shop, run_id = state
+    state = (database, replace(settings, direct_rpa_enabled=direct), shop, run_id)
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    original = finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result, failure.updated_at = {'platform_code': 621000704}, int(time.time())
+
+    advance(state)
+    with database.sessions() as session:
+        assert (session.get(SelectionRun, run_id).state, session.get(SelectionRun, run_id).error_code) == (
+            'running', 'PLATFORM_RETRY_PENDING')
+        assert len(session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()) == 1
+
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.updated_at = int(time.time()) - 121
+    advance(state)
+    advance(state)  # A second scanner pass cannot issue another active request.
+    with database.sessions() as session:
+        steps = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()
+        assert len(steps) == 2
+        retry = next(step for step in steps if step.state == 'creating')
+        assert retry.execution_owner == ('direct' if direct else 'legacy')
+        assert (retry.device_id, retry.local_shop_id, retry.platform_shop_id) == (
+            shop.device_id, shop.local_shop_id, shop.platform_shop_id)
+        assert {k: v for k, v in retry.request.items() if k != 'correlation_id'} == {
+            k: v for k, v in original.items() if k != 'correlation_id'}
+
+    finish(state, 'rank', {'page_result': {'page_no': 1, 'page_size': 10, 'total': 1},
+        'data_result': [{'product_info': {'id': '123456789', 'rank': 1}}]})
+    advance(state)
+    with database.sessions() as session:
+        result = run_result(session, run_id)
+        assert result['state'] == 'succeeded'
+        assert result['actualDateRange'] == {'beginDate': original['begin_date'], 'endDate': original['end_date']}
+
+
+def test_repeated_621_is_reported_without_a_third_attempt(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result, failure.updated_at = {'platform_code': '621000704'}, int(time.time()) - 121
+    advance(state)
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failures = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()
+        next(step for step in failures if step.result.get('platform_code') is None).result = {'platform_code': 621000704}
+    advance(state)
+    with database.sessions() as session:
+        assert (session.get(SelectionRun, run_id).state, session.get(SelectionRun, run_id).error_code) == (
+            'failed', 'PLATFORM_BUSINESS_REJECTED')
+        assert len(session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()) == 2
+
+
+def test_621_wait_has_a_deadline_even_when_the_shop_is_unavailable(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result, failure.updated_at = {'platform_code': 621000704}, int(time.time()) - 901
+    advance(state, [])
+    with database.sessions() as session:
+        run = session.get(SelectionRun, run_id)
+        assert (run.state, run.error_code) == ('failed', 'PLATFORM_BUSINESS_REJECTED')
+        assert len(session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()) == 1
+
+
+def test_621_wait_deadline_survives_unselected_shop_going_offline(state):
+    legacy_inflight_run(state)
+    database, _settings, shop, run_id = state
+    advance(state, [shop])
+    finish(state, 'categories', category_tree())
+    advance(state, [shop])
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result, failure.updated_at = {'platform_code': 621000704}, int(time.time())
+    advance(state, [shop])
+    with database.sessions.begin() as session:
+        assert session.get(SelectionRun, run_id).error_code == 'PLATFORM_RETRY_PENDING'
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.updated_at = int(time.time()) - 901
+    advance(state, [])
+    with database.sessions() as session:
+        assert (session.get(SelectionRun, run_id).state, session.get(SelectionRun, run_id).error_code) == (
+            'failed', 'PLATFORM_BUSINESS_REJECTED')
+
+
+def test_other_platform_rejections_do_not_use_621_retry(state):
+    database, _settings, _shop, run_id = state
+    advance(state)
+    finish(state, 'categories', category_tree())
+    advance(state)
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result = {'platform_code': 600002}
+    advance(state)
+    with database.sessions() as session:
+        run = session.get(SelectionRun, run_id)
+        assert (run.state, run.error_code) == ('failed', 'PLATFORM_BUSINESS_REJECTED')
+        assert len(session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).all()) == 1
+
+
+def test_621_keeps_existing_other_shop_failover_when_no_shop_is_selected(state):
+    legacy_inflight_run(state)
+    database, _settings, shop, run_id = state
+    other = EligibleShop(str(uuid4()), 'local-2', '456', '另一家店')
+    with database.sessions.begin() as session:
+        now = int(time.time())
+        session.add(SelectionDispatch(id=str(uuid4()), device_id=other.device_id, local_shop_id=other.local_shop_id,
+            platform_shop_id=other.platform_shop_id, operation='categories', request={'operation': 'categories'},
+            state='success', result={'data': category_tree()}, created_at=now-5, updated_at=now-5))
+    advance(state, [shop])
+    finish(state, 'categories', category_tree())
+    advance(state, [shop])
+    finish(state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+    with database.sessions.begin() as session:
+        failure = session.scalars(select(SelectionDispatch).where(
+            SelectionDispatch.run_id == run_id, SelectionDispatch.operation == 'rank')).one()
+        failure.result = {'platform_code': 621000704}
+    advance(state, [shop, other])
+    with database.sessions() as session:
+        cached = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'categories', SelectionDispatch.platform_shop_id == other.platform_shop_id)).one()
+        assert cached.state == 'success'
+        cached.created_at, cached.updated_at = int(time.time()) + 1, int(time.time()) - 5
+        session.commit()
+    advance(state, [shop, other])
+    with database.sessions() as session:
+        retry = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'creating')).one()
+        assert retry.platform_shop_id == other.platform_shop_id
+
+
 @pytest.mark.parametrize('outcome', ['success', 'empty', 'rejected'])
 def test_explicit_date_reaches_rank_and_never_silently_uses_another_window(state, outcome):
     database, settings, shop, existing_run = state
@@ -180,13 +340,21 @@ def test_explicit_date_reaches_rank_and_never_silently_uses_another_window(state
         with database.sessions.begin() as session:
             failure = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
                 SelectionDispatch.operation == 'rank')).one()
-            failure.result = {'platform_code':621000704}
+            failure.result, failure.updated_at = {'platform_code':621000704}, int(time.time()) - 121
     advance(dated_state)
+    if outcome == 'rejected':
+        retry = finish(dated_state, 'rank', code='PLATFORM_BUSINESS_REJECTED')
+        assert (retry['begin_date'], retry['end_date']) == (request['begin_date'], request['end_date'])
+        with database.sessions.begin() as session:
+            failures = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+                SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'failed')).all()
+            next(step for step in failures if step.result.get('platform_code') is None).result = {'platform_code':621000704}
+        advance(dated_state)
     with database.sessions() as session:
         result = run_result(session, run_id)
         assert result['state'] == ('failed' if outcome == 'rejected' else 'succeeded')
         assert len(session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
-                                                                  SelectionDispatch.operation == 'rank')).all()) == 1
+                                                                  SelectionDispatch.operation == 'rank')).all()) == (2 if outcome == 'rejected' else 1)
         if outcome != 'rejected':
             assert result['actualDateRange'] == {'beginDate':request['begin_date'], 'endDate':request['end_date']}
 

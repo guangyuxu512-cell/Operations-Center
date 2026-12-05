@@ -210,7 +210,7 @@ const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
 const runStates: Record<string, string> = { queued: '等待中', running: '进行中', succeeded: '已完成', partial: '部分完成', failed: '失败' }
 const errorLabels: Record<string, string> = { NO_AVAILABLE_WORKER: '没有可用店铺', WAITING_FOR_WORKER: '等待设备',
   SHOP_SESSION_EXPIRED: '店铺登录已失效', RPA_SESSION_UNAVAILABLE: '店铺会话不可用',
-  PLATFORM_BUSINESS_REJECTED: '平台拒绝请求', PLATFORM_RESPONSE_INVALID: '平台返回异常',
+  PLATFORM_BUSINESS_REJECTED: '平台拒绝请求', PLATFORM_RETRY_PENDING: '平台拒绝，等待重试', PLATFORM_RESPONSE_INVALID: '平台返回异常',
   PLATFORM_REQUEST_FAILED: '平台连接失败', CATEGORY_PATH_UNCONFIRMED: '店铺类目不匹配',
   CENTER_UNAVAILABLE: '中控连接不可用', CENTER_ACCESS_DENIED: '中控授权无效', SELECTED_SHOP_UNAVAILABLE: '所选店铺当前不可用',
   CATEGORY_CACHE_MISSING: '请先获取所选店铺类目' }
