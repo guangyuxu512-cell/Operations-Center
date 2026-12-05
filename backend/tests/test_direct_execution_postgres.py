@@ -1,7 +1,9 @@
 """Exercise queue leases and scheduler races on the isolated CI PostgreSQL."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime
 import os
 import re
+import time
 from threading import Barrier
 from types import SimpleNamespace
 from uuid import uuid4
@@ -14,7 +16,12 @@ from sqlalchemy.orm import sessionmaker
 from app.rpa_queue.models import RpaTask
 from app.rpa_queue.service import claim, enqueue
 from app.reporting.models import ReportingOutbox
-from app.selection.models import Group, READY_GROUP_ID, SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy
+from app.selection.center_client import EligibleShop
+from app.selection.models import (Group, READY_GROUP_ID, SelectionBasicRequest, SelectionDispatch, SelectionItem,
+                                  SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy)
+from app.selection.orchestrator import _advance
+from app.selection.request_mapping import prepare_selection
+from app.selection.schemas import StrategyConditions
 from app.selection.schedules import trigger_once
 
 
@@ -33,7 +40,8 @@ def pg_sessions():
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
     engine = create_engine(parsed.update_query_dict({'options': '-csearch_path=' + schema}))
     tables = [Group.__table__, Strategy.__table__, SelectionRun.__table__, SelectionSchedule.__table__,
-              SelectionScheduleRun.__table__, RpaTask.__table__, ReportingOutbox.__table__]
+              SelectionScheduleRun.__table__, SelectionBasicRequest.__table__, SelectionDispatch.__table__,
+              SelectionItem.__table__, RpaTask.__table__, ReportingOutbox.__table__]
     try:
         for table in tables:
             table.create(engine)
@@ -95,3 +103,48 @@ def test_due_schedule_is_enqueued_once_across_concurrent_schedulers(pg_sessions)
         receipts = session.scalars(select(SelectionScheduleRun)).all()
         assert len(runs) == len(receipts) == 1
         assert receipts[0].operations_run_id == runs[0].id
+
+
+def test_621_retry_is_dispatched_once_across_concurrent_schedulers(pg_sessions):
+    now, run_id, failed_id = int(time.time()), str(uuid4()), str(uuid4())
+    shop = EligibleShop(str(uuid4()), 'local', '123', '测试店')
+    conditions = {'platformShopId': '123', 'industryId': '7', 'categoryIds': ['101'],
+                  'period': '7d', 'brand': 'known', 'rankFrom': 1, 'rankTo': 10}
+    scope = prepare_selection(StrategyConditions.model_validate(conditions),
+                              datetime.fromtimestamp(now - 300, UTC)).primary
+    fields = {key: scope[key] for key in ('industry_id', 'category_id', 'brand_type', 'price_bin',
+                                           'begin_date', 'end_date', 'date_type')}
+    request = {**fields, 'page_no': 1, 'operation': 'rank', 'correlation_id': failed_id}
+    tree = {'industry_id': '7', 'nodes': [{'category_id': '7', 'name': '行业', 'children': [
+        {'category_id': '101', 'name': '类目', 'children': []}]}]}
+    with pg_sessions.begin() as session:
+        session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), conditions=conditions,
+                                 state='running', created_at=now-300, updated_at=now-121))
+        session.flush()
+        session.add_all([
+            SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=shop.device_id,
+                local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id,
+                operation='categories', request={'operation': 'categories'}, state='success',
+                result={'data': tree}, created_at=now-200, updated_at=now-200),
+            SelectionDispatch(id=failed_id, run_id=run_id, center_task_id=str(uuid4()), device_id=shop.device_id,
+                local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id,
+                operation='rank', request=request, state='failed', error_code='PLATFORM_BUSINESS_REJECTED',
+                result={'platform_code': 621000704}, created_at=now-121, updated_at=now-121),
+        ])
+    settings = SimpleNamespace(shop_interval_seconds=1, shop_interval_max_seconds=1,
+                               compass_basic_device_limit=5, direct_rpa_enabled=True)
+    barrier = Barrier(4)
+
+    def compete(_index):
+        with pg_sessions() as session:
+            barrier.wait(timeout=10)
+            _advance(session, settings, run_id, [shop])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        list(pool.map(compete, range(4)))
+    with pg_sessions() as session:
+        retries = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
+            SelectionDispatch.operation == 'rank', SelectionDispatch.state == 'creating')).all()
+        assert len(retries) == 1 and retries[0].execution_owner == 'direct'
+        assert {key: value for key, value in retries[0].request.items() if key != 'correlation_id'} == {
+            key: value for key, value in request.items() if key != 'correlation_id'}

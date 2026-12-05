@@ -1,9 +1,14 @@
 import { mount, flushPromises } from '@vue/test-utils'
-import { NConfigProvider, NDatePicker, NMessageProvider, NModal, NPagination } from 'naive-ui'
+import { NConfigProvider, NDatePicker, NMessageProvider as NaiveMessageProvider, NModal, NPagination } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DataTable from '@/shared/components/DataTable.vue'
 import SelectionPage from './SelectionPage.vue'
+
+// Avoid message dismissal timers firing after the jsdom environment is closed.
+const NMessageProvider = defineComponent({
+  setup(_props, { slots }) { return () => h(NaiveMessageProvider, { duration: 0 }, slots) },
+})
 
 const calls = vi.hoisted(() => ({
   createGroup: vi.fn(),
@@ -116,6 +121,22 @@ it.each([
   await flushPromises()
   expect(document.body.textContent).toContain('数据日期：2026/11/13 至 2026/11/19')
   expect(document.body.textContent?.includes('平台拒绝请求')).toBe(errorVisible)
+  wrapper.unmount()
+})
+
+it('等待重试时展示明确状态，不把请求写成成功', async () => {
+  calls.selectionRuns.mockResolvedValue({ items: [{ runId: 'run-retry', strategyId: 'strategy-1',
+    strategyName: '测试策略', state: 'running', errorCode: 'PLATFORM_RETRY_PENDING', createdAt: 1 }] })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '获取记录')!.trigger('click')
+  await flushPromises()
+  expect(document.body.textContent).toContain('平台拒绝，等待重试')
+  expect(document.body.textContent).toContain('进行中')
+  expect(document.body.textContent).not.toContain('PLATFORM_RETRY_PENDING')
   wrapper.unmount()
 })
 

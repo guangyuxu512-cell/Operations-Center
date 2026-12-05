@@ -20,6 +20,8 @@ _REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE', 'PLATFORM_BU
 _BASIC_REASSIGNABLE = {'SHOP_SESSION_EXPIRED', 'RPA_SESSION_UNAVAILABLE'}
 _BASIC_MAX_REDISPATCHES = 3
 _BASIC_PERMISSION_MESSAGE = '平台返回无权限'
+_RANK_621_RETRY_DELAY_SECONDS = 120
+_RANK_621_RETRY_DEADLINE_SECONDS = 900
 
 
 def _basic_permission_denied(step, settings):
@@ -237,6 +239,38 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in rank_steps if step.request.get('page_no') == page and step.state == 'failed']
         if failures:
+            failure = failures[-1]
+            code = failure.result.get('platform_code') if isinstance(failure.result, dict) else None
+            # 罗盘业务拒绝可能短时恢复；只复查一次原店铺和原条件，不能静默改变日期。
+            retry_621 = (not use_backup and len(failures) == 1
+                         and failure.error_code == 'PLATFORM_BUSINESS_REJECTED'
+                         and type(code) in (int, str) and str(code) == '621000704'
+                         and (bool(conditions.platform_shop_id) or _exhausted(failures, ranking_shops)
+                              or not ranking_shops and run.error_code == 'PLATFORM_RETRY_PENDING'))
+            elapsed = int(time.time()) - failure.updated_at
+            if retry_621 and elapsed >= _RANK_621_RETRY_DEADLINE_SECONDS:
+                _fail_rank(session, run, failure.error_code)
+                session.commit()
+                return
+            if retry_621 and elapsed < _RANK_621_RETRY_DEADLINE_SECONDS:
+                original_shop = _shop_for_step(ranking_shops, failure)
+                shop = (choose_shop(session, [original_shop], interval=settings.shop_interval_seconds,
+                                    interval_max=settings.shop_interval_max_seconds,
+                                    preferred=(failure.device_id, failure.local_shop_id),
+                                    device_limit=settings.compass_basic_device_limit, run_id=run.id, page_no=page)
+                        if original_shop is not None and elapsed >= _RANK_621_RETRY_DELAY_SECONDS else None)
+                if shop is None:
+                    if run.error_code != 'PLATFORM_RETRY_PENDING':
+                        run.state, run.error_code, run.updated_at = 'running', 'PLATFORM_RETRY_PENDING', int(time.time())
+                        from app.reporting.events import selection_status
+                        selection_status(session, run)
+                    session.commit()
+                    return
+                values = {key: scope[key] for key in ('industry_id', 'category_id', 'brand_type', 'price_bin',
+                                                             'begin_date', 'end_date', 'date_type')}
+                new_dispatch(session, shop, 'rank', {**values, 'page_no': page}, run.id,
+                             direct=settings.direct_rpa_enabled)
+                return
             if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, ranking_shops):
                 _fail_rank(session, run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
                 session.commit()
