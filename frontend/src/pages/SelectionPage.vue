@@ -37,7 +37,7 @@ const visibleStrategies = computed(() => strategyGroupId.value ? strategies.valu
 const selectionShops = ref<SelectionShop[]>([])
 const selectionShopsLoading = ref(false)
 const selectionShopsError = ref('')
-const updatingStrategies = ref(new Set<string>())
+const updatingStrategies = ref(new Map<string, 'toggle' | 'delete'>())
 const strategyLoading = ref(false)
 const strategyError = ref('')
 const runs = ref<SelectionRun[]>([])
@@ -186,13 +186,21 @@ const strategyColumns = computed<DataTableColumns<Strategy>>(() => [
   { title: '状态', key: 'enabled', width: 120,
     render: row => h(NTag, { type: row.enabled ? 'success' : 'default', size: 'small', bordered: false },
       { default: () => row.enabled ? '启用' : '停用' }) },
-  { title: '操作', key: 'actions', width: 300, render: row => h(NSpace, { size: 14 }, {
+  { title: '操作', key: 'actions', width: 350, render: row => h(NSpace, { size: 14 }, {
     default: () => [
       can('strategy.write') ? h(NButton, { text: true, type: 'primary', onClick: () => openStrategy(row) },
         { default: () => '编辑' }) : null,
       can('strategy.write') ? h(NButton, { text: true, type: 'primary',
-        loading: updatingStrategies.value.has(row.strategyId), onClick: () => toggleStrategy(row) },
+        loading: updatingStrategies.value.get(row.strategyId) === 'toggle',
+        disabled: updatingStrategies.value.get(row.strategyId) === 'delete', onClick: () => toggleStrategy(row) },
         { default: () => row.enabled ? '停用' : '启用' }) : null,
+      can('strategy.write') ? h(NPopconfirm, { positiveText: '确认删除', negativeText: '取消',
+        onPositiveClick: () => removeStrategy(row) }, {
+        trigger: () => h(NButton, { text: true, type: 'error',
+          loading: updatingStrategies.value.get(row.strategyId) === 'delete',
+          disabled: updatingStrategies.value.has(row.strategyId) }, { default: () => '删除' }),
+        default: () => `删除「${row.name}」？后续定时停止，已有运行和选品结果保留。`,
+      }) : null,
       can('strategy.schedule') && capabilities.value.centralSchedule
         ? h(NButton, { text: true, type: 'primary', onClick: () => openSchedule(row) }, { default: () => '定时' }) : null,
       can('selection.run') ? h(NTooltip, {}, {
@@ -280,7 +288,7 @@ async function loadSelectionShops() {
 
 async function toggleStrategy(strategy: Strategy) {
   if (updatingStrategies.value.has(strategy.strategyId)) return
-  updatingStrategies.value = new Set(updatingStrategies.value).add(strategy.strategyId)
+  updatingStrategies.value.set(strategy.strategyId, 'toggle')
   try {
     const updated = await api.updateStrategy(strategy, strategy.name, strategy.conditions, !strategy.enabled)
     strategies.value = strategies.value.map(item => item.strategyId === strategy.strategyId ? updated : item)
@@ -288,7 +296,24 @@ async function toggleStrategy(strategy: Strategy) {
   } catch (failure) {
     message.error(failure instanceof Error ? failure.message : '操作失败')
   } finally {
-    const next = new Set(updatingStrategies.value); next.delete(strategy.strategyId); updatingStrategies.value = next
+    updatingStrategies.value.delete(strategy.strategyId)
+  }
+}
+
+async function removeStrategy(strategy: Strategy) {
+  const id = strategy.strategyId
+  if (updatingStrategies.value.has(id)) return false
+  updatingStrategies.value.set(id, 'delete')
+  try {
+    await api.deleteStrategy(id)
+    strategies.value = strategies.value.filter(item => item.strategyId !== id)
+    pendingSubmissions.delete(id)
+    message.success('已删除策略')
+  } catch (failure) {
+    message.error(failure instanceof Error ? failure.message : '删除失败')
+    return false
+  } finally {
+    updatingStrategies.value.delete(id)
   }
 }
 

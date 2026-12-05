@@ -49,10 +49,18 @@ class Candidate(Base):
 
 class Strategy(Base):
     __tablename__ = "ops_strategies"
-    __table_args__ = (UniqueConstraint("name_key", name="uq_strategy_name"),)
+    __table_args__ = (
+        UniqueConstraint("name_key", name="uq_strategy_name"),
+        CheckConstraint(
+            "(deleted_at IS NULL AND name_key IS NOT NULL) OR "
+            "(deleted_at IS NOT NULL AND NOT enabled AND name_key IS NULL AND target_group_id IS NULL)",
+            name="ck_ops_strategy_deleted",
+        ),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     name: Mapped[str] = mapped_column(String(120), nullable=False)
-    name_key: Mapped[str] = mapped_column(String(200), nullable=False)
+    name_key: Mapped[str | None] = mapped_column(String(200))
+    deleted_at: Mapped[int | None] = mapped_column(Integer)
     conditions: Mapped[dict] = mapped_column(JSON, nullable=False)
     target_group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='RESTRICT'))
     auto_writeback: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default=text('false'))

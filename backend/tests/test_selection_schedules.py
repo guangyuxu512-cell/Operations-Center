@@ -6,9 +6,9 @@ import httpx
 from test_foundation import context
 
 
-def _strategy(client, headers, *, enabled=True, name='测试策略'):
+def _strategy(client, headers, *, enabled=True, name='测试策略', target_group_id=None):
     response = client.post('/api/v1/strategies', headers=headers, json={
-        'name': name, 'enabled': enabled,
+        'name': name, 'enabled': enabled, 'targetGroupId': target_group_id,
         'conditions': {'platformShopId': '123', 'industryId': '7', 'categoryIds': ['101'], 'period': '7d', 'rankFrom': 1, 'rankTo': 2},
     })
     assert response.status_code == 201
@@ -106,3 +106,66 @@ def test_shop_catalog_and_selected_categories_use_existing_permissions(context):
     with app.state.database.sessions() as session:
         row = session.get(SelectionDispatch, response.json()['queryId'])
         assert row.platform_shop_id == '11'
+
+
+def test_delete_strategy_stops_schedule_preserves_run_and_releases_group(context):
+    from sqlalchemy import select
+
+    from app.selection.models import SelectionItem, SelectionRun, SelectionSchedule, Strategy
+    from app.selection.schedules import trigger_once
+
+    from app.selection.models import READY_GROUP_ID
+
+    client, app, admin, settings = context
+    app.state.settings = replace(settings, selection_enabled=True, local_schedule_enabled=True)
+    group = client.post('/api/v1/groups', headers=admin, json={'name': '策略目标'}).json()['groupId']
+    strategy = _strategy(client, admin, target_group_id=group)
+    sid = strategy['strategyId']
+    path = f'/api/v1/strategies/{sid}'
+    assert client.delete(f'/api/v1/groups/{group}', headers=admin).status_code == 409
+    schedule = {'enabled': True, 'kind': 'hourly', 'interval_hours': 1}
+    assert client.put(f'{path}/schedule', headers=admin, json=schedule).status_code == 200
+
+    run = client.post(f'{path}/runs', headers=admin, json={
+        'submissionKey': str(uuid4()), 'expectedVersion': strategy['version'],
+    })
+    assert run.status_code == 202
+    run_id = run.json()['runId']
+    with app.state.database.sessions.begin() as db:
+        db.get(SelectionRun, run_id).state = 'succeeded'
+        db.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id='12345678', rank=1,
+            rank_data={}, basic_state='not_requested', created_at=1))
+
+    reader = client.post('/api/v1/tokens', headers=admin, json={
+        'name': 'read', 'permissions': ['strategy.read'],
+    }).json()['token']
+    assert client.delete(path, headers={'Authorization': 'Bearer ' + reader}).status_code == 403
+    outside_group = client.post('/api/v1/tokens', headers=admin, json={
+        'name': '其他组管理策略', 'permissions': ['strategy.write'], 'groupIds': [READY_GROUP_ID],
+    }).json()['token']
+    assert client.delete(path, headers={'Authorization': 'Bearer ' + outside_group}).status_code == 404
+    assert client.delete(path, headers=admin).status_code == 204
+    assert client.delete(path, headers=admin).status_code == 404
+    assert client.get('/api/v1/strategies', headers=admin).json()['items'] == []
+    assert client.put(path, headers=admin, json={'name': strategy['name'],
+        'conditions': strategy['conditions'], 'enabled': True, 'expectedVersion': strategy['version']}).status_code == 404
+    assert client.put(f'{path}/schedule', headers=admin, json=schedule).status_code == 404
+    assert client.post(f'{path}/runs', headers=admin, json={
+        'submissionKey': str(uuid4()), 'expectedVersion': strategy['version'],
+    }).status_code == 404
+
+    with app.state.database.sessions() as db:
+        deleted = db.get(Strategy, sid)
+        assert deleted.deleted_at and not deleted.enabled and deleted.target_group_id is None
+        saved_schedule = db.scalar(select(SelectionSchedule).where(SelectionSchedule.strategy_id == sid))
+        assert not saved_schedule.enabled and saved_schedule.next_run_at is None
+        assert trigger_once(db, app.state.settings, now=2_000_000_000) is False
+
+    assert client.delete(f'/api/v1/groups/{group}', headers=admin).status_code == 204
+    assert client.get('/api/v1/candidates', headers=admin, params={'groupId': group}).status_code == 404
+    saved_run = client.get(f'/api/v1/selection-runs/{run_id}', headers=admin)
+    assert saved_run.status_code == 200
+    assert saved_run.json()['targetGroupId'] == group
+    assert saved_run.json()['items'][0]['productId'] == '12345678'
+    assert client.get('/api/v1/selection-runs', headers=admin).json()['items'][0]['strategyName'] == strategy['name']
+    assert _strategy(client, admin, name=strategy['name'])['strategyId'] != sid

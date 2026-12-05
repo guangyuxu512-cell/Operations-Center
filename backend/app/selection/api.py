@@ -175,6 +175,13 @@ def update_strategy(strategy_id: UUID, body: StrategyUpdate, svc: Service,
     return svc.update_strategy(principal, str(strategy_id), body)
 
 
+@router.delete("/strategies/{strategy_id}", status_code=204)
+def delete_strategy(strategy_id: UUID, svc: Service,
+                    principal: Annotated[Principal, Depends(require_permission("strategy.write"))]):
+    svc.delete_strategy(principal, str(strategy_id))
+    return Response(status_code=204)
+
+
 def _schedule_strategy(svc: SelectionService, principal: Principal, strategy_id: UUID) -> Strategy:
     return svc.strategy(principal, str(strategy_id))
 
@@ -206,12 +213,13 @@ async def strategy_schedule(strategy_id: UUID, request: Request, svc: Service,
 @router.put('/strategies/{strategy_id}/schedule')
 async def update_strategy_schedule(strategy_id: UUID, body: ScheduleUpdate, request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('strategy.schedule'))]):
-    strategy = _schedule_strategy(svc, principal, strategy_id)
+    local_schedule = request.app.state.settings.local_schedule_enabled
+    strategy = svc.strategy(principal, str(strategy_id), lock=local_schedule)
     if body.enabled and not strategy.enabled:
         raise DomainError(409, '请先启用策略')
     if body.enabled and not (strategy.conditions or {}).get('platformShopId'):
         raise DomainError(409, '请先为策略选择店铺')
-    if request.app.state.settings.local_schedule_enabled:
+    if local_schedule:
         from app.selection.schedules import update_schedule
         return {'schedule': update_schedule(svc.session, strategy, body)}
     return await _center_schedule(request, 'PUT', strategy_id,
