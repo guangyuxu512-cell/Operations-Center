@@ -16,6 +16,7 @@ const calls = vi.hoisted(() => ({
   collectionCapture: vi.fn(),
   candidates: vi.fn(),
   deleteCandidate: vi.fn(),
+  deleteStrategy: vi.fn(),
   strategies: vi.fn(),
   selectionShops: vi.fn(),
   updateStrategy: vi.fn(),
@@ -46,6 +47,7 @@ vi.mock('@/api', () => ({
     groups: calls.groups,
     candidates: calls.candidates,
     deleteCandidate: calls.deleteCandidate,
+    deleteStrategy: calls.deleteStrategy,
     capabilities: calls.capabilities,
     strategies: calls.strategies,
     selectionShops: calls.selectionShops,
@@ -65,6 +67,7 @@ beforeEach(() => {
   calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: false })
   calls.candidates.mockResolvedValue({ items: [], total: 0 })
   calls.deleteCandidate.mockResolvedValue(undefined)
+  calls.deleteStrategy.mockResolvedValue(undefined)
   calls.strategies.mockResolvedValue({ items: [] })
   calls.selectionShops.mockResolvedValue({ shops: [] })
   calls.submitCollection.mockResolvedValue({ candidateId: 'c1', state: 'queued' })
@@ -515,5 +518,48 @@ it('策略列表可以原位停用，不修改其他条件', async () => {
   await flushPromises()
   expect(calls.updateStrategy).toHaveBeenCalledWith(strategy, strategy.name, strategy.conditions, false)
   expect(wrapper.findAll('button').some(button => button.text() === '启用')).toBe(true)
+  wrapper.unmount()
+})
+
+
+it('删除需要确认，失败保留该策略，成功后只移除选中策略', async () => {
+  calls.permissions.mockResolvedValue({ items: [
+    { id: 'strategy.read', canGrant: true }, { id: 'strategy.write', canGrant: true },
+  ] })
+  calls.strategies.mockResolvedValue({ items: [
+    { strategyId: 's1', name: '要删除的策略', conditions: {}, enabled: true, version: 1 },
+    { strategyId: 's2', name: '另一条策略', conditions: {}, enabled: false, version: 1 },
+  ] })
+  calls.deleteStrategy.mockRejectedValueOnce(new Error('删除暂时失败'))
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '选品策略')!.trigger('click')
+  await flushPromises()
+  const row = () => wrapper.findAll('tr').find(item => item.text().includes('要删除的策略'))!
+  const clickPopup = (label: string) =>
+    Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === label)!.click()
+  const openDelete = async () => {
+    await row().findAll('button').find(button => button.text() === '删除')!.trigger('click')
+    await flushPromises()
+  }
+
+  await openDelete()
+  clickPopup('取消')
+  await flushPromises()
+  expect(calls.deleteStrategy).not.toHaveBeenCalled()
+  await openDelete()
+  clickPopup('确认删除')
+  await flushPromises()
+  expect(calls.deleteStrategy).toHaveBeenNthCalledWith(1, 's1')
+  expect(row().exists()).toBe(true)
+  clickPopup('确认删除')
+  await flushPromises()
+  expect(calls.deleteStrategy).toHaveBeenNthCalledWith(2, 's1')
+  expect(wrapper.text()).not.toContain('要删除的策略')
+  expect(wrapper.text()).toContain('另一条策略')
+  expect(calls.updateStrategy).not.toHaveBeenCalled()
   wrapper.unmount()
 })

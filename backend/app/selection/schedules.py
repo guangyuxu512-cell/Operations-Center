@@ -73,9 +73,17 @@ def trigger_once(session: Session, settings, *, now: int | None = None) -> bool:
     if not settings.local_schedule_enabled or not settings.selection_enabled:
         return False
     now = int(time.time()) if now is None else now
-    schedule = session.scalar(select(SelectionSchedule).where(SelectionSchedule.enabled.is_(True),
-        SelectionSchedule.next_run_at.is_not(None), SelectionSchedule.next_run_at <= now)
-        .order_by(SelectionSchedule.next_run_at, SelectionSchedule.id).with_for_update(skip_locked=True).limit(1))
+    due = (SelectionSchedule.enabled.is_(True), SelectionSchedule.next_run_at <= now)
+    # Schedule edits and deletion take the strategy lock before the schedule lock.
+    strategy = session.scalar(select(Strategy).join(SelectionSchedule)
+        .where(Strategy.deleted_at.is_(None), *due)
+        .order_by(SelectionSchedule.next_run_at, SelectionSchedule.id)
+        .with_for_update(of=Strategy, skip_locked=True).limit(1))
+    if strategy is None:
+        session.rollback()
+        return False
+    schedule = session.scalar(select(SelectionSchedule)
+        .where(SelectionSchedule.strategy_id == strategy.id, *due).with_for_update())
     if schedule is None:
         session.rollback()
         return False
@@ -86,8 +94,7 @@ def trigger_once(session: Session, settings, *, now: int | None = None) -> bool:
     record = SelectionScheduleRun(id=str(uuid4()), schedule_id=schedule.id, scheduled_for=occurrence,
                                   submission_key=key, state='failed', created_at=now)
     session.add(record)
-    strategy = session.scalar(select(Strategy).where(Strategy.id == schedule.strategy_id).with_for_update())
-    if strategy is None or not strategy.enabled:
+    if not strategy.enabled:
         record.error_code = 'STRATEGY_UNAVAILABLE'
     else:
         try:

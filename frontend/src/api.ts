@@ -245,6 +245,7 @@ export const api = {
         expectedVersion: strategy.version,
       }),
     }),
+  deleteStrategy: (id: string) => request<void>(`/api/v1/strategies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   capabilities: () => request<Capabilities>('/api/v1/capabilities'),
   strategySchedule: (id: string) => request<{ schedule: StrategySchedule | null }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`),
   saveStrategySchedule: (id: string, data: ScheduleInput) => request<{ schedule: StrategySchedule }>(`/api/v1/strategies/${encodeURIComponent(id)}/schedule`, {

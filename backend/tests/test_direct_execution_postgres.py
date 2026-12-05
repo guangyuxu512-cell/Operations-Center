@@ -95,3 +95,40 @@ def test_due_schedule_is_enqueued_once_across_concurrent_schedulers(pg_sessions)
         receipts = session.scalars(select(SelectionScheduleRun)).all()
         assert len(runs) == len(receipts) == 1
         assert receipts[0].operations_run_id == runs[0].id
+
+
+def test_archive_and_due_schedule_serialize_on_postgresql(pg_sessions):
+    from app.security.scoped_tokens import Principal
+    from app.selection.service import SelectionService
+
+    now, strategy_id = 1800000000, str(uuid4())
+    with pg_sessions.begin() as session:
+        session.add(Strategy(id=strategy_id, name='删除测试', name_key='archive-race', enabled=True, version=1,
+            conditions={'platformShopId': '123', 'industryId': '7', 'categoryIds': ['101'],
+                        'period': '7d', 'rankFrom': 1, 'rankTo': 2}, created_at=now, updated_at=now))
+        session.flush()
+        session.add(SelectionSchedule(id=str(uuid4()), strategy_id=strategy_id, enabled=True,
+            kind='hourly', interval_hours=1, next_run_at=now, created_at=now, updated_at=now))
+    settings = SimpleNamespace(selection_enabled=True, local_schedule_enabled=True, selection_auto_writeback_enabled=False)
+    barrier = Barrier(2)
+
+    def archive():
+        with pg_sessions() as session:
+            barrier.wait(timeout=10)
+            SelectionService(session).delete_strategy(Principal('test', frozenset({'strategy.write'}), None), strategy_id)
+
+    def trigger():
+        with pg_sessions() as session:
+            barrier.wait(timeout=10)
+            return trigger_once(session, settings, now=now)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        delete_task = pool.submit(archive)
+        run_task = pool.submit(trigger)
+        delete_task.result(timeout=15)
+        ran = run_task.result(timeout=15)
+    with pg_sessions() as session:
+        assert session.get(Strategy, strategy_id).deleted_at is not None
+        assert not session.scalar(select(SelectionSchedule)).enabled
+        assert len(session.scalars(select(SelectionRun)).all()) == int(ran)
+        assert trigger_once(session, settings, now=now + 3600) is False

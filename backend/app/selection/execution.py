@@ -44,7 +44,8 @@ def create_run(session: Session, settings: Settings, strategy_id: str, submissio
                 or existing.conditions.get('endDate') != (end_date.isoformat() if end_date else None)):
             raise DomainError(409, '提交标识已用于其他选品任务')
         return run_read(existing)
-    strategy = session.scalar(select(Strategy).where(Strategy.id == strategy_id).with_for_update())
+    strategy = session.scalar(select(Strategy).where(Strategy.id == strategy_id, Strategy.deleted_at.is_(None))
+                              .with_for_update().execution_options(populate_existing=True))
     if strategy is None:
         raise DomainError(404, '选品策略不存在')
     if strategy.version != expected_version:

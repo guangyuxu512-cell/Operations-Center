@@ -5,13 +5,13 @@ from urllib.parse import parse_qsl, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
 from app.selection.candidate_progress import candidate_progress
-from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
+from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, SelectionSchedule, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
 from app.selection.candidate_context import contexts_for_items, legacy_contexts, possible_legacy_date_match
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
@@ -232,7 +232,7 @@ class SelectionService:
         count = self.session.scalar(select(func.count()).select_from(Candidate).where(Candidate.group_id == row.id))
         if count:
             raise DomainError(409, "分组内还有商品，请先移动商品")
-        assigned = self.session.scalar(select(Strategy.id).where(
+        assigned = self.session.scalar(select(Strategy.id).where(Strategy.deleted_at.is_(None),
             func.coalesce(Strategy.target_group_id, READY_GROUP_ID) == row.id).limit(1))
         if assigned:
             raise DomainError(409, '分组仍被选品策略使用，请先调整策略')
@@ -383,8 +383,10 @@ class SelectionService:
                 and (target_group_id is None or (row.target_group_id or READY_GROUP_ID) == target_group_id)]
 
     def strategy(self, principal: Principal, strategy_id: str, *, lock=False):
-        query = select(Strategy).where(Strategy.id == strategy_id)
-        row = self.session.scalar(query.with_for_update() if lock else query)
+        query = select(Strategy).where(Strategy.id == strategy_id, Strategy.deleted_at.is_(None))
+        if lock:
+            query = query.with_for_update().execution_options(populate_existing=True)
+        row = self.session.scalar(query)
         if row is None or not accessible(principal, row.target_group_id or READY_GROUP_ID):
             raise DomainError(404, '选品策略不存在')
         return row
@@ -406,6 +408,17 @@ class SelectionService:
         self.session.add(row)
         self.commit()
         return strategy_read(row)
+
+    def delete_strategy(self, principal: Principal, strategy_id: str):
+        row = self.strategy(principal, strategy_id, lock=True)
+        now = int(clock.time())
+        self.session.execute(update(SelectionSchedule).where(SelectionSchedule.strategy_id == row.id)
+            .values(enabled=False, next_run_at=None, updated_at=now))
+        row.enabled = False
+        row.name_key = None
+        row.target_group_id = None
+        row.deleted_at = row.updated_at = now
+        self.commit()
 
     def update_strategy(self, principal: Principal, strategy_id: str, body: StrategyUpdate):
         row = self.strategy(principal, strategy_id, lock=True)

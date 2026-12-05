@@ -65,4 +65,5 @@ class Repository:
         return self.session.get(Strategy, strategy_id)
 
     def strategies(self):
-        return list(self.session.scalars(select(Strategy).order_by(Strategy.created_at.desc(), Strategy.id)))
+        statement = select(Strategy).where(Strategy.deleted_at.is_(None))
+        return list(self.session.scalars(statement.order_by(Strategy.created_at.desc(), Strategy.id)))
