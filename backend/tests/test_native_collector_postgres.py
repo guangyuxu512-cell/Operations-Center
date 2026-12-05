@@ -98,6 +98,7 @@ def test_ten_workers_claim_distinct_tasks_with_postgresql_locks():
         backfill_candidates = [str(uuid4()) for _ in range(11)]
         with sessions.begin() as session:
             session.add(Group(id=backfill_group, name='backfill', name_key='backfill', purpose='custom', created_at=now))
+            session.flush()
             for index, candidate in enumerate(backfill_candidates):
                 job_id, product_id = str(uuid4()), str(400000 + index)
                 session.add(Candidate(id=candidate, platform='douyin', product_id=product_id, group_id=backfill_group,
