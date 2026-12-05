@@ -139,6 +139,8 @@ def test_worker_token_binding_group_scope_and_retry(tmp_path):
         {'name':'风格', 'values':['简约']},
     ], id='present'),
     pytest.param([], id='confirmed-empty'),
+    pytest.param([{'propertyId':'3127', 'name':'材质', 'values':[f'规格{i}' for i in range(51)]}], id='51-values'),
+    pytest.param([{'propertyId':'3127', 'name':'材质', 'values':[f'规格{i}' for i in range(100)]}], id='100-values'),
 ])
 def test_capture_saves_attributes_and_verified_source_category(tmp_path, attributes):
     app, admin = make_app(tmp_path)
@@ -312,6 +314,12 @@ def test_capture_rejects_extra_secrets_and_mismatched_product(tmp_path):
         report['capture'] = {**sample_capture('123456789'),
                              'attributes':[{'propertyId':3127,'name':'材质','values':['塑料']}]}
         assert client.post('/api/v1/collection/worker/sync',headers=worker,json={**w,'reports':[report]}).status_code == 422
+        report['capture']['attributes'] = [
+            {'propertyId':'3127','name':'材质','values':[f'规格{i}' for i in range(101)]},
+        ]
+        invalid = client.post('/api/v1/collection/worker/sync',headers=worker,json={**w,'reports':[report]})
+        assert invalid.status_code == 422
+        assert invalid.json()['detail'][0]['loc'] == ['body','reports',0,'capture','attributes',0,'values']
         assert client.get(f"/api/v1/candidates/{candidate['candidateId']}/capture",headers=admin).status_code == 404
 
 
