@@ -46,10 +46,11 @@ class CapturedSku(Input):
 
 
 AttributeValue = Annotated[StrictStr, Field(min_length=1, max_length=500)]
+AttributePropertyId = Annotated[StrictStr, Field(pattern=r'^[0-9]{1,32}$')]
 
 
 class CapturedAttribute(Input):
-    property_id: Annotated[StrictStr, Field(pattern=r'^[0-9]{1,32}$', alias='propertyId')]
+    property_id: Annotated[AttributePropertyId | None, Field(alias='propertyId')] = None
     name: Annotated[StrictStr, Field(min_length=1, max_length=200)]
     values: list[AttributeValue] = Field(min_length=1, max_length=50)
 

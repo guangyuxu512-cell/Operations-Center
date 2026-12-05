@@ -133,7 +133,11 @@ def test_worker_token_binding_group_scope_and_retry(tmp_path):
 
 
 @pytest.mark.parametrize('attributes', [
-    pytest.param([{'propertyId':'3127', 'name':'材质', 'values':['塑料','硅胶']}], id='present'),
+    pytest.param([
+        {'propertyId':'3127', 'name':'材质', 'values':['塑料','硅胶']},
+        {'propertyId':None, 'name':'品牌', 'values':['示例品牌']},
+        {'name':'风格', 'values':['简约']},
+    ], id='present'),
     pytest.param([], id='confirmed-empty'),
 ])
 def test_capture_saves_attributes_and_verified_source_category(tmp_path, attributes):
@@ -173,7 +177,7 @@ def test_capture_saves_attributes_and_verified_source_category(tmp_path, attribu
         for suffix in ['/capture', '/sourcing/product']:
             detail = client.get(base + suffix, headers=reader)
             assert detail.status_code == 200, detail.text
-            assert detail.json()['product']['attributes'] == attributes
+            assert detail.json()['product']['attributes'] == [{'propertyId':None, **attribute} for attribute in attributes]
             assert detail.json()['product']['sourceCategory'] == category
         assert client.get(base + '/collection', headers=admin).json()['productLibraryId'] is None
 
