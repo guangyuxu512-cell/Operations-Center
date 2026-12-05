@@ -1,5 +1,6 @@
 """Project the operations-owned capture into the existing sourcing workspace."""
 
+from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import CapturedProduct
 from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.service import DomainError
@@ -54,14 +55,20 @@ def project(session, candidate):
                      'imageUrl': picture, 'imageIndex': None})
     images = payload.get('mainImages') or []
     record_id = 'operations:' + candidate.id
-    return {'state': 'available', 'product': {
+    product = {
         # Kept for the existing workspace contract; this identifies an operations capture.
         'productLibraryId': record_id, 'productRecordId': record_id, 'origin': 'operations',
         'title': str(payload.get('title') or ''), 'imageUrl': images[0] if images else None,
         'mainImages': images, 'detailImages': payload.get('detailImages') or [],
         'skus': rows, 'skuImages': gallery, 'capturedAt': captured.captured_at,
         'captureVersion': captured.payload_sha256,
-    }}
+    }
+    if 'attributes' in payload:
+        product['attributes'] = payload['attributes']
+    category = source_category_for_candidate(session, candidate)
+    if category:
+        product['sourceCategory'] = category
+    return {'state': 'available', 'product': product}
 
 
 def search_image(session, candidate, sku_id=None, image=None):

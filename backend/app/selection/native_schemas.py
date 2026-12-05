@@ -45,12 +45,22 @@ class CapturedSku(Input):
     _image = field_validator('image')(image_url)
 
 
+AttributeValue = Annotated[StrictStr, Field(min_length=1, max_length=500)]
+
+
+class CapturedAttribute(Input):
+    property_id: Annotated[StrictStr, Field(pattern=r'^[0-9]{1,32}$', alias='propertyId')]
+    name: Annotated[StrictStr, Field(min_length=1, max_length=200)]
+    values: list[AttributeValue] = Field(min_length=1, max_length=50)
+
+
 class Capture(Input):
     product_id: Annotated[StrictStr, Field(pattern=r'^\d{5,30}$', alias='productId')]
     title: Annotated[StrictStr | None, Field(default=None, max_length=1000)]
     main_images: list[str] = Field(default_factory=list, max_length=200, alias='mainImages')
     detail_images: list[str] = Field(default_factory=list, max_length=200, alias='detailImages')
     skus: list[CapturedSku] = Field(min_length=1, max_length=2000)
+    attributes: list[CapturedAttribute] = Field(default_factory=list, max_length=200)
 
     @field_validator('main_images', 'detail_images')
     @classmethod

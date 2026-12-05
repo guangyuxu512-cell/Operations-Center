@@ -1,4 +1,5 @@
-"""Project a candidate's real ranking filters and actual result dates."""
+"""Project ranking context and product metadata from verified selection rows."""
+import re
 from collections import defaultdict
 
 from sqlalchemy import and_, exists, func, select
@@ -6,6 +7,44 @@ from sqlalchemy.orm import Session
 
 from app.selection.models import Candidate, SelectionDispatch, SelectionItem, SelectionRun
 from app.selection.schemas import StrategyConditions
+
+
+def category_from_rank_data(data):
+    product = data.get('product_info') if isinstance(data, dict) else None
+    category = product.get('leaf_category_id') if isinstance(product, dict) else None
+    return category.strip() if isinstance(category, str) and category.strip() and category.strip() != '0' else None
+
+
+def _source_category(item: SelectionItem) -> dict | None:
+    info = item.rank_data.get('product_info') if isinstance(item.rank_data, dict) else None
+    if not isinstance(info, dict) or info.get('id') != item.product_id:
+        return None
+    leaf_id = category_from_rank_data(item.rank_data)
+    if leaf_id is not None and not re.fullmatch(r'[0-9]{1,32}', leaf_id):
+        leaf_id = None
+    path = item.category_path
+    if not isinstance(path, list) or len(path) > 12 or not all(
+            isinstance(part, str) and 0 < len(part.strip()) <= 200 for part in path):
+        path = []
+    if leaf_id is None and not path:
+        return None
+    return {'platform': 'douyin', 'productId': item.product_id, 'leafCategoryId': leaf_id,
+            'path': [part.strip() for part in path], 'source': 'douyin-selection'}
+
+
+def source_category_for_candidate(session: Session, candidate: Candidate) -> dict | None:
+    context = candidate.selection_context
+    if candidate.platform != 'douyin' or not isinstance(context, dict):
+        return None
+    saved = context.get('sourceCategory')
+    if isinstance(saved, dict) and saved.get('productId') == candidate.product_id:
+        return saved
+    run_id = context.get('selectionRunId')
+    if not isinstance(run_id, str):
+        return None
+    item = session.scalar(select(SelectionItem).where(
+        SelectionItem.run_id == run_id, SelectionItem.product_id == candidate.product_id))
+    return _source_category(item) if item else None
 
 
 def contexts_for_items(session: Session, items: list[SelectionItem], *, source: str) -> dict[str, dict]:
@@ -60,6 +99,9 @@ def contexts_for_items(session: Session, items: list[SelectionItem], *, source: 
             'actualDateRange': {'beginDate': actual[0], 'endDate': actual[1]} if actual else None,
             'source': source,
         }
+        source_category = _source_category(item)
+        if source_category:
+            contexts[item.id]['sourceCategory'] = source_category
     return contexts
 
 

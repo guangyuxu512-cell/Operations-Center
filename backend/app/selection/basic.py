@@ -7,7 +7,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
-from app.selection.execution import category_from_rank_data
+from app.selection.candidate_context import category_from_rank_data
 from app.selection.models import SelectionBasicItem, SelectionBasicRequest, SelectionItem, SelectionRun
 from app.selection.schemas import BasicSubmission
 from app.selection.service import DomainError

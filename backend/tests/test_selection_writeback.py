@@ -5,6 +5,7 @@ from uuid import uuid4
 from fastapi.testclient import TestClient
 from sqlalchemy import select
 
+from app.selection.candidate_context import source_category_for_candidate
 from app.selection.execution import create_run, run_result
 from app.selection.models import (Candidate, CandidateTerminal, READY_GROUP_ID, SelectionDispatch,
                                   SelectionItem, SelectionRun, SelectionWriteback, Strategy)
@@ -51,6 +52,15 @@ def test_writeback_snapshots_counts_duplicates_and_terminal(state):
         row = session.scalar(select(Candidate).where(Candidate.product_id == '1001'))
         assert row.group_id == READY_GROUP_ID and row.selection_context['selectionRunId'] == run_id
         assert row.selection_context['actualDateRange'] == {'beginDate':'2026-11-26','endDate':'2026-12-02'}
+        category = {'platform':'douyin', 'productId':'1001', 'leafCategoryId':'101',
+                    'path':['行业','类目'], 'source':'douyin-selection'}
+        assert row.selection_context['sourceCategory'] == category
+        # A candidate stored before this change can recover provenance only from its exact selection link.
+        row.selection_context = {'selectionRunId': run_id}
+        assert source_category_for_candidate(session, row) == category
+        item = session.scalar(select(SelectionItem).where(SelectionItem.run_id == run_id, SelectionItem.product_id == '1001'))
+        item.rank_data = {'product_info':{'id':'1002', 'leaf_category_id':'999'}}
+        assert source_category_for_candidate(session, row) is None
         assert session.scalar(select(Candidate).where(Candidate.product_id == '1003')) is None
         assert not process_writeback(session,run_id)
         assert len(session.scalars(select(SelectionWriteback).where(SelectionWriteback.run_id == run_id)).all()) == 3
