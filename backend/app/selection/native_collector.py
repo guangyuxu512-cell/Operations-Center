@@ -9,6 +9,7 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.security.scoped_tokens import Principal
+from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import Candidate, CapturedProduct, CollectionWorker, Group, NativeCollectionJob, NativeCollectionReceipt
 from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
@@ -97,8 +98,12 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
     if row is None:
         raise DomainError(404, '该商品还没有采集资料')
     from app.sourcing.sku_codes import with_merchant_codes
+    product = with_merchant_codes(candidate, row.payload, service.session)
+    category = source_category_for_candidate(service.session, candidate)
+    if category:
+        product = {**product, 'sourceCategory': category}
     return {'candidateId':candidate.id, 'capturedAt':row.captured_at,
-            'captureVersion':row.payload_sha256, 'product':with_merchant_codes(candidate, row.payload, service.session)}
+            'captureVersion':row.payload_sha256, 'product':product}
 
 
 def windows(service: SelectionService, principal: Principal):
@@ -121,6 +126,9 @@ def windows(service: SelectionService, principal: Principal):
 
 def _capture_payload(report, candidate):
     product = report.capture.model_dump(by_alias=True)
+    # Older clients never sent attributes. Keep their serialized receipt identical.
+    if 'attributes' not in report.capture.model_fields_set:
+        product.pop('attributes')
     if product['productId'] != candidate.product_id:
         raise DomainError(409, '采集商品 ID 与任务不一致')
     # Presets are deliberately labelled; they are not platform price or stock.

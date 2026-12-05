@@ -11,7 +11,8 @@ from sqlalchemy import create_engine, select, text
 
 from app.config import Settings
 from app.main import create_app
-from app.selection.models import CollectionSubmission, CollectionWorker, NativeCollectionJob, NativeCollectionReceipt
+from app.selection.models import (CapturedProduct, CollectionSubmission, CollectionWorker, NativeCollectionJob,
+                                  NativeCollectionReceipt, SelectionItem, SelectionRun)
 
 
 def make_app(tmp_path):
@@ -92,9 +93,12 @@ def test_native_capture_writes_operations_and_preserves_legacy(tmp_path):
         with app.state.database.sessions() as session:
             assert session.scalar(select(CollectionSubmission)).product_library_id == 'manual:12345678'
             assert session.scalar(select(NativeCollectionJob)).item_status == 'saved'
+            legacy_digest = '9a5e0ad94692aad68d6fd82494d831c7df0d87a8a0d641bbecb5de2150e5adf3'
+            assert session.get(NativeCollectionReceipt, task_id).payload_sha256 == legacy_digest
+            assert session.get(CapturedProduct, candidate_id).payload_sha256 == legacy_digest
+        assert 'attributes' not in result
         assert client.delete(f'/api/v1/candidates/{candidate_id}',headers=admin).status_code == 204
         with app.state.database.sessions() as session:
-            from app.selection.models import CapturedProduct, NativeCollectionReceipt
             assert session.scalar(select(CapturedProduct)) is None
             assert session.scalar(select(NativeCollectionReceipt)) is None
 
@@ -126,6 +130,56 @@ def test_worker_token_binding_group_scope_and_retry(tmp_path):
         replay = client.post('/api/v1/collection/worker/sync',headers=legacy_scopes,json={**c,'reports':[failure]})
         assert replay.status_code == 200 and replay.json()['acknowledged'] == [task]
         assert replay.json()['task']['taskId'] == retry.json()['taskId']
+
+
+@pytest.mark.parametrize('attributes', [
+    pytest.param([
+        {'propertyId':'3127', 'name':'材质', 'values':['塑料','硅胶']},
+        {'propertyId':None, 'name':'品牌', 'values':['示例品牌']},
+        {'name':'风格', 'values':['简约']},
+    ], id='present'),
+    pytest.param([], id='confirmed-empty'),
+])
+def test_capture_saves_attributes_and_verified_source_category(tmp_path, attributes):
+    app, admin = make_app(tmp_path)
+    product_id = '3839700432112975915'
+    run_id = str(uuid4())
+    category = {'platform':'douyin', 'productId':product_id, 'leafCategoryId':'123',
+                'path':['家居','收纳'], 'source':'douyin-selection'}
+    with TestClient(app) as client:
+        group_id = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        with app.state.database.sessions.begin() as session:
+            session.add(SelectionRun(id=run_id, submission_key=str(uuid4()), target_group_id=group_id,
+                conditions={'platformShopId':'123','industryId':'7','categoryIds':['789']},
+                state='succeeded', created_at=1, updated_at=1))
+            session.flush()
+            session.add(SelectionItem(id=str(uuid4()), run_id=run_id, product_id=product_id, rank=1,
+                rank_data={'product_info':{'id':product_id,'leaf_category_id':'123'}},
+                category_path=category['path'], basic_state='not_requested', created_at=1))
+        candidate = client.post('/api/v1/candidates', headers=admin, json={
+            'productId':product_id, 'groupId':group_id, 'selectionRunId':run_id,
+            'categoryPath':['用户录入的类目'],
+        })
+        assert candidate.status_code == 201, candidate.text
+        base = '/api/v1/candidates/' + candidate.json()['candidateId']
+        worker = issue(client, admin, '采集窗口', ['collection.worker'], [group_id])
+        w = worker_payload()
+        sync_url = '/api/v1/collection/worker/sync'
+        task_id = client.post(base + '/collection', headers=admin).json()['taskId']
+        assert client.post(sync_url, headers=worker, json=w).json()['task']['taskId'] == task_id
+        report = {'taskId':task_id, 'status':'saved', 'capture':{**sample_capture(product_id),'attributes':attributes}}
+        reply = client.post(sync_url, headers=worker, json={**w,'reports':[report]})
+        assert reply.status_code == 200 and reply.json()['acknowledged'] == [task_id]
+        assert client.post(sync_url, headers=worker, json={**w,'reports':[report]}).status_code == 200
+        legacy = {**report, 'capture':sample_capture(product_id)}
+        assert client.post(sync_url, headers=worker, json={**w,'reports':[legacy]}).status_code == 409
+        reader = issue(client, admin, '找货源', ['candidate.read','collection.read'], [group_id])
+        for suffix in ['/capture', '/sourcing/product']:
+            detail = client.get(base + suffix, headers=reader)
+            assert detail.status_code == 200, detail.text
+            assert detail.json()['product']['attributes'] == [{'propertyId':None, **attribute} for attribute in attributes]
+            assert detail.json()['product']['sourceCategory'] == category
+        assert client.get(base + '/collection', headers=admin).json()['productLibraryId'] is None
 
 
 def test_recovered_local_identity_keeps_window_and_task_history(tmp_path):
@@ -254,6 +308,9 @@ def test_capture_rejects_extra_secrets_and_mismatched_product(tmp_path):
         report['capture'] = sample_capture('999999999')
         assert client.post('/api/v1/collection/worker/sync',headers=worker,json={**w,'reports':[report]}).status_code == 409
         report['capture'] = {**sample_capture('123456789'), 'mainImages':['https://image.invalid/a?token=synthetic']}
+        assert client.post('/api/v1/collection/worker/sync',headers=worker,json={**w,'reports':[report]}).status_code == 422
+        report['capture'] = {**sample_capture('123456789'),
+                             'attributes':[{'propertyId':3127,'name':'材质','values':['塑料']}]}
         assert client.post('/api/v1/collection/worker/sync',headers=worker,json={**w,'reports':[report]}).status_code == 422
         assert client.get(f"/api/v1/candidates/{candidate['candidateId']}/capture",headers=admin).status_code == 404
 

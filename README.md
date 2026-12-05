@@ -52,6 +52,7 @@ python -m uvicorn app.main:app --host 127.0.0.1 --port 8115
 - 已有商品可用 `PATCH /api/v1/candidates/{candidateId}/group` 移动分组；货源状态通过 `PATCH /api/v1/candidates/{candidateId}/source` 独立维护，不会因为移动分组自动确认。
 - 只有显式调用 `POST /api/v1/candidates/{candidateId}/collection` 才提交采集，允许在找货源等任意已授权分组中提交，需要 `collection.submit` 权限；保存或移动商品不会自动采集或确认货源。重复提交复用原任务，不移动商品分组。
 - 启用 `OPS_NATIVE_COLLECTOR_ENABLED=1` 后，新任务直接由运营中心分配给插件窗口，商品标题、SKU、主图及详情图保存在运营中心。`GET /api/v1/candidates/{candidateId}/capture`（`collection.read`）读取采集资料；`GET /api/v1/collection/windows`（全部候选分组范围）读取窗口状态。`groupId` 如有指定，必须是候选商品当前所在的**运营中心分组**。
+- 插件读取到商品参数表时，可在 `capture.attributes` 中回传如 `[{"propertyId":"3127","name":"材质","values":["塑料"]}]`。平台没提供属性 ID 时可省略 `propertyId` 或传 `null`，仍保留名称和值。没取得参数表时省略 `attributes`，确认表为空时传 `[]`。采集资料和货源商品接口均在 `product.attributes` 返回已保存的属性；存在同一商品的选品类目记录时，`product.sourceCategory` 返回来源、叶子类目 ID 和可核实的类目路径。
 - 每个浏览器配置使用独立运营中心 Token。窗口使用 `collection.worker` 权限进行心跳、领取和回传；为兼容已经签发的 Token，也接受同时具有 `collection.submit` 和 `collection.read` 权限的非管理 Token。一个 Token 绑定一个窗口；已领取的任务不会因窗口离线自动改派。
 - 插件更新后本地标识发生变化时，同一窗口的独立 Token 可在旧实例不再在线后自动恢复连接；运营中心对外的窗口 ID、历史任务和回执保持不变。旧实例仍在线时不会抢占；未完成任务必须凭本窗口保存的原任务编号接回或回传结果，无法核对归属时不会自动重采。不要在不同窗口共用同一 Token。
 - 同一候选的重复提交复用原任务；明确传入 `{"retry":true}` 可重新采集失败或跳过的任务。历史回执按任务 ID 去重，不会把旧回执误作新任务。SKU 缺图保持为空；价格与库存按预设 10 元、999 记录并标记来源。
