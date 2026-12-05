@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore the Operations capture media mount
+
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=60s
+Unit=operations-capture-media.service
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,10 @@
+[Unit]
+Description=Mount the dedicated Operations capture media directory
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=/opt/ecommerce-control-center/production/operations-center/capture-media.env
+ExecStart=/bin/sh /opt/ecommerce-control-center/production/operations-center/capture-media-bind.sh
+TimeoutStartSec=40

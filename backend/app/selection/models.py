@@ -294,3 +294,17 @@ class NativeCollectionReceipt(Base):
     item_status: Mapped[str] = mapped_column(String(32), nullable=False)
     payload_sha256: Mapped[str | None] = mapped_column(String(64))
     received_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class NativeCaptureImages(Base):
+    __tablename__ = 'ops_native_capture_images'
+    __table_args__ = (Index('ix_ops_native_capture_images_ready', 'available_at', 'lease_until'),)
+    task_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    job_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_native_collection_jobs.id', ondelete='CASCADE'),
+                                        nullable=False, unique=True)
+    payload: Mapped[dict] = mapped_column(JSON, nullable=False)
+    resolved: Mapped[dict] = mapped_column(JSON, nullable=False)
+    available_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False)
+    lease_id: Mapped[str | None] = mapped_column(String(32))
+    lease_until: Mapped[int] = mapped_column(Integer, nullable=False)

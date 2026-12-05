@@ -60,9 +60,9 @@ def candidate_progress(session, candidates, collections):
             status = 'rejected'
         elif state in ('submitting', 'queued'):
             status = 'collection_queued'
-        elif state == 'running' or item in (
+        elif state in ('running', 'processing_images') or item in (
                 'collecting', 'pending_save', 'checking', 'creating', 'pending_verify', 'verifying'):
-            status = 'collecting'
+            status, error = 'collecting', collection.get('errorCode')
         elif item in ('failed', 'skipped') or state in ('failed', 'attention', 'uncertain'):
             status, error = 'collection_failed', collection.get('errorCode')
         elif key in captures:

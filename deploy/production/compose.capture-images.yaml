@@ -1,0 +1,14 @@
+services:
+  operations:
+    volumes:
+      - type: bind
+        source: ${OPERATIONS_CAPTURE_MOUNT_PARENT:?capture image mount parent is required}
+        target: /capture-media
+        bind:
+          create_host_path: false
+          propagation: rslave
+    environment:
+      OPS_CAPTURE_IMAGE_DIR: /capture-media/nas
+      OPS_CAPTURE_IMAGE_BASE: ${OPERATIONS_CAPTURE_PUBLIC_BASE:?capture image public URL is required}
+      OPS_CAPTURE_IMAGE_PROCESSING_ENABLED: ${OPERATIONS_CAPTURE_PROCESSING_ENABLED:-0}
+      OPS_CAPTURE_IMAGE_MIN_FREE_BYTES: ${OPERATIONS_CAPTURE_MIN_FREE_BYTES:?capture image reserve is required}

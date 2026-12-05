@@ -4,6 +4,7 @@ import os
 import re
 from threading import Barrier
 import time
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -12,7 +13,8 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.security.scoped_tokens import Principal
-from app.selection.models import Base, Candidate, CollectionWorker, Group, NativeCollectionJob
+from app.selection.capture_image_queue import _claim
+from app.selection.models import Base, Candidate, CollectionWorker, Group, NativeCaptureImages, NativeCollectionJob
 from app.selection.native_collector import sync
 from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
@@ -62,6 +64,33 @@ def test_ten_workers_claim_distinct_tasks_with_postgresql_locks():
         with sessions() as session:
             assert session.query(NativeCollectionJob).filter_by(state='running').count() == 10
             assert session.query(NativeCollectionJob).filter_by(state='queued').count() == 10
+
+        now = int(time.time())
+        with sessions.begin() as session:
+            for index in range(64):
+                candidate, job_id, task_id = str(uuid4()), str(uuid4()), uuid4().hex
+                session.add(Candidate(id=candidate, platform='douyin', product_id=str(300000+index),
+                    category_path=[], group_id=group, source_status='pending', selected_at=now, updated_at=now))
+                session.flush()
+                state = 'processing_images' if index < 63 else 'completed'
+                session.add(NativeCollectionJob(id=job_id, candidate_id=candidate, task_id=task_id,
+                    state=state, item_status='processing_images' if index < 63 else 'failed', created_at=now, updated_at=now))
+                session.flush()
+                session.add(NativeCaptureImages(task_id=task_id, job_id=job_id, payload={}, resolved={},
+                    available_at=now, attempts=0, lease_until=0))
+        image_database = SimpleNamespace(sessions=sessions)
+
+        def claim_images(_):
+            leases = []
+            while claim := _claim(image_database, now):
+                leases.append(claim[0])
+            return leases
+
+        with ThreadPoolExecutor(max_workers=8) as executor:
+            image_leases = [task for acquired in executor.map(claim_images, range(8)) for task in acquired]
+        assert len(image_leases) == len(set(image_leases)) == 63
+        with sessions() as session:
+            assert session.query(NativeCaptureImages).filter_by(lease_id=None).count() == 1
     finally:
         engine.dispose()
         with admin.begin() as connection:
