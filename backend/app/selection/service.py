@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.security.scoped_tokens import Principal
 from app.selection.candidate_progress import candidate_progress
-from app.selection.models import Candidate, CollectionSubmission, Group, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, SelectionSchedule, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
+from app.selection.models import Candidate, CollectionSubmission, Group, NativeAttributeBackfill, NativeCollectionJob, SelectionBasicItem, SelectionItem, SelectionRun, SelectionSchedule, Strategy, READY_GROUP_ID, SOURCE_GROUP_ID
 from app.selection.candidate_context import contexts_for_items, legacy_contexts, possible_legacy_date_match
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
@@ -313,6 +313,9 @@ class SelectionService:
 
     def delete_candidate(self, principal: Principal, candidate_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
+        supplement = self.session.get(NativeAttributeBackfill, row.id, with_for_update=True)
+        if supplement is not None and supplement.state == 'running':
+            raise DomainError(409, '商品正在补齐属性，暂不能删除')
         from app.sourcing.models import SourcingTransfer
         transfer = self.session.scalar(select(SourcingTransfer).where(
             SourcingTransfer.candidate_id == candidate_id).with_for_update())
@@ -359,6 +362,8 @@ class SelectionService:
     def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
         row = self.candidate(principal, candidate_id, lock=True)
         target = self.group(principal, group_id)
+        # Serialize changes in scope with an attribute-only worker's report.
+        self.session.get(NativeAttributeBackfill, row.id, with_for_update=True)
         old = self.session.get(Group, row.group_id)
         from app.selection.writeback import clear_reversible_terminal, mark_terminal
         if target.name in ('已淘汰', '无货源'):

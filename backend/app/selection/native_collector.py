@@ -9,12 +9,13 @@ from sqlalchemy import or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.security.scoped_tokens import Principal
+from app.selection.attribute_backfill import with_supplement
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.capture_images import image_slots
-from app.selection.models import (Candidate, CapturedProduct, CollectionWorker, Group, NativeCaptureImages,
+from app.selection.models import (Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill, NativeCaptureImages,
                                   NativeCollectionJob, NativeCollectionReceipt)
 from app.selection.native_schemas import NativeWorkerSync
-from app.selection.service import DomainError, SelectionService
+from app.selection.service import DomainError, SelectionService, accessible
 
 TTL_SECONDS = 90
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
@@ -109,7 +110,7 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
     if row is None:
         raise DomainError(404, '该商品还没有采集资料')
     from app.sourcing.sku_codes import with_merchant_codes
-    product = with_merchant_codes(candidate, row.payload, service.session)
+    product = with_supplement(service.session, row, with_merchant_codes(candidate, row.payload, service.session))
     category = source_category_for_candidate(service.session, candidate)
     if category:
         product = {**product, 'sourceCategory': category}
@@ -123,8 +124,10 @@ def windows(service: SelectionService, principal: Principal):
     now = int(time.time())
     rows = service.session.scalars(select(CollectionWorker).order_by(CollectionWorker.name, CollectionWorker.browser_id)).all()
     groups = {group.id:group.name for group in service.session.scalars(select(Group)).all()}
-    active = set(service.session.scalars(select(NativeCollectionJob.browser_id).where(
-        NativeCollectionJob.state == 'running', NativeCollectionJob.browser_id.is_not(None))).all())
+    active = set(service.session.scalars(
+        select(NativeCollectionJob.browser_id).where(NativeCollectionJob.state == 'running').union(
+            select(NativeAttributeBackfill.browser_id).where(NativeAttributeBackfill.state == 'running'))
+    ).all())
     return {'items':[{'browserId':row.browser_id, 'name':row.name,
         'online':0 <= now-row.last_seen < TTL_SECONDS,
         'hasActiveTask':row.browser_id in active,
@@ -180,17 +183,56 @@ def mark_processing_images(row, now):
     row.message, row.error_code = '图片等待处理', None
 
 
+def _apply_attribute_report(service, principal, worker, report, now):
+    session = service.session
+    job = session.scalar(select(NativeAttributeBackfill).where(
+        NativeAttributeBackfill.task_id == report.task_id).with_for_update())
+    if job is None:
+        return False
+    if job.browser_id != worker.browser_id:
+        raise DomainError(404, '采集任务不存在或不属于此窗口')
+    if job.state != 'running':
+        raise DomainError(409, '属性补齐任务尚未领取')
+    candidate = session.get(Candidate, job.candidate_id)
+    captured = session.get(CapturedProduct, candidate.id)
+    if captured is None or captured.payload.get('productId') != candidate.product_id:
+        raise DomainError(409, '采集资料与候选商品不一致')
+    job.updated_at = now
+    if report.status == 'collecting':
+        return True
+    payload, digest = _capture_payload(report, candidate) if report.status == 'saved' else ({}, None)
+    if not accessible(principal, candidate.group_id):
+        job.state, job.error_code = 'failed', 'CANDIDATE_SCOPE_CHANGED'
+    elif 'attributes' in payload:
+        job.state, job.attributes = 'saved', payload['attributes']
+    else:
+        job.state = 'failed'
+        job.error_code = {'saved': 'ATTRIBUTES_UNAVAILABLE', 'skipped': 'COLLECTION_SKIPPED',
+                          'failed': 'COLLECTION_FAILED'}[report.status]
+    session.add(NativeCollectionReceipt(task_id=job.task_id, candidate_id=candidate.id,
+        job_id=captured.submission_id, browser_id=worker.browser_id, item_status='attribute:' + report.status,
+        payload_sha256=digest, received_at=now))
+    return True
+
+
 def _apply_report(service, principal, worker, report, now, *, process_images):
     session = service.session
     receipt = session.get(NativeCollectionReceipt, report.task_id)
     if receipt is not None:
-        if receipt.browser_id != worker.browser_id or receipt.item_status != report.status:
+        if receipt.browser_id != worker.browser_id or receipt.item_status.removeprefix('attribute:') != report.status:
             raise DomainError(409, '重复回传的任务状态不一致')
-        candidate = service.candidate(principal, receipt.candidate_id)
+        # The assigned window can replay a receipt for a moved supplement.
+        # This only checks its digest and never returns or changes candidate data.
+        candidate = (session.get(Candidate, receipt.candidate_id) if receipt.item_status.startswith('attribute:')
+                     else service.candidate(principal, receipt.candidate_id))
+        if candidate is None:
+            raise DomainError(404, '候选商品不存在')
         if report.capture is not None and _capture_payload(report, candidate)[1] != receipt.payload_sha256:
             raise DomainError(409, '重复回传的商品资料不一致')
         return
     row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id == report.task_id).with_for_update())
+    if row is None and _apply_attribute_report(service, principal, worker, report, now):
+        return
     if row is None or row.browser_id != worker.browser_id:
         raise DomainError(404, '采集任务不存在或不属于此窗口')
     candidate = service.candidate(principal, row.candidate_id)
@@ -225,6 +267,38 @@ def _apply_report(service, principal, worker, report, now, *, process_images):
             browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))
 
 
+def _running(session, model, browser_id, *, lock=False):
+    statement = (select(model, Candidate).join(Candidate, Candidate.id == model.candidate_id)
+                 .where(model.browser_id == browser_id, model.state == 'running')
+                 .order_by(model.created_at).limit(1))
+    if lock:
+        statement = statement.with_for_update(of=model)
+    return session.execute(statement).first()
+
+
+def _claim(session, model, worker, principal, group_id, now):
+    statement = (select(model, Candidate).join(Candidate, Candidate.id == model.candidate_id)
+        .where(model.state == 'queued',
+               or_(model.requested_browser_id.is_(None), model.requested_browser_id == worker.browser_id)))
+    if model is NativeCollectionJob:
+        statement = statement.where(or_(model.requested_group_id.is_(None), model.requested_group_id == Candidate.group_id))
+    if principal.groups is not None:
+        statement = statement.where(Candidate.group_id.in_(principal.groups))
+    if group_id:
+        statement = statement.where(Candidate.group_id == group_id)
+    tie_breaker = model.id if model is NativeCollectionJob else model.candidate_id
+    row = session.execute(statement.order_by(model.created_at, tie_breaker)
+                          .with_for_update(skip_locked=True, of=model).limit(1)).first()
+    if row:
+        job, candidate = row
+        job.state, job.browser_id, job.updated_at = 'running', worker.browser_id, now
+        if model is NativeCollectionJob:
+            job.item_status, job.browser_name = 'collecting', worker.name
+        else:
+            job.claimed_group_id = candidate.group_id
+    return row
+
+
 def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: int):
     """Use the per-window token to recover a changed local extension identity."""
     matches = session.scalars(select(CollectionWorker).where(or_(
@@ -239,11 +313,10 @@ def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: in
     if new_instance and now-worker.last_seen < TTL_SECONDS:
         raise DomainError(409, '此浏览器标识正在另一个窗口使用')
     if worker.browser_id != body.browser_id and new_instance:
-        active = session.scalar(select(NativeCollectionJob).where(
-            NativeCollectionJob.browser_id == worker.browser_id,
-            NativeCollectionJob.state == 'running').with_for_update().limit(1))
+        active = (_running(session, NativeCollectionJob, worker.browser_id, lock=True)
+                  or _running(session, NativeAttributeBackfill, worker.browser_id, lock=True))
         if active:
-            matching_report = len(body.reports) == 1 and body.reports[0].task_id == active.task_id
+            matching_report = len(body.reports) == 1 and body.reports[0].task_id == active[0].task_id
             if not matching_report:
                 raise DomainError(409, '原窗口有未确认的采集任务，请等待任务结果确认')
     return worker
@@ -273,32 +346,23 @@ def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync
     for report in body.reports:
         _apply_report(service, principal, worker, report, now, process_images=process_images)
     session.flush()
-    row = session.execute(select(NativeCollectionJob, Candidate).join(Candidate, Candidate.id == NativeCollectionJob.candidate_id)
-        .where(NativeCollectionJob.browser_id == worker.browser_id, NativeCollectionJob.state == 'running')
-        .order_by(NativeCollectionJob.created_at).limit(1)).first()
+    row = (_running(session, NativeCollectionJob, worker.browser_id)
+           or _running(session, NativeAttributeBackfill, worker.browser_id))
     has_active = row is not None
-    if row and ((principal.groups is not None and row.Candidate.group_id not in principal.groups) or
-                (group_id and row.Candidate.group_id != group_id)):
+    if row and isinstance(row[0], NativeCollectionJob) and (
+            not accessible(principal, row[1].group_id) or (group_id and row[1].group_id != group_id)):
+        row = None
+    if row and isinstance(row[0], NativeAttributeBackfill) and not accessible(principal, row[0].claimed_group_id):
         row = None
     if not has_active and body.state == 'ready':
-        stmt = (select(NativeCollectionJob, Candidate).join(Candidate, Candidate.id == NativeCollectionJob.candidate_id)
-            .where(NativeCollectionJob.state == 'queued',
-                   or_(NativeCollectionJob.requested_browser_id.is_(None), NativeCollectionJob.requested_browser_id == worker.browser_id),
-                   or_(NativeCollectionJob.requested_group_id.is_(None), NativeCollectionJob.requested_group_id == Candidate.group_id)))
-        if principal.groups is not None:
-            stmt = stmt.where(Candidate.group_id.in_(principal.groups))
-        if group_id:
-            stmt = stmt.where(Candidate.group_id == group_id)
-        row = session.execute(stmt.order_by(NativeCollectionJob.created_at, NativeCollectionJob.id)
-            .with_for_update(skip_locked=True, of=NativeCollectionJob).limit(1)).first()
-        if row:
-            job = row.NativeCollectionJob
-            job.state, job.item_status = 'running', 'collecting'
-            job.browser_id, job.browser_name, job.updated_at = worker.browser_id, worker.name, now
+        row = (_claim(session, NativeCollectionJob, worker, principal, group_id, now)
+               or _claim(session, NativeAttributeBackfill, worker, principal, group_id, now))
     if row and body.state in ('ready', 'busy'):
-        job, candidate = row.NativeCollectionJob, row.Candidate
+        job, candidate = row
+        normal = isinstance(job, NativeCollectionJob)
         task = {'taskId':job.task_id, 'candidateId':candidate.id, 'productId':candidate.product_id,
-                'groupId':candidate.group_id, 'status':job.item_status}
+                'groupId':candidate.group_id if normal else job.claimed_group_id,
+                'status':job.item_status if normal else 'collecting'}
     else:
         task = None
     try:

@@ -1,5 +1,6 @@
 """Project the operations-owned capture into the existing sourcing workspace."""
 
+from app.selection.attribute_backfill import with_supplement
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import CapturedProduct
 from app.selection.native_schemas import image_url as validate_image_url
@@ -23,7 +24,7 @@ def project(session, candidate):
     captured = session.get(CapturedProduct, candidate.id)
     if captured is None:
         return None
-    payload = with_merchant_codes(candidate, captured.payload, session)
+    payload = with_supplement(session, captured, with_merchant_codes(candidate, captured.payload, session))
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     skus = payload.get('skus')

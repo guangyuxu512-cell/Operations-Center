@@ -90,3 +90,9 @@ class NativeWorkerSync(Input):
     reason: Annotated[StrictStr, Field(default='', max_length=200)]
     group_id: UUID | None = Field(default=None, alias='groupId')
     reports: list[NativeReport] = Field(default_factory=list, max_length=1)
+
+
+class AttributeBackfillBatch(Input):
+    candidate_ids: list[UUID] = Field(min_length=1, max_length=20, alias='candidateIds')
+    browser_id: Annotated[StrictStr | None, Field(default=None, pattern=r'^[a-f0-9]{32}$', alias='browserId')]
+    retry: bool = Field(default=False, strict=True)
