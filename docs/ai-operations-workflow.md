@@ -1,4 +1,4 @@
-# 运营中心自动入池、SKU 删除和状态汇总
+# 运营中心自动入池、历史商品属性补齐和状态汇总
 
 运营中心 API Base：`https://center.mysiyuai.top/operations/api/v1`。认证使用运营中心独立 API Token；凭据由运行环境安全提供，不写进手册、结果或日志。商品库仍使用自己的 Token。
 
@@ -21,6 +21,20 @@
 ```
 
 响应含新 `captureVersion`、`deletedSkuIds` 和 `remainingSkuCount`。这是实际从运营中心的待转入资料中删除 SKU，不是隐藏或排除标记；剩余 SKU 的商家编码、货源和定价继续对应。SKU 没有图片仍可处理。网络中断时使用相同 `requestId` 和相同请求体重试；不同请求使用新 UUID。409 时读取最新采集版本和货源任务状态，不可覆盖其他处理。货源任务未结束或转库已开始时不能删除。全部 SKU 删除后不能转入商品库。完成匹配和定价后，现有转库接口只提交剩余 SKU。
+
+## 补齐历史采集的抖音商品属性
+
+1. 使用现有运营中心 Token。读取需要 `collection.read`，提交需要 `collection.submit`，两者均受分组权限约束。通过 `GET /collection/attribute-backfill?state=missing&limit=100` 查询尚未安排补齐的旧商品，可带 `groupId`。下一页传上页的 `nextCursor` 作为 `cursor`，直到返回空值。商品 ID 用于对账，提交使用 `candidateId`。
+2. 通过 `GET /collection/windows` 查看已连接窗口，使用已更新至 0.4.4 或支持采集属性的后续版本。先验证少量商品，再用 `POST /collection/attribute-backfill` 每次提交 1–20 个候选 ID，观察队列后继续。指定已验证的 `browserId` 可以把任务发给该窗口。窗口优先处理正常采集。
+
+```json
+{"candidateIds":["<候选UUID>"],"browserId":"<采集窗口browserId>"}
+```
+
+3. 受理返回 HTTP 202。重复提交同一候选返回原任务。以 `GET /collection/attribute-backfill?state=all` 或分状态查询进度。状态为 `missing`、`queued`、`running`、`saved` 或 `failed`。提交响应还可能返回 `already_present`、`no_capture` 或 `not_found`。
+4. `saved` 后从 `GET /candidates/{candidateId}/capture` 的 `product.attributes` 读取真实属性，货源工作区也会返回该字段。明确空表为 `[]`，计为已核实。没有返回属性表时记录 `ATTRIBUTES_UNAVAILABLE`；窗口采集失败或跳过会记录 `COLLECTION_FAILED` 或 `COLLECTION_SKIPPED`。若候选在采集中移出窗口可访问分组，记录 `CANDIDATE_SCOPE_CHANGED`。确认原因后仅对失败项用 `retry: true` 送出新尝试。
+
+补齐写回限于运营中心的来源商品属性，原采集版本、图片、SKU、货源和定价在原记录中继续使用。正常采集与商品库统计按原业务事件计算。
 
 ## AI 分组状态和汇总
 

@@ -1,5 +1,5 @@
 from datetime import date
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response
@@ -15,7 +15,8 @@ from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
 from app.selection.collector import windows as collection_windows
-from app.selection.native_schemas import NativeWorkerSync
+from app.selection import attribute_backfill
+from app.selection.native_schemas import AttributeBackfillBatch, NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
 
 
@@ -139,6 +140,27 @@ async def get_candidate_collection(candidate_id: UUID, request: Request, svc: Se
 async def get_collection_windows(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_permission('collection.read'))]):
     return await collection_windows(principal, request.app.state.settings, service=svc,
                                     transport=getattr(request.app.state, 'collector_transport', None))
+
+
+@router.get('/collection/attribute-backfill')
+def list_attribute_backfill(svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('collection.read'))],
+        group_id: Annotated[UUID | None, Query(alias='groupId')] = None,
+        cursor: UUID | None = None,
+        state: Literal['missing', 'queued', 'running', 'saved', 'failed', 'all'] = 'missing',
+        limit: Annotated[int, Query(ge=1, le=100)] = 50):
+    return attribute_backfill.list_jobs(svc, principal, group_id=str(group_id) if group_id else None,
+                                       after=str(cursor) if cursor else None, state=state, limit=limit)
+
+
+@router.post('/collection/attribute-backfill', status_code=202)
+def submit_attribute_backfill(body: AttributeBackfillBatch, request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('collection.submit'))]):
+    settings = request.app.state.settings
+    if not settings.collector_enabled or not settings.native_collector_enabled:
+        raise DomainError(503, '运营中心采集尚未启用')
+    return attribute_backfill.enqueue(svc, principal, [str(value) for value in body.candidate_ids],
+                                      browser_id=body.browser_id, retry=body.retry)
 
 
 @router.post('/collection/worker/sync')

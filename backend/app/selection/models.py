@@ -296,6 +296,23 @@ class NativeCollectionReceipt(Base):
     received_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class NativeAttributeBackfill(Base):
+    __tablename__ = 'ops_native_attribute_backfills'
+    __table_args__ = (Index('ix_ops_native_attribute_backfills_queue', 'state', 'created_at'),)
+
+    candidate_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey('ops_captured_products.candidate_id', ondelete='CASCADE'), primary_key=True)
+    task_id: Mapped[str] = mapped_column(String(32), unique=True, nullable=False)
+    state: Mapped[str] = mapped_column(String(24), nullable=False)
+    requested_browser_id: Mapped[str | None] = mapped_column(String(32))
+    browser_id: Mapped[str | None] = mapped_column(String(32))
+    claimed_group_id: Mapped[str | None] = mapped_column(String(36))
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    attributes: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
+    created_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
 class NativeCaptureImages(Base):
     __tablename__ = 'ops_native_capture_images'
     __table_args__ = (Index('ix_ops_native_capture_images_ready', 'available_at', 'lease_until'),)

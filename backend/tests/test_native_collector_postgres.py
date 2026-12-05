@@ -14,7 +14,9 @@ from sqlalchemy.orm import sessionmaker
 
 from app.security.scoped_tokens import Principal
 from app.selection.capture_image_queue import _claim
-from app.selection.models import Base, Candidate, CollectionWorker, Group, NativeCaptureImages, NativeCollectionJob
+from app.selection.attribute_backfill import enqueue, list_jobs
+from app.selection.models import (Base, Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill,
+                                  NativeCaptureImages, NativeCollectionJob)
 from app.selection.native_collector import sync
 from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
@@ -91,6 +93,54 @@ def test_ten_workers_claim_distinct_tasks_with_postgresql_locks():
         assert len(image_leases) == len(set(image_leases)) == 63
         with sessions() as session:
             assert session.query(NativeCaptureImages).filter_by(lease_id=None).count() == 1
+
+        backfill_group = str(uuid4())
+        backfill_candidates = [str(uuid4()) for _ in range(11)]
+        with sessions.begin() as session:
+            session.add(Group(id=backfill_group, name='backfill', name_key='backfill', purpose='custom', created_at=now))
+            session.flush()
+            for index, candidate in enumerate(backfill_candidates):
+                job_id, product_id = str(uuid4()), str(400000 + index)
+                session.add(Candidate(id=candidate, platform='douyin', product_id=product_id, group_id=backfill_group,
+                    category_path=[], source_status='pending', selected_at=now, updated_at=now))
+                session.flush()
+                session.add(NativeCollectionJob(id=job_id, candidate_id=candidate, task_id=uuid4().hex,
+                    state='completed', item_status='saved', created_at=now, updated_at=now))
+                session.flush()
+                payload = {'productId': product_id}
+                if index == 10:
+                    payload['attributes'] = []
+                session.add(CapturedProduct(candidate_id=candidate, submission_id=job_id, payload=payload,
+                    payload_sha256='a'*64, captured_at=now))
+        api = Principal(token_id=uuid4().hex, permissions=frozenset({'collection.read', 'collection.submit'}),
+                        groups=frozenset({backfill_group}))
+
+        def submit(_):
+            with sessions() as session:
+                barrier.wait(timeout=15)
+                items = enqueue(SelectionService(session), api, backfill_candidates[:10], browser_id=None, retry=False)['items']
+                return {item['taskId'] for item in items}
+
+        with sessions() as session:
+            missing = list_jobs(SelectionService(session), api, group_id=backfill_group, after=None, state='missing', limit=20)
+            assert {row['candidateId'] for row in missing['items']} == set(backfill_candidates[:10])
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            attempts = list(executor.map(submit, range(10)))
+        assert len(attempts[0]) == 10 and all(result == attempts[0] for result in attempts)
+
+        def claim_backfill(_):
+            principal = Principal(token_id=uuid4().hex, permissions=frozenset({'collection.worker'}),
+                                  groups=frozenset({backfill_group}))
+            body = NativeWorkerSync(browserId=uuid4().hex, instanceId=uuid4().hex, state='ready')
+            with sessions() as session:
+                barrier.wait(timeout=15)
+                return sync(SelectionService(session), principal, body)['task']['taskId']
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            claimed = list(executor.map(claim_backfill, range(10)))
+        assert set(claimed) == attempts[0]
+        with sessions() as session:
+            assert session.query(NativeAttributeBackfill).filter_by(state='running').count() == 10
     finally:
         engine.dispose()
         with admin.begin() as connection:
