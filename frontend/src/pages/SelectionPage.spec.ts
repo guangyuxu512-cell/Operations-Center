@@ -1,9 +1,14 @@
 import { mount, flushPromises } from '@vue/test-utils'
-import { NConfigProvider, NDatePicker, NMessageProvider, NModal, NPagination } from 'naive-ui'
+import { NConfigProvider, NDatePicker, NMessageProvider as NaiveMessageProvider, NModal, NPagination } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DataTable from '@/shared/components/DataTable.vue'
 import SelectionPage from './SelectionPage.vue'
+
+// Avoid message dismissal timers firing after the jsdom environment is closed.
+const NMessageProvider = defineComponent({
+  setup(_props, { slots }) { return () => h(NaiveMessageProvider, { duration: 0 }, slots) },
+})
 
 const calls = vi.hoisted(() => ({
   createGroup: vi.fn(),
