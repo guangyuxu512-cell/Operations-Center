@@ -9,6 +9,8 @@ from app.config import Settings, settings_from_environment
 from app.database import Database
 from app.security.api import router as token_router
 from app.selection.api import router as selection_router
+from app.selection.capture_images import CaptureImageStorage, router as capture_image_router
+from app.selection.capture_image_queue import run_forever as process_capture_images_forever
 from app.selection.worker_delivery import router as worker_delivery_router
 from app.selection.orchestrator import run_forever
 from app.selection.collector_sync import run_forever as sync_collection_forever
@@ -47,6 +49,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         local_schedule = None
         direct_reconcile = None
         reporting = None
+        image_queue = None
+        if bool(settings.capture_image_dir) != bool(settings.capture_image_base):
+            raise RuntimeError('采集图片存储与公开地址需要同时配置')
+        app.state.capture_image_storage = (
+            CaptureImageStorage(settings.capture_image_dir, settings.capture_image_base, local_schema=settings.local_schema,
+                                min_free_bytes=settings.capture_image_min_free_bytes)
+            if settings.capture_image_dir and settings.capture_image_base else None)
+        if settings.capture_image_processing_enabled and app.state.capture_image_storage is None:
+            raise RuntimeError('采集图片处理需要配置可用的持久存储')
         if settings.selection_enabled:
             if not settings.center_origin or not settings.center_token or not settings.public_origin:
                 raise RuntimeError('Worker 选品连接未配置')
@@ -63,6 +74,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             collection_sync = asyncio.create_task(sync_collection_forever(app), name='operations-collection-sync')
         if settings.reporting_enabled:
             reporting = asyncio.create_task(report_forever(app), name='operations-reporting')
+        if settings.capture_image_processing_enabled:
+            image_queue = asyncio.create_task(process_capture_images_forever(app.state.database, app.state.capture_image_storage),
+                                              name='operations-capture-images')
         try:
             yield
         finally:
@@ -90,11 +104,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 reporting.cancel()
                 with suppress(asyncio.CancelledError):
                     await reporting
+            if image_queue is not None:
+                image_queue.cancel()
+                with suppress(asyncio.CancelledError):
+                    await image_queue
             app.state.database.engine.dispose()
 
     app = FastAPI(title="运营中心", lifespan=lifespan)
     app.include_router(token_router)
     app.include_router(selection_router)
+    app.include_router(capture_image_router)
     app.include_router(sourcing_router)
     app.include_router(sourcing_lookup_router)
     app.include_router(sourcing_jobs_router)

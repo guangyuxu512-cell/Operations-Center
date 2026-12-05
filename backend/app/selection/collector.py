@@ -140,7 +140,8 @@ async def submit(service: SelectionService, principal: Principal, candidate_id: 
         raise DomainError(503, '采集服务尚未接入')
     if settings.native_collector_enabled:
         from app.selection.native_collector import submit as native_submit
-        return native_submit(service, principal, candidate_id, browser_id=browser_id, group_id=group_id, retry=retry)
+        return native_submit(service, principal, candidate_id, browser_id=browser_id, group_id=group_id, retry=retry,
+                             process_images=settings.capture_image_processing_enabled)
     if retry:
         raise DomainError(503, '当前采集模式不支持此重试方式')
     candidate = _authorized_candidate(service, principal, candidate_id)

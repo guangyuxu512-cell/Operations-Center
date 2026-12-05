@@ -10,7 +10,7 @@ import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
 import { imageRequestProps, renderProductImage } from '@/shared/components/product-image'
-import { collectionLabels } from '@/features/collection/status'
+import { activeCollectionStates, collectionLabels } from '@/features/collection/status'
 import SourcingPage from '@/features/sourcing/SourcingPage.vue'
 import StrategyDialog from './StrategyDialog.vue'
 
@@ -259,7 +259,7 @@ async function loadCandidates(silent = false) {
     }
     candidates.value = result.items
     const activeIds = new Set(result.items.filter(row => row.collection?.taskId
-      && ['queued', 'running'].includes(row.collection.state)).map(row => row.candidateId))
+      && activeCollectionStates.has(row.collection.state)).map(row => row.candidateId))
     collectionRefreshErrors.value = new Set([...collectionRefreshErrors.value].filter(id => activeIds.has(id)))
     total.value = result.total
   } catch (failure) {
@@ -481,7 +481,7 @@ async function showCollection(candidate: Candidate) {
 async function refreshCandidateCollections() {
   if (collectionPolling || !can('collection.read') || !capabilities.value.collector) return
   const active = candidates.value.filter(candidate => candidate.collection?.taskId
-    && ['queued', 'running'].includes(candidate.collection.state))
+    && activeCollectionStates.has(candidate.collection.state))
   if (!active.length) return
   const start = collectionCursor % active.length
   const batch = Array.from({ length: Math.min(active.length, 5) }, (_, index) => {

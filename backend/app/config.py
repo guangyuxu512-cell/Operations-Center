@@ -37,6 +37,10 @@ class Settings:
     collector_dispatch_token: str | None = field(default=None, repr=False)
     collector_enabled: bool = False
     native_collector_enabled: bool = False
+    capture_image_dir: Path | None = None
+    capture_image_base: str | None = None
+    capture_image_processing_enabled: bool = False
+    capture_image_min_free_bytes: int = 0
     product_library_origin: str | None = None
     product_library_token_file: Path | None = field(default=None, repr=False)
     product_library_write_token_file: Path | None = field(default=None, repr=False)
@@ -88,6 +92,10 @@ def settings_from_environment() -> Settings:
         collector_dispatch_token=os.environ.get("OPS_COLLECTOR_DISPATCH_TOKEN"),
         collector_enabled=os.environ.get("OPS_COLLECTOR_ENABLED") == "1",
         native_collector_enabled=os.environ.get("OPS_NATIVE_COLLECTOR_ENABLED") == "1",
+        capture_image_dir=Path(os.environ["OPS_CAPTURE_IMAGE_DIR"]) if os.environ.get("OPS_CAPTURE_IMAGE_DIR") else None,
+        capture_image_base=os.environ.get("OPS_CAPTURE_IMAGE_BASE"),
+        capture_image_processing_enabled=os.environ.get("OPS_CAPTURE_IMAGE_PROCESSING_ENABLED") == "1",
+        capture_image_min_free_bytes=int(os.environ.get("OPS_CAPTURE_IMAGE_MIN_FREE_BYTES", "0")),
         product_library_origin=os.environ.get("OPS_PRODUCT_LIBRARY_ORIGIN", "https://pdc.mysiyuai.top"),
         product_library_token_file=Path(os.environ.get("OPS_PRODUCT_LIBRARY_TOKEN_FILE", str(state / 'product-library-read.token'))),
         product_library_write_token_file=Path(os.environ.get('OPS_PRODUCT_LIBRARY_WRITE_TOKEN_FILE', str(state / 'product-library-write.token'))),

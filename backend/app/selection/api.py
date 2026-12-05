@@ -147,7 +147,7 @@ def sync_native_worker(body: NativeWorkerSync, request: Request, svc: Service,
     if not request.app.state.settings.collector_enabled or not request.app.state.settings.native_collector_enabled:
         raise DomainError(503, '运营中心采集尚未启用')
     from app.selection.native_collector import sync
-    return sync(svc, principal, body)
+    return sync(svc, principal, body, process_images=request.app.state.settings.capture_image_processing_enabled)
 
 
 @router.get('/candidates/{candidate_id}/capture')

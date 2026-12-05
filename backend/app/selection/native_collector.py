@@ -10,7 +10,9 @@ from sqlalchemy.exc import IntegrityError
 
 from app.security.scoped_tokens import Principal
 from app.selection.candidate_context import source_category_for_candidate
-from app.selection.models import Candidate, CapturedProduct, CollectionWorker, Group, NativeCollectionJob, NativeCollectionReceipt
+from app.selection.capture_images import image_slots
+from app.selection.models import (Candidate, CapturedProduct, CollectionWorker, Group, NativeCaptureImages,
+                                  NativeCollectionJob, NativeCollectionReceipt)
 from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
 
@@ -41,7 +43,7 @@ def _worker_allowed(principal: Principal):
 
 
 def submit(service: SelectionService, principal: Principal, candidate_id: str,
-           *, browser_id=None, group_id=None, retry=False):
+           *, browser_id=None, group_id=None, retry=False, process_images=False):
     candidate = service.candidate(principal, candidate_id)
     if not re.fullmatch(r'\d{5,30}', candidate.product_id):
         raise DomainError(422, '商品 ID 不符合采集要求')
@@ -54,6 +56,15 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
         if retry:
             if row.state != 'completed' or row.item_status not in ('failed', 'skipped'):
                 raise DomainError(409, '只有失败或跳过的采集任务可以重新采集')
+            images = session.get(NativeCaptureImages, row.task_id)
+            if images is not None:
+                if not process_images:
+                    raise DomainError(503, '采集图片处理暂不可用')
+                now = int(time.time())
+                images.available_at, images.attempts, images.lease_until, images.lease_id = now, 0, 0, None
+                mark_processing_images(row, now)
+                session.commit()
+                return read(row)
             if browser_id and session.get(CollectionWorker, browser_id) is None:
                 raise DomainError(404, '指定采集窗口不存在')
             row.task_id, row.state, row.item_status = uuid4().hex, 'queued', 'queued'
@@ -134,13 +145,42 @@ def _capture_payload(report, candidate):
     # Presets are deliberately labelled; they are not platform price or stock.
     for sku in product['skus']:
         sku.update({'price':'10.00', 'stock':999, 'priceSource':'preset'})
+    return product, capture_digest(product)
+
+
+def capture_digest(product):
     encoded = json.dumps(product, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     if len(encoded) > MAX_CAPTURE_BYTES:
         raise DomainError(413, '商品资料过大，请检查图片和规格数量')
-    return product, hashlib.sha256(encoded).hexdigest()
+    return hashlib.sha256(encoded).hexdigest()
 
 
-def _apply_report(service, principal, worker, report, now):
+def save_capture(session, candidate, job, payload, digest, now, *, original_digest=None):
+    from app.sourcing.sku_codes import assign_new_capture_codes
+    assign_new_capture_codes(session, candidate, payload, now)
+    session.add(CapturedProduct(candidate_id=candidate.id, submission_id=job.id,
+                                payload=payload, payload_sha256=digest, original_payload_sha256=original_digest,
+                                captured_at=now))
+
+
+def set_report_result(session, candidate, row, status, now, *, message=None, error_code=None):
+    row.item_status = status
+    row.state = 'running' if status == 'collecting' else 'completed'
+    row.message = message or ('已采集到运营中心' if status == 'saved' else None)
+    row.error_code = error_code or ('COLLECTION_FAILED' if status == 'failed' else None)
+    row.updated_at = now
+    if status in ('saved', 'failed'):
+        from app.reporting.events import item_result
+        item_result(session, candidate, 'collection.'+status, 'collection:'+row.task_id+':'+status,
+                    status='completed' if status == 'saved' else 'failed')
+
+
+def mark_processing_images(row, now):
+    row.state, row.item_status, row.updated_at = 'processing_images', 'processing_images', now
+    row.message, row.error_code = '图片等待处理', None
+
+
+def _apply_report(service, principal, worker, report, now, *, process_images):
     session = service.session
     receipt = session.get(NativeCollectionReceipt, report.task_id)
     if receipt is not None:
@@ -172,22 +212,15 @@ def _apply_report(service, principal, worker, report, now):
         if existing:
             if existing.submission_id != row.id or (existing.original_payload_sha256 or existing.payload_sha256) != digest:
                 raise DomainError(409, '该商品已有不同的采集资料')
+        elif process_images and next(image_slots(payload), None) is not None:
+            session.add(NativeCaptureImages(task_id=row.task_id, job_id=row.id, payload=payload, resolved={},
+                                           available_at=now, attempts=0, lease_until=0))
+            mark_processing_images(row, now)
         else:
-            from app.sourcing.sku_codes import assign_new_capture_codes
-            assign_new_capture_codes(session, candidate, payload, now)
-            session.add(CapturedProduct(candidate_id=candidate.id, submission_id=row.id,
-                                        payload=payload, payload_sha256=digest, captured_at=now))
-    row.item_status = report.status
-    row.state = 'running' if report.status == 'collecting' else 'completed'
-    row.message = _message(report.message) or ('已采集到运营中心' if report.status == 'saved' else None)
-    row.error_code = 'COLLECTION_FAILED' if report.status == 'failed' else None
-    row.updated_at = now
-    if report.status in ('saved', 'failed'):
-        from app.reporting.events import item_result
-        item_result(session, candidate, 'collection.saved' if report.status == 'saved' else 'collection.failed',
-                    'collection:'+row.task_id+':'+report.status,
-                    status='completed' if report.status == 'saved' else 'failed')
-    if row.state == 'completed':
+            save_capture(session, candidate, row, payload, digest, now)
+    if row.state != 'processing_images':
+        set_report_result(session, candidate, row, report.status, now, message=_message(report.message))
+    if report.status != 'collecting':
         session.add(NativeCollectionReceipt(task_id=row.task_id, candidate_id=candidate.id, job_id=row.id,
             browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))
 
@@ -216,7 +249,7 @@ def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: in
     return worker
 
 
-def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync):
+def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync, *, process_images=False):
     _worker_allowed(principal)
     session, now = service.session, int(time.time())
     group_id = str(body.group_id) if body.group_id else None
@@ -238,7 +271,7 @@ def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync
         worker.state, worker.group_id, worker.last_seen = body.state, group_id, now
     worker.reason = _message(body.reason)[:200]
     for report in body.reports:
-        _apply_report(service, principal, worker, report, now)
+        _apply_report(service, principal, worker, report, now, process_images=process_images)
     session.flush()
     row = session.execute(select(NativeCollectionJob, Candidate).join(Candidate, Candidate.id == NativeCollectionJob.candidate_id)
         .where(NativeCollectionJob.browser_id == worker.browser_id, NativeCollectionJob.state == 'running')
