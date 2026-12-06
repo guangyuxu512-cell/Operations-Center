@@ -134,8 +134,8 @@ def report_status(body: GroupStatus, svc: Service,
                 raise ValueError('missing time zone')
         except (KeyError, TypeError, ValueError):
             raise DomainError(409, '现有上报时间无法核对') from None
-        if occurred < prior_time:
-            raise DomainError(409, '已有较新的上报，请核对后重试')
+        if occurred <= prior_time:
+            raise DomainError(409, '已有同时间或更晚的上报，请核对后重试')
     sequence = state.state_sequence + 1
     progress = _progress_detail(body, state.receipt, occurred)
     payload = {'schemaVersion':'1.0', 'eventId':event_id, 'eventType':'group.status', 'source':SOURCE,

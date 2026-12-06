@@ -120,6 +120,8 @@ def test_delayed_status_keeps_original_time_and_does_not_replace_newer_state(tmp
         assert client.post(path, headers=admin, json=finished).status_code == 200
         delayed = {**stale, 'eventId': str(uuid4()), 'observedAt': '2026-12-07T00:08:00Z'}
         assert client.post(path, headers=admin, json=delayed).status_code == 409
+        tied = {**stale, 'eventId': str(uuid4()), 'observedAt': finished['observedAt']}
+        assert client.post(path, headers=admin, json=tied).status_code == 409
         assert client.post(path, headers=admin, json=stale).status_code == 200
         status = client.get(path, headers=admin, params={'groupId': group, 'actorId': 'ai-delayed'}).json()
         assert status['status'] == 'completed'
