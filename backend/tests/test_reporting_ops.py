@@ -93,6 +93,11 @@ def test_optional_progress_keeps_legacy_retry_and_tracks_only_real_changes(tmp_p
         with app.state.database.sessions() as session:
             details = session.get(ReportingOutbox, new_job['eventId']).payload['detail']
         assert 'progressAt' not in details and 'completedCount' not in details and 'activity' not in details
+        failed = {**old, 'eventId': str(uuid4()), 'actorId': 'ai-two', 'status': 'failed',
+                  'reasonCode': 'SOURCE_UNAVAILABLE'}
+        assert client.post(path, headers=admin, json=failed).status_code == 200
+        with app.state.database.sessions() as session:
+            assert session.get(ReportingOutbox, failed['eventId']).payload['detail']['reasonCode'] == 'SOURCE_UNAVAILABLE'
         assert client.post(path, headers=admin, json={**old, 'eventId': str(uuid4()), 'activity': '核对商品'}).status_code == 422
         assert client.post(path, headers=admin, json={**progress, 'eventId': str(uuid4()), 'completedCount': 11}).status_code == 422
         assert client.post(path, headers=admin, json={**progress, 'eventId': str(uuid4()), 'activity': 'password=secret'}).status_code == 422
