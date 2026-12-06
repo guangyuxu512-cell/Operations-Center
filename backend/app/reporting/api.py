@@ -76,8 +76,10 @@ def _progress_detail(body: GroupStatus, previous, now: datetime):
     prior = previous.get('detail', {})
     prior = prior if isinstance(prior, dict) and prior.get('workId') == body.work_id else {}
     detail = {'workId': body.work_id}
+    activity_changed = 'activity' in body.model_fields_set and body.activity != prior.get('activity')
     for field, alias in (('activity', 'activity'), ('completed_count', 'completedCount'), ('total_count', 'totalCount')):
-        value = getattr(body, field) if field in body.model_fields_set else prior.get(alias)
+        value = getattr(body, field) if field in body.model_fields_set else (
+            None if activity_changed and field in ('completed_count', 'total_count') else prior.get(alias))
         if value is not None:
             detail[alias] = value
     keys = ('activity', 'completedCount', 'totalCount')

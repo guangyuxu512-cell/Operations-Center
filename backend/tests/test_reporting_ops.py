@@ -88,6 +88,11 @@ def test_optional_progress_keeps_legacy_retry_and_tracks_only_real_changes(tmp_p
         with app.state.database.sessions() as session:
             current = session.get(ReportingOutbox, changed['eventId']).payload['detail']
         assert current['completedCount'] == 4 and current['progressAt'] > original['progressAt']
+        phase = {**heartbeat, 'eventId': str(uuid4()), 'activity': '转入商品库'}
+        assert client.post(path, headers=admin, json=phase).status_code == 200
+        with app.state.database.sessions() as session:
+            phase_detail = session.get(ReportingOutbox, phase['eventId']).payload['detail']
+        assert phase_detail['activity'] == '转入商品库' and 'completedCount' not in phase_detail
         new_job = {**heartbeat, 'eventId': str(uuid4()), 'workId': 'job-2'}
         assert client.post(path, headers=admin, json=new_job).status_code == 200
         with app.state.database.sessions() as session:
