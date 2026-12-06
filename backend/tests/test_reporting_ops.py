@@ -1,6 +1,6 @@
 import asyncio
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
 import httpx
@@ -9,6 +9,8 @@ from sqlalchemy import select
 
 from app.reporting.dispatcher import finish, reserve, send
 from app.reporting.models import ReportingOutbox
+from app.reporting.api import GroupStatus
+from app.reporting.events import digest
 from test_sourcing import candidate, setup_app
 
 
@@ -39,6 +41,102 @@ def test_group_status_is_explicit_scoped_ordered_and_idempotent(tmp_path):
             rows = session.scalars(select(ReportingOutbox).where(ReportingOutbox.ordering_key.is_not(None))).all()
             assert len(rows) == 3 and all(issued not in str(row.payload) for row in rows)
             assert all(row.payload['source'] == 'operations-center' for row in rows)
+
+
+def test_optional_progress_keeps_legacy_retry_and_tracks_only_real_changes(tmp_path, monkeypatch):
+    class FrozenClock(datetime):
+        clock = datetime(2026, 12, 7, tzinfo=UTC)
+        @classmethod
+        def now(cls, tz=None):
+            return cls.clock
+    monkeypatch.setattr('app.reporting.api.datetime', FrozenClock)
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        _, group = candidate(client, admin, legacy=False)
+        path = '/api/v1/ai-workflow/group-status'
+        old = {'eventId': str(uuid4()), 'groupId': group, 'actorId': 'ai-one', 'status': 'working'}
+        first = client.post(path, headers=admin, json=old)
+        assert first.status_code == 200
+        # This is the exact fingerprint emitted by the pre-upgrade schema.
+        legacy_dump = GroupStatus.model_validate(old).model_dump(mode='json', by_alias=True,
+            exclude={'work_id', 'activity', 'completed_count', 'total_count', 'reason_code', 'observed_at'})
+        with app.state.database.sessions() as session:
+            assert session.get(ReportingOutbox, old['eventId']).request_sha256 == digest(legacy_dump)
+        assert client.post(path, headers=admin, json=old).json() == first.json()
+
+        progress = {**old, 'eventId': str(uuid4()), 'workId': 'job-1', 'activity': '核对商品',
+                    'completedCount': 3, 'totalCount': 10, 'ttlSeconds': 180}
+        assert client.post(path, headers=admin, json=progress).status_code == 200
+        with app.state.database.sessions() as session:
+            original = session.get(ReportingOutbox, progress['eventId']).payload['detail']
+        assert original['workId'] == 'job-1' and original['activity'] == '核对商品'
+        assert original['completedCount'] == 3 and original['totalCount'] == 10
+        assert original['progressAt']
+
+        FrozenClock.clock += timedelta(seconds=60)
+        heartbeat = {**old, 'eventId': str(uuid4()), 'workId': 'job-1', 'ttlSeconds': 180}
+        assert client.post(path, headers=admin, json=heartbeat).status_code == 200
+        with app.state.database.sessions() as session:
+            repeated = session.get(ReportingOutbox, heartbeat['eventId']).payload['detail']
+        assert repeated['progressAt'] == original['progressAt']
+        assert repeated['completedCount'] == 3 and repeated['activity'] == '核对商品'
+        assert client.post(path, headers=admin, json=heartbeat).status_code == 200
+
+        FrozenClock.clock += timedelta(seconds=60)
+        changed = {**progress, 'eventId': str(uuid4()), 'completedCount': 4}
+        assert client.post(path, headers=admin, json=changed).status_code == 200
+        with app.state.database.sessions() as session:
+            current = session.get(ReportingOutbox, changed['eventId']).payload['detail']
+        assert current['completedCount'] == 4 and current['progressAt'] > original['progressAt']
+        phase = {**heartbeat, 'eventId': str(uuid4()), 'activity': '转入商品库'}
+        assert client.post(path, headers=admin, json=phase).status_code == 200
+        with app.state.database.sessions() as session:
+            phase_detail = session.get(ReportingOutbox, phase['eventId']).payload['detail']
+        assert phase_detail['activity'] == '转入商品库' and 'completedCount' not in phase_detail
+        new_job = {**heartbeat, 'eventId': str(uuid4()), 'workId': 'job-2'}
+        assert client.post(path, headers=admin, json=new_job).status_code == 200
+        with app.state.database.sessions() as session:
+            details = session.get(ReportingOutbox, new_job['eventId']).payload['detail']
+        assert 'progressAt' not in details and 'completedCount' not in details and 'activity' not in details
+        failed = {**old, 'eventId': str(uuid4()), 'actorId': 'ai-two', 'status': 'failed',
+                  'reasonCode': 'SOURCE_UNAVAILABLE'}
+        assert client.post(path, headers=admin, json=failed).status_code == 200
+        with app.state.database.sessions() as session:
+            assert session.get(ReportingOutbox, failed['eventId']).payload['detail']['reasonCode'] == 'SOURCE_UNAVAILABLE'
+        assert client.post(path, headers=admin, json={**old, 'eventId': str(uuid4()), 'activity': '核对商品'}).status_code == 422
+        assert client.post(path, headers=admin, json={**progress, 'eventId': str(uuid4()), 'completedCount': 11}).status_code == 422
+        assert client.post(path, headers=admin, json={**progress, 'eventId': str(uuid4()), 'activity': 'password=secret'}).status_code == 422
+
+
+def test_delayed_status_keeps_original_time_and_does_not_replace_newer_state(tmp_path, monkeypatch):
+    class FrozenClock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime(2026, 12, 7, 0, 10, tzinfo=UTC)
+    monkeypatch.setattr('app.reporting.api.datetime', FrozenClock)
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        _, group = candidate(client, admin, legacy=False)
+        path = '/api/v1/ai-workflow/group-status'
+        stale = {'eventId': str(uuid4()), 'groupId': group, 'actorId': 'ai-delayed', 'status': 'working',
+                 'ttlSeconds': 180, 'observedAt': '2026-12-07T00:05:00Z'}
+        result = client.post(path, headers=admin, json=stale)
+        assert result.status_code == 200
+        assert result.json()['occurredAt'].startswith('2026-12-07T00:05:00')
+        status = client.get(path, headers=admin, params={'groupId': group, 'actorId': 'ai-delayed'}).json()
+        assert status['leaseState'] == 'unconfirmed'
+        finished = {**stale, 'eventId': str(uuid4()), 'status': 'completed',
+                    'observedAt': '2026-12-07T00:09:30Z'}
+        assert client.post(path, headers=admin, json=finished).status_code == 200
+        delayed = {**stale, 'eventId': str(uuid4()), 'observedAt': '2026-12-07T00:08:00Z'}
+        assert client.post(path, headers=admin, json=delayed).status_code == 409
+        tied = {**stale, 'eventId': str(uuid4()), 'observedAt': finished['observedAt']}
+        assert client.post(path, headers=admin, json=tied).status_code == 409
+        assert client.post(path, headers=admin, json=stale).status_code == 200
+        status = client.get(path, headers=admin, params={'groupId': group, 'actorId': 'ai-delayed'}).json()
+        assert status['status'] == 'completed'
+        future = {**stale, 'eventId': str(uuid4()), 'observedAt': '2026-12-07T00:11:00Z'}
+        assert client.post(path, headers=admin, json=future).status_code == 422
 
 
 def test_report_retry_keeps_original_event_and_blocks_only_its_order(tmp_path):

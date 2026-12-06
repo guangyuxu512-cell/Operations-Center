@@ -2,6 +2,7 @@
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from threading import Barrier
 from uuid import uuid4
 
@@ -113,3 +114,30 @@ def test_concurrent_group_status_sequence_and_event_identity(tmp_path, sourcing_
         with ThreadPoolExecutor(max_workers=2) as pool:
             responses = list(pool.map(conflicting,['ai-a','ai-b']))
         assert sorted(x.status_code for x in responses) == [200,409]
+
+
+def test_concurrent_observed_status_never_replaces_newer_completion(tmp_path, sourcing_database_url):
+    token = secrets.token_urlsafe(40)
+    app = create_app(Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+                              admin_token=token, recovery_key=secrets.token_urlsafe(40)))
+    headers = {'Authorization':'Bearer '+token}
+    with TestClient(app) as client:
+        group = client.get('/api/v1/groups', headers=headers).json()['groups'][0]['groupId']
+        now = datetime.now(UTC)
+        path = '/api/v1/ai-workflow/group-status'
+        common = {'groupId': group, 'actorId': 'synthetic-ai', 'ttlSeconds': 180, 'workId': 'job-a'}
+        events = [
+            {**common, 'eventId': str(uuid4()), 'status': 'working',
+             'observedAt': (now - timedelta(seconds=10)).isoformat(), 'activity': '核对商品'},
+            {**common, 'eventId': str(uuid4()), 'status': 'completed',
+             'observedAt': (now - timedelta(seconds=5)).isoformat()},
+        ]
+        gate = Barrier(2)
+        def submit(payload):
+            gate.wait(timeout=30)
+            return client.post(path, headers=headers, json=payload).status_code
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            results = list(pool.map(submit, events))
+        assert results[1] == 200 and results[0] in (200, 409)
+        current = client.get(path, headers=headers, params={'groupId': group, 'actorId': 'synthetic-ai'}).json()
+        assert current['status'] == 'completed' and current['eventId'] == events[1]['eventId']
