@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query
-from pydantic import Field, StrictStr, field_validator
+from pydantic import AwareDatetime, Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.dialects.postgresql import insert as pg_insert
@@ -31,14 +31,62 @@ class GroupStatus(Input):
     actor_name: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=80, alias='actorName')]
     status: Literal['working','waiting','paused','idle','offline','unknown','completed','failed']
     ttl_seconds: int = Field(default=120, strict=True, ge=30, le=3600, alias='ttlSeconds')
+    work_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=128, alias='workId')]
+    activity: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=100)]
+    completed_count: int | None = Field(default=None, strict=True, ge=0, le=2147483647, alias='completedCount')
+    total_count: int | None = Field(default=None, strict=True, ge=0, le=2147483647, alias='totalCount')
+    reason_code: Annotated[StrictStr | None, Field(default=None, pattern=r'^[A-Za-z0-9._:-]{1,64}$', alias='reasonCode')]
+    observed_at: AwareDatetime | None = Field(default=None, alias='observedAt')
 
-    @field_validator('actor_id', 'actor_name')
+    @field_validator('actor_id', 'actor_name', 'work_id', 'activity')
     @classmethod
     def valid_actor(cls, value):
         if value is not None and (not value.strip() or _SENSITIVE.search(value) or _OPAQUE.search(value)
                 or any(ord(char) < 32 or ord(char) == 127 for char in value)):
             raise ValueError('AI 标识或名称无效')
         return value
+
+    @model_validator(mode='after')
+    def valid_progress(self):
+        if (self.activity is not None or self.completed_count is not None or self.total_count is not None) and not self.work_id:
+            raise ValueError('工作内容和进度需要工作编号')
+        if (self.completed_count is None) != (self.total_count is None):
+            raise ValueError('已处理数和总数必须同时提供')
+        if self.completed_count is not None and self.completed_count > self.total_count:
+            raise ValueError('已处理数不能超过总数')
+        return self
+
+
+def _request_digest(body: GroupStatus):
+    # Preserve the original fingerprint for old senders, including retries
+    # created before these optional fields existed.
+    value = body.model_dump(mode='json', by_alias=True)
+    for field, alias in (('work_id', 'workId'), ('activity', 'activity'),
+                         ('completed_count', 'completedCount'), ('total_count', 'totalCount'),
+                         ('reason_code', 'reasonCode'), ('observed_at', 'observedAt')):
+        if field not in body.model_fields_set:
+            value.pop(alias, None)
+    return digest(value)
+
+
+def _progress_detail(body: GroupStatus, previous, now: datetime):
+    if not body.work_id:
+        return {'reasonCode': body.reason_code} if body.reason_code is not None else {}
+    previous = previous if isinstance(previous, dict) else {}
+    prior = previous.get('detail', {})
+    prior = prior if isinstance(prior, dict) and prior.get('workId') == body.work_id else {}
+    detail = {'workId': body.work_id}
+    for field, alias in (('activity', 'activity'), ('completed_count', 'completedCount'), ('total_count', 'totalCount')):
+        value = getattr(body, field) if field in body.model_fields_set else prior.get(alias)
+        if value is not None:
+            detail[alias] = value
+    keys = ('activity', 'completedCount', 'totalCount')
+    if any(key in detail for key in keys):
+        changed = any(detail.get(key) != prior.get(key) for key in keys)
+        detail['progressAt'] = now.isoformat() if changed or not prior.get('progressAt') else prior['progressAt']
+    if body.reason_code is not None:
+        detail['reasonCode'] = body.reason_code
+    return detail
 
 
 def _receipt(row):
@@ -56,7 +104,7 @@ def report_status(body: GroupStatus, svc: Service,
     if not principal.has('group.read'):
         raise DomainError(403, '需要分组读取权限')
     group = svc.group(principal, str(body.group_id))
-    request_hash = digest(body.model_dump(mode='json', by_alias=True))
+    request_hash = _request_digest(body)
     event_id = str(body.event_id)
     prior = svc.session.get(ReportingOutbox, event_id)
     if prior is not None:
@@ -76,12 +124,25 @@ def report_status(body: GroupStatus, svc: Service,
             raise DomainError(409, '事件编号已用于其他状态')
         return _receipt(prior)
     now = datetime.now(UTC)
+    occurred = body.observed_at.astimezone(UTC) if body.observed_at is not None else now
+    if occurred > now + timedelta(seconds=30):
+        raise DomainError(422, '上报时间超过服务器时间，请核对设备时钟')
+    if body.observed_at is not None and isinstance(state.receipt, dict):
+        try:
+            prior_time = datetime.fromisoformat(state.receipt['occurredAt'])
+            if prior_time.tzinfo is None:
+                raise ValueError('missing time zone')
+        except (KeyError, TypeError, ValueError):
+            raise DomainError(409, '现有上报时间无法核对') from None
+        if occurred < prior_time:
+            raise DomainError(409, '已有较新的上报，请核对后重试')
     sequence = state.state_sequence + 1
+    progress = _progress_detail(body, state.receipt, occurred)
     payload = {'schemaVersion':'1.0', 'eventId':event_id, 'eventType':'group.status', 'source':SOURCE,
-        'occurredAt':now.isoformat(), 'subject':{'type':'group','id':group.id},
+        'occurredAt':occurred.isoformat(), 'subject':{'type':'group','id':group.id},
         'group':{'id':group.id,'name':group.name}, 'actor':{'id':body.actor_id,'name':body.actor_name},
         'status':body.status, 'detail':{'stateSequence':sequence,
-        'leaseUntil':(now+timedelta(seconds=body.ttl_seconds)).isoformat()}}
+        'leaseUntil':(occurred+timedelta(seconds=body.ttl_seconds)).isoformat(), **progress}}
     enqueue(svc.session, payload, request_sha256=request_hash,
             ordering_key=group.id+':'+body.actor_id, state_sequence=sequence)
     state.state_sequence, state.event_id, state.receipt = sequence, event_id, payload
