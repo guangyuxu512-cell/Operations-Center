@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from uuid import uuid4
 
 import httpx
-from sqlalchemy import exists, or_, select
+from sqlalchemy import delete, exists, or_, select
 from sqlalchemy.orm import aliased
 
 from app.reporting.models import ReportingOutbox
@@ -46,6 +46,17 @@ def finish(session, entry, error=None, now=None):
     row.lease_id = row.lease_until = None
     if error is None:
         row.state, row.delivered_at, row.last_error = 'sent', now, None
+        # Only these derived, transient system snapshots are compacted. Keep
+        # the acknowledged newest row as the durable sequence watermark.
+        if (row.ordering_key and row.ordering_key.startswith('system-activity:')
+                and row.state_sequence is not None and isinstance(row.payload, dict)
+                and row.payload.get('action') == 'system.activity'):
+            session.flush()
+            session.execute(delete(ReportingOutbox).where(
+                ReportingOutbox.ordering_key == row.ordering_key,
+                ReportingOutbox.state_sequence < row.state_sequence,
+                ReportingOutbox.state == 'sent',
+                ReportingOutbox.payload['action'].as_string() == 'system.activity'))
     else:
         row.attempts += 1
         row.last_error = error
@@ -104,11 +115,22 @@ async def send(client, settings, entry):
 
 async def run_forever(app):
     from app.reporting.group_snapshots import sample
+    from app.reporting.system_activity import sample as sample_system_activity
     next_snapshot = 0.0
+    next_activity = 0.0
     async with httpx.AsyncClient(timeout=4, verify=True, follow_redirects=False, trust_env=False,
                                  transport=getattr(app.state, 'reporting_transport', None)) as client:
         while True:
             try:
+                if time.monotonic() >= next_activity:
+                    next_activity = time.monotonic() + 45
+                    try:
+                        with app.state.database.sessions.begin() as session:
+                            sample_system_activity(session)
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as error:
+                        logger.warning('System activity snapshot unavailable (%s)', type(error).__name__)
                 if time.monotonic() >= next_snapshot:
                     next_snapshot = time.monotonic() + 60
                     try:
@@ -124,6 +146,10 @@ async def run_forever(app):
                     error = await send(client, app.state.settings, entry)
                     with app.state.database.sessions() as session:
                         finish(session, entry, error)
+                    if error is None and entry['payload'].get('action') == 'system.activity':
+                        # If a delayed snapshot just cleared, promptly sample
+                        # current work rather than waiting a full interval.
+                        next_activity = min(next_activity, time.monotonic() + 2)
                     continue
             except asyncio.CancelledError:
                 raise
