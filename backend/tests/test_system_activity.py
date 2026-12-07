@@ -11,8 +11,9 @@ from app.reporting.models import ReportingOutbox
 from app.reporting.dispatcher import finish
 from app.reporting.system_activity import ACTION, ORDER_PREFIX, collect, sample
 from app.rpa_queue.models import RpaTask
-from app.selection.models import (Base, Candidate, CapturedProduct, CollectionWorker, Group,
-                                  NativeAttributeBackfill, NativeCollectionJob, SelectionDispatch, SelectionRun)
+from app.selection.models import (Base, Candidate, CapturedProduct, CollectionSubmission, CollectionWorker, Group,
+                                  NativeAttributeBackfill, NativeCollectionJob, SelectionBasicRequest,
+                                  SelectionDispatch, SelectionRun)
 from app.sourcing.models import SourcingJob
 from test_sourcing_postgres import sourcing_database_url  # noqa: F401
 
@@ -146,6 +147,56 @@ def test_backfill_uses_the_claimed_group_and_a_paused_worker_is_not_working():
         groups = collect(session, NOW)
         assert groups[first.id]['counts']['attributes']['unknown'] == 1
         assert second.id not in groups
+
+
+def test_independent_basic_request_uses_parent_group_and_real_worker_lease():
+    factory = database()
+    with factory.begin() as session:
+        group, _, run = seed(session)
+        run.state, run.writeback_state = 'succeeded', 'disabled'
+        basic = SelectionBasicRequest(id=uid(), request_key=uid(), run_id=run.id, state='running',
+                                      created_at=NOW, updated_at=NOW)
+        session.add(basic)
+        session.flush()
+        dispatch = SelectionDispatch(id=uid(), run_id=run.id, basic_request_id=basic.id, device_id=uid(),
+            local_shop_id='local', platform_shop_id='shop-basic', operation='basic', request={},
+            state='pending', created_at=NOW, updated_at=NOW)
+        session.add(dispatch)
+        session.flush()
+        session.add(RpaTask(id=uid(), kind='selection', dispatch_id=dispatch.id, device_id=uid(),
+            local_shop_id='local', platform_shop_id='shop-basic', skill_id='selection', request={},
+            state='running', attempt=1, credential_hash='f' * 64, lease_until=NOW + 80,
+            created_at=NOW, updated_at=NOW))
+        session.flush()
+        current = collect(session, NOW)[group.id]
+        assert current['counts']['selection']['working'] == 1
+        assert current['active_until'] == NOW + 80
+        assert collect(session, NOW + 81)[group.id]['counts']['selection']['unknown'] == 1
+
+
+def test_legacy_collection_requires_a_fresh_relay_observation():
+    factory = database()
+    with factory.begin() as session:
+        group, candidate, run = seed(session)
+        run.state, run.writeback_state = 'succeeded', 'disabled'
+        other = Candidate(id=uid(), platform='douyin', product_id='67891', category_path=[],
+                          group_id=group.id, source_status='pending', selected_at=NOW, updated_at=NOW)
+        session.add(other)
+        session.flush()
+        session.add_all([
+            CollectionSubmission(id=uid(), candidate_id=candidate.id, collector_task_id=uuid4().hex,
+                state='running', item_status='collecting', relay_mode='legacy', relay_updated_at=NOW - 10,
+                created_at=NOW - 30, updated_at=NOW - 20),
+            CollectionSubmission(id=uid(), candidate_id=other.id, collector_task_id=uuid4().hex,
+                state='running', item_status='collecting', relay_mode='legacy', relay_updated_at=None,
+                created_at=NOW - 30, updated_at=NOW),
+        ])
+        session.flush()
+        current = collect(session, NOW)[group.id]
+        assert current['counts']['collection'] == {'working': 1, 'waiting': 0, 'unknown': 1}
+        assert current['active_until'] == NOW + 70
+        later = collect(session, NOW + 71)[group.id]
+        assert later['counts']['collection'] == {'working': 0, 'waiting': 0, 'unknown': 2}
 
 
 def test_thousands_of_queued_jobs_produce_one_snapshot_per_group():

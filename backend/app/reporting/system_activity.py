@@ -12,9 +12,9 @@ from sqlalchemy import and_, case, exists, func, literal, or_, select, union_all
 from app.reporting.events import SOURCE, enqueue, event_id
 from app.reporting.models import ReportingOutbox
 from app.rpa_queue.models import RpaTask
-from app.selection.models import (Candidate, CollectionWorker, NativeAttributeBackfill,
+from app.selection.models import (Candidate, CollectionSubmission, CollectionWorker, NativeAttributeBackfill,
                                   CapturedProduct, NativeCaptureImages, NativeCollectionJob,
-                                  SelectionDispatch, SelectionRun)
+                                  SelectionBasicRequest, SelectionDispatch, SelectionRun)
 from app.sourcing.models import SourcingJob
 
 
@@ -65,6 +65,22 @@ def collect(session, now):
         and_(writeback,
              SelectionRun.writeback_state.in_(('pending', 'running')))))
 
+    # Basic-info requests can continue after their parent selection run has
+    # finished, or exist without a parent. Never invent a group for the latter.
+    basic_live = select(func.max(RpaTask.lease_until)).join(SelectionDispatch,
+        and_(SelectionDispatch.id == RpaTask.dispatch_id, RpaTask.kind == 'selection')).where(
+        SelectionDispatch.basic_request_id == SelectionBasicRequest.id, RpaTask.state == 'running',
+        RpaTask.credential_hash.is_not(None), RpaTask.lease_until > now).scalar_subquery()
+    basic_pending = exists(select(RpaTask.id).join(SelectionDispatch,
+        and_(SelectionDispatch.id == RpaTask.dispatch_id, RpaTask.kind == 'selection')).where(
+        SelectionDispatch.basic_request_id == SelectionBasicRequest.id, RpaTask.state == 'pending'))
+    basics = select(SelectionRun.target_group_id, literal('selection'),
+        case((SelectionBasicRequest.state == 'queued', 'waiting'),
+             (basic_live.is_not(None), 'working'), (basic_pending, 'waiting'), else_='unknown'),
+        case((basic_live.is_not(None), basic_live), else_=0)).select_from(SelectionBasicRequest).outerjoin(
+        SelectionRun, SelectionRun.id == SelectionBasicRequest.run_id).where(
+        SelectionBasicRequest.state.in_(('queued', 'running')))
+
     collection_live = and_(NativeCollectionJob.state == 'running', CollectionWorker.state.in_(('ready', 'busy')),
         CollectionWorker.last_seen <= now, CollectionWorker.last_seen > now - OBSERVATION_SECONDS,
         NativeCollectionJob.updated_at <= now, NativeCollectionJob.updated_at > now - OBSERVATION_SECONDS)
@@ -80,6 +96,24 @@ def collect(session, now):
         CollectionWorker, CollectionWorker.browser_id == NativeCollectionJob.browser_id).outerjoin(
         NativeCaptureImages, NativeCaptureImages.task_id == NativeCollectionJob.task_id).where(
         NativeCollectionJob.state.in_(('queued', 'running', 'processing_images')))
+
+    # Older collector relays expose their own observation timestamp. Re-reading
+    # an unchanged relay response does not refresh the underlying evidence.
+    relay_fresh = and_(CollectionSubmission.collector_task_id.is_not(None),
+        CollectionSubmission.relay_updated_at <= now,
+        CollectionSubmission.relay_updated_at > now - OBSERVATION_SECONDS,
+        CollectionSubmission.updated_at <= now, CollectionSubmission.updated_at > now - OBSERVATION_SECONDS)
+    relay_working = and_(CollectionSubmission.state == 'running', relay_fresh,
+        CollectionSubmission.item_status.in_(('collecting', 'checking', 'creating', 'verifying')))
+    relay_deadline = case((CollectionSubmission.relay_updated_at < CollectionSubmission.updated_at,
+                           CollectionSubmission.relay_updated_at), else_=CollectionSubmission.updated_at) + OBSERVATION_SECONDS
+    relays = select(Candidate.group_id, literal('collection'),
+        case((relay_working, 'working'),
+             (and_(CollectionSubmission.state == 'queued', relay_fresh), 'waiting'), else_='unknown'),
+        case((relay_working, relay_deadline), else_=0)).select_from(
+        CollectionSubmission).join(
+        Candidate, Candidate.id == CollectionSubmission.candidate_id).where(
+        CollectionSubmission.state.in_(('submitting', 'queued', 'running')))
 
     backfill_live = and_(NativeAttributeBackfill.state == 'running', CollectionWorker.state.in_(('ready', 'busy')),
         CollectionWorker.last_seen <= now, CollectionWorker.last_seen > now - OBSERVATION_SECONDS,
@@ -109,7 +143,7 @@ def collect(session, now):
         CapturedProduct, CapturedProduct.candidate_id == SourcingJob.candidate_id).where(
         SourcingJob.state.in_(('queued', 'waiting', 'running')))
     for group_id, domain, observed, deadline in session.execute(
-            union_all(selection, collections, backfills, sourcing).execution_options(yield_per=500)):
+            union_all(selection, basics, collections, relays, backfills, sourcing).execution_options(yield_per=500)):
         if observed == 'working':
             _working(groups, group_id, domain, deadline)
         else:
