@@ -36,7 +36,11 @@ def seed(session):
                           group_id=group.id, source_status='pending', selected_at=NOW, updated_at=NOW)
     run = SelectionRun(id=uid(), submission_key=uid(), conditions={}, target_group_id=group.id,
                        state='running', writeback_state='pending', created_at=NOW, updated_at=NOW)
-    session.add_all([group, candidate, run])
+    # PostgreSQL enforces the group foreign key; no ORM relationship orders
+    # these independent objects for us.
+    session.add(group)
+    session.flush()
+    session.add_all([candidate, run])
     session.flush()
     return group, candidate, run
 
