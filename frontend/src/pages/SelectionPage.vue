@@ -54,10 +54,15 @@ const runningStrategies = ref(new Set<string>())
 const pendingSubmissions = new Map<string, { key: string; version: number }>()
 const removingCandidates = ref(false)
 let candidateRequest = 0
+let groupsRequest = 0
+let groupsRefreshing = false
+let groupsRefreshShowError = false
+let disposed = false
 let collectionPolling = false
 let collectionCursor = 0
 const collectionRefreshErrors = ref(new Set<string>())
 let runTimer: number | undefined
+let groupTimer: number | undefined
 
 const groupOptions = computed(() => [
   { label: '全部分组', value: '' },
@@ -241,9 +246,35 @@ const itemColumns: DataTableColumns<SelectionItem> = [
 ]
 
 async function loadGroups() {
+  const current = ++groupsRequest
   const result = await api.groups()
+  if (current !== groupsRequest) return
   groups.value = result.groups
-  if (groupId.value && !result.groups.some(group => group.groupId === groupId.value)) groupId.value = null
+  if (groupId.value && !result.groups.some(group => group.groupId === groupId.value)) {
+    groupId.value = null
+    selectedKeys.value = []
+    if (page.value !== 1) page.value = 1
+    else await loadCandidates()
+  }
+  if (strategyGroupId.value && !result.groups.some(group => group.groupId === strategyGroupId.value)) strategyGroupId.value = null
+}
+
+async function refreshGroups(showFailure = false) {
+  if (!can('group.read')) return
+  if (showFailure) groupsRefreshShowError = true
+  if (groupsRefreshing) return
+  groupsRefreshing = true
+  try { await loadGroups() }
+  catch (failure) {
+    if (groupsRefreshShowError && !disposed) message.error(failure instanceof Error ? failure.message : '分组刷新失败')
+  } finally {
+    groupsRefreshing = false
+    groupsRefreshShowError = false
+  }
+}
+
+function refreshGroupOptions(visible: boolean) {
+  if (visible) void refreshGroups(true)
 }
 
 async function loadCandidates(silent = false) {
@@ -389,6 +420,7 @@ function selectCandidateDate(value: string | [string, string] | null) {
 }
 
 const groupDialog = ref(false)
+function openGroupManager() { groupDialog.value = true; void refreshGroups(true) }
 async function createGroup(name: string) { await api.createGroup(name); await loadGroups() }
 async function renameGroup(id: string, name: string) { await api.renameGroup(id, name); await loadGroups() }
 async function deleteGroup(id: string) {
@@ -557,6 +589,7 @@ async function saveSchedule() {
 function openStrategy(strategy: Strategy | null) {
   editingStrategy.value = strategy
   void loadSelectionShops()
+  void refreshGroups()
   strategyDialog.value = true
 }
 async function runStrategy(strategy: Strategy) {
@@ -595,6 +628,7 @@ onMounted(async () => {
     permissions.value = new Set(info.items.filter(item => item.canGrant).map(item => item.id))
     await Promise.all([loadGroups(), loadCandidates(), api.capabilities().then(value => { capabilities.value = value })])
   } catch (failure) { error.value = failure instanceof Error ? failure.message : '加载失败' }
+  if (disposed) return
   runTimer = window.setInterval(() => {
     if (activeTab.value === 'candidates') void refreshCandidateCollections()
     if (activeTab.value === 'runs' && can('selection.read') && !runsLoading.value
@@ -602,8 +636,16 @@ onMounted(async () => {
     if (detailDialog.value && detail.value && (detail.value.state === 'queued' || detail.value.state === 'running'
         || detail.value.writebackState === 'pending' || detail.value.writebackState === 'running')) void refreshRunDetail(detail.value.runId)
   }, 5000)
+  groupTimer = window.setInterval(() => {
+    if (document.visibilityState !== 'hidden') void refreshGroups()
+  }, 30000)
 })
-onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
+onBeforeUnmount(() => {
+  disposed = true
+  groupsRequest++
+  if (runTimer) window.clearInterval(runTimer)
+  if (groupTimer) window.clearInterval(groupTimer)
+})
 </script>
 
 <template>
@@ -612,13 +654,14 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
     <template v-if="activeTab === 'candidates'">
       <section class="toolbar">
         <NSpace align="center">
-          <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select" @update:value="selectGroup" />
+          <NSelect :value="groupId ?? ''" :options="groupOptions" class="group-select"
+            @update:value="selectGroup" @update:show="refreshGroupOptions" />
           <span>榜单日期</span>
           <NDatePicker :formatted-value="rankingDate" value-format="yyyy-MM-dd" type="date" clearable
             placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
         </NSpace>
         <NSpace>
-          <NButton v-if="can('group.read')" @click="groupDialog = true">分组管理</NButton>
+          <NButton v-if="can('group.read')" @click="openGroupManager">分组管理</NButton>
           <NButton v-if="can('candidate.move')" :disabled="!selectedKeys.length"
             @click="targetGroup = null; moveDialog = true">移动分组</NButton>
           <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"
@@ -640,7 +683,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       </section>
     </template>
     <section v-else-if="activeTab === 'strategies'" class="results">
-      <div class="result-actions"><NSelect v-model:value="strategyGroupId" clearable :options="targetOptions" placeholder="全部分组" style="width: 180px" /><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
+      <div class="result-actions"><NSelect v-model:value="strategyGroupId" clearable :options="targetOptions" placeholder="全部分组" style="width: 180px" @update:show="refreshGroupOptions" /><NButton v-if="can('strategy.write')" type="primary" @click="openStrategy(null)">新建策略</NButton></div>
       <DataTable :columns="strategyColumns" :data="visibleStrategies" :loading="strategyLoading" :error="strategyError"
         viewport="fill" show-header-when-empty empty-description="暂无选品策略" @retry="loadStrategies" />
     </section>
@@ -657,7 +700,7 @@ onBeforeUnmount(() => { if (runTimer) window.clearInterval(runTimer) })
       :can-rename="can('group.update')" :can-delete="can('group.delete')"
       :create="createGroup" :rename="renameGroup" :remove="deleteGroup" />
     <NModal v-model:show="moveDialog" preset="dialog" title="移动分组">
-      <NSelect v-model:value="targetGroup" :options="targetOptions" placeholder="选择分组" />
+      <NSelect v-model:value="targetGroup" :options="targetOptions" placeholder="选择分组" @update:show="refreshGroupOptions" />
       <template #action>
         <NSpace><NButton @click="moveDialog = false">取消</NButton>
           <NButton type="primary" :loading="moving" @click="submitMove">确定</NButton></NSpace>
