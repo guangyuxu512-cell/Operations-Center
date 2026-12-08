@@ -1,5 +1,5 @@
 import { mount, flushPromises } from '@vue/test-utils'
-import { NConfigProvider, NDatePicker, NMessageProvider, NModal, NPagination } from 'naive-ui'
+import { NConfigProvider, NDatePicker, NMessageProvider, NModal, NPagination, NSelect } from 'naive-ui'
 import { defineComponent, h } from 'vue'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import DataTable from '@/shared/components/DataTable.vue'
@@ -236,6 +236,119 @@ it('快速切换日期时，较早的请求不能覆盖当前日期的结果', a
   expect(wrapper.text()).toContain('123456789')
   expect(wrapper.text()).not.toContain('999999999')
   wrapper.unmount()
+})
+
+it('打开分组筛选时显示其他地方新建的分组并保留当前筛选', async () => {
+  const original = { groupId: 'g1', name: '待找货源', purpose: 'sourcing', productCount: 1 }
+  const added = { groupId: 'g2', name: '去重代表品队列', purpose: 'custom', productCount: 3 }
+  calls.groups.mockResolvedValueOnce({ groups: [original] }).mockResolvedValue({ groups: [original, added] })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const select = wrapper.findComponent(NSelect)
+  select.vm.$emit('update:value', 'g1')
+  await flushPromises()
+  expect(select.props('value')).toBe('g1')
+  expect(select.props('options')?.map(option => option.label)).not.toContain(added.name)
+  select.vm.$emit('update:show', true)
+  await flushPromises()
+  expect(select.props('options')?.map(option => option.label)).toContain(added.name)
+  expect(select.props('value')).toBe('g1')
+  expect(calls.candidates).toHaveBeenLastCalledWith('g1', 0, 20, null)
+  wrapper.unmount()
+})
+
+it('分组刷新失败时保留现有筛选和分组', async () => {
+  const original = { groupId: 'g1', name: '待找货源', purpose: 'sourcing', productCount: 1 }
+  calls.groups.mockResolvedValueOnce({ groups: [original] }).mockRejectedValueOnce(new Error('网络暂不可用'))
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const select = wrapper.findComponent(NSelect)
+  select.vm.$emit('update:value', 'g1')
+  await flushPromises()
+  select.vm.$emit('update:show', true)
+  await flushPromises()
+  expect(select.props('value')).toBe('g1')
+  expect(select.props('options')?.map(option => option.label)).toContain(original.name)
+  expect(calls.candidates).toHaveBeenLastCalledWith('g1', 0, 20, null)
+  wrapper.unmount()
+})
+
+it('较早的刷新结果不会覆盖新建后的分组列表', async () => {
+  const original = { groupId: 'g1', name: '待找货源', purpose: 'sourcing', productCount: 1 }
+  const added = { groupId: 'g2', name: '去重代表品队列', purpose: 'custom', productCount: 3 }
+  let resolveOlder!: (value: { groups: typeof original[] }) => void
+  calls.groups.mockResolvedValueOnce({ groups: [original] })
+    .mockImplementationOnce(() => new Promise(resolve => { resolveOlder = resolve }))
+    .mockResolvedValue({ groups: [original, added] })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const select = wrapper.findComponent(NSelect)
+  select.vm.$emit('update:show', true)
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '分组管理')!.trigger('click')
+  await flushPromises()
+  const input = document.querySelector<HTMLInputElement>('input[placeholder="分组名称"]')!
+  input.value = added.name
+  input.dispatchEvent(new Event('input', { bubbles: true }))
+  await flushPromises()
+  Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '新增')!.click()
+  await flushPromises()
+  expect(select.props('options')?.map(option => option.label)).toContain(added.name)
+  resolveOlder({ groups: [original] })
+  await flushPromises()
+  expect(select.props('options')?.map(option => option.label)).toContain(added.name)
+  wrapper.unmount()
+})
+
+it('当前分组在其他地方删除后，自动切回全部并重新加载商品', async () => {
+  const original = { groupId: 'g1', name: '待找货源', purpose: 'sourcing', productCount: 1 }
+  calls.groups.mockResolvedValueOnce({ groups: [original] }).mockResolvedValue({ groups: [] })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  const select = wrapper.findComponent(NSelect)
+  select.vm.$emit('update:value', 'g1')
+  await flushPromises()
+  select.vm.$emit('update:show', true)
+  await flushPromises()
+  expect(select.props('value')).toBe('')
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, null)
+  wrapper.unmount()
+})
+
+it('定时刷新会发现外部新建的分组', async () => {
+  const original = { groupId: 'g1', name: '待找货源', purpose: 'sourcing', productCount: 1 }
+  const added = { groupId: 'g2', name: '去重代表品队列', purpose: 'custom', productCount: 3 }
+  calls.groups.mockResolvedValueOnce({ groups: [original] }).mockResolvedValue({ groups: [original, added] })
+  let refresh: (() => void) | undefined
+  const interval = vi.spyOn(window, 'setInterval').mockImplementation(((callback: TimerHandler, delay?: number) => {
+    if (delay === 30000 && typeof callback === 'function') refresh = callback as () => void
+    return 1
+  }) as typeof window.setInterval)
+  const visible = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(refresh).toBeDefined()
+  refresh!()
+  await flushPromises()
+  expect(wrapper.findComponent(NSelect).props('options')?.map(option => option.label)).toContain(added.name)
+  wrapper.unmount()
+  interval.mockRestore()
+  visible.mockRestore()
 })
 
 it('分组管理弹窗新增后保持打开便于继续管理', async () => {
