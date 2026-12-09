@@ -82,6 +82,9 @@ export interface ProductPricingSku {
   listingPrice: string | null
   supplierCost: string | null
   supplierGoodsCost?: string | null
+  shipping?: string | null
+  shippingEstimated?: boolean
+  pricingCorrectionStale?: boolean
   priceBasis: 'normal' | 'listing'
 }
 export interface ProductPricingPlan {

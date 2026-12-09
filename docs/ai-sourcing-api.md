@@ -115,7 +115,7 @@ AI 查看原商品和候选图片、标题及代发区间后，可以对多个�
 ### 商品优惠与 SKU 定价
 
 用 `GET /api/v1/candidates/{candidateId}/sourcing/pricing-plan` 一次读取商品折扣、全部阶段及各 SKU 的常规售价、上货价和货源成本。
-SKU 的 `supplierGoodsCost` 是货源单价乘份数，不含运费；`supplierCost` 仅在运费已知时返回含运费的成本。页面在运费未知但货款已知时显示明确标注“未计运费”的预估毛利；这不会把未知运费保存为零。
+SKU 的 `supplierGoodsCost` 是货源单价乘份数，不含运费；`supplierCost` 仅在运费已知或已单独填写预计退货运费时返回含运费的成本。`shipping` 是本次定价使用的运费，`shippingEstimated: true` 表示预计退货运费，并非确认的 1688 运费。页面在运费未知但货款已知时显示明确标注“未计运费”的预估毛利；这不会把未知运费保存为零。
 候选分组、`candidate.read` 和 `collection.read` 权限用于读取。写入还需要 `candidate.source`。
 先匹配要定价的 SKU，再提交商品共用的折扣和阶段。只需在 `skuPrices` 中列出本次要设置常规售价的规格。
 
@@ -137,7 +137,7 @@ Content-Type: application/json
 
 按单个原商品 SKU 调用 `GET /api/v1/candidates/{candidateId}/sourcing/skus/{skuId}/pricing-plan`，
 返回共用阶段下该规格的 `buyerPrice`、`grossProfit` 和 `grossMarginPercent`。
-参考毛利按新人到手价减去货源单价乘数量及已知运费估算。缺少货源价或运费时成本与毛利为 `null`。
+参考毛利按新人到手价乘 `0.92`，再减去货源单价乘数量及已知或预计退货运费；毛利先四舍五入到分，再除以新人到手价得到毛利率。缺少货源价或运费时该单 SKU 接口的成本与毛利为 `null`；页面会在货款已知时展示标注“未计运费”的预估值。
 平台执行以店铺商品为单位设置折扣和当前阶段新人礼金，规格编码用于查询价格与利润。历史单 SKU 写入接口继续支持单规格商品及多规格商品共用同一优惠的修改。
 
 转库完成后，使用 `GET /api/v1/sourcing/products/{productLibraryId}/skus/{merchantCode}/pricing`
@@ -148,6 +148,25 @@ Content-Type: application/json
 未经运营中心转库关联的商品可以继续在商品库使用；查不到运营中心方案时由 AI 跳过该定价环节。
 店铺商品 ID 和店铺 SKU ID 与商品库身份属于不同标识；现有上架回执没有店铺 SKU 对应明细，
 不得把 `productLibrarySkuId` 当成已验证的店铺 SKU ID。
+
+### 已转入商品的定价修正
+
+以下接口用于修正运营中心的既有定价和预计退货运费，不修改商品库价格、货源匹配或原转入回执：
+
+```http
+POST /api/v1/candidates/{candidateId}/sourcing/pricing-correction
+Content-Type: application/json
+
+{"captureVersion":"<采集版本>","expectedVersion":1,"requestId":"<本次请求UUID>",
+ "skus":[{"skuId":"<原商品SKU ID>","normalPrice":"23.64","shipping":"3.00",
+           "expectedGoodsCost":"11.50"}]}
+```
+
+需要候选所在分组的 `candidate.read`、`candidate.source` 和 `collection.read`。先读取上面的商品定价方案，使用返回的 `captureVersion`、`version` 和各 `skuId`；`expectedGoodsCost` 是独立审计的货款（实际单价乘本规格需要的份数），只用于核对，不会覆盖单价或数量。请先比较审计结果与返回的 `supplierGoodsCost`，不一致时停止该 SKU 并核对规格及份数，不要猜测。
+
+每个请求可以包含同一商品的一个或多个 SKU，所有 SKU 在同一事务中成功或失败。服务按已有折扣计算上货价，只在商品库对应商家编码唯一、商品库现价等于上货价加 1 元，且核验期间商品库版本未变化时写入；转入中、编码/金额不一致、货款不一致或旧版本返回 409，商品库不可用返回 503。服务只读商品库，不发送改价请求。此校验反映请求当时的商品库状态；批量修正期间不要并行改动相同商品的商品库价格，完成后再次回读。
+
+`shipping` 是本次定价的预计退货运费，会以 `shippingEstimated: true` 显示，不覆盖原始 `SourceMatch.shipping` 或改写转入快照。生效的 `normalPrice` 和运费保存在独立的定价修正记录中；旧方案原值和原转入草稿保留为回执及回退证据，定价接口优先返回已核验的修正值。旧版不显示修正值；如旧版随后修改了原定价方案，新版会标记 `pricingCorrectionStale: true` 并要求重新核对，不继续显示过期结果。阶段礼金和折扣不会被此接口修改。成功返回最新定价方案、`correctionRequestId`、`productLibraryVersion` 和 `replayed`。请求超时后原样重发相同 `requestId` 与完整请求体；不能用同一 `requestId` 提交不同内容。每件商品成功后重新读取版本再处理下一次修改。
 
 `GET /api/v1/candidates/{candidateId}/sourcing/ai-draft` 和
 `GET /api/v1/candidates/{candidateId}/sourcing` 读取同一套链接与对应关系。

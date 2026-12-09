@@ -15,7 +15,7 @@ from app.sourcing.ai_draft import DraftInput, SalePriceInput, read as read_ai_dr
 from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
 from app.sourcing.models import SourceMatch, SourceOffer
-from app.sourcing import pricing, product_pricing
+from app.sourcing import pricing, pricing_correction, product_pricing
 from app.sourcing.product_library import image as product_image
 from app.sourcing.supplier_images import supplier_sku_images
 from app.sourcing.sku_delete import DeleteSkus, delete_skus
@@ -54,6 +54,14 @@ def get_product_pricing_plan(candidate_id: UUID, response: Response, svc: Servic
 @router.put('/pricing-plan')
 def put_product_pricing_plan(candidate_id: UUID, body: product_pricing.ProductPricingInput, svc: Service, principal: Writer):
     return product_pricing.save(svc, principal, str(candidate_id), body)
+
+
+@router.post('/pricing-correction')
+async def correct_transferred_pricing(candidate_id: UUID, body: pricing_correction.CorrectionInput,
+                                      request: Request, svc: Service, principal: Writer):
+    return await run_in_threadpool(lambda: asyncio.run(pricing_correction.correct(
+        svc, principal, str(candidate_id), body, request.app.state.settings,
+        getattr(request.app.state, 'product_library_transport', None))))
 
 
 @router.put('/skus/{sku_id}/pricing-plan')

@@ -70,7 +70,7 @@ def test_pricing_lifecycle_and_product_id_lookup(tmp_path):
         assert plan['merchantCode'] == code
         assert (plan['normalPrice'], plan['listingPrice'], plan['supplierCost']) == ('20.00','40.00','10.00')
         assert [(x['buyerPrice'],x['grossProfit'],x['grossMarginPercent']) for x in plan['stages']] == [
-            ('10.00','0.00','0.00'), ('15.00','5.00','33.33')]
+            ('10.00','-0.80','-8.00'), ('15.00','3.80','25.33')]
         assert client.put(url, headers=admin, json=body).status_code == 409
         assert client.patch(base+'/skus/white/sale-price', headers=admin,
                             json={'captureVersion':'a'*64, 'salePrice':'30.00'}).status_code == 409
@@ -115,7 +115,7 @@ def test_price_validation_permissions_and_unknown_shipping(tmp_path):
             selected.shipping = Decimal('3.50')
         with_shipping = client.get(url, headers=admin).json()
         assert with_shipping['supplierCost'] == '23.50'
-        assert (with_shipping['stages'][1]['buyerPrice'], with_shipping['stages'][1]['grossProfit']) == ('15.00', '-8.50')
+        assert (with_shipping['stages'][1]['buyerPrice'], with_shipping['stages'][1]['grossProfit']) == ('15.00', '-9.70')
         with app.state.database.sessions.begin() as session:
             selected = session.query(SourceMatch).filter_by(selected=True).one()
             selected.shipping = None

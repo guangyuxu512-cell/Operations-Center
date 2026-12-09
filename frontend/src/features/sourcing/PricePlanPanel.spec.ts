@@ -43,10 +43,10 @@ it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async
   expect(visibleStages.map(input => input.element.value)).toEqual(['前期', '后期'])
   expect(wrapper.find('.pricing-plan .n-select').exists()).toBe(false)
   const [white, black] = wrapper.findAll('.profit-table tbody tr')
-  for (const row of [white, black]) expect(row.findAll('td')[4].text()).toBe('前期后期')
-  expect(white.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['¥0.00', '¥5.00'])
-  expect(black.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['-¥1.00', '¥4.00'])
-  expect(wrapper.text()).toContain('1 个 SKU 有阶段毛利为负')
+  for (const row of [white, black]) expect(row.findAll('td')[5].text()).toBe('前期后期')
+  expect(white.findAll('td')[7].findAll('.profit-line').map(line => line.text())).toEqual(['-¥0.80', '¥3.80'])
+  expect(black.findAll('td')[7].findAll('.profit-line').map(line => line.text())).toEqual(['-¥2.12', '¥2.48'])
+  expect(wrapper.text()).toContain('2 个 SKU 有阶段毛利为负')
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   expect(calls.savePricing).toHaveBeenCalledWith('c1', {
@@ -64,10 +64,10 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
     await wrapper.findAll('button').find(button => button.text() === '添加阶段')!.trigger('click')
   }
   expect(wrapper.findAll('.stage-grid .stage-card')).toHaveLength(6)
-  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[4].findAll('.profit-line')).toHaveLength(6)
+  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[5].findAll('.profit-line')).toHaveLength(6)
   await wrapper.get('button[aria-label="删除阶段 2"]').trigger('click')
   expect(wrapper.findAll('.stage-grid .stage-card')).toHaveLength(5)
-  expect(wrapper.findAll('.profit-table tbody tr')[1].findAll('td')[4].text()).not.toContain('后期')
+  expect(wrapper.findAll('.profit-table tbody tr')[1].findAll('td')[5].text()).not.toContain('后期')
   const gift = wrapper.findAllComponents(NInputNumber)
     .find(input => input.props('inputProps')?.['aria-label'] === '阶段 5 新人礼金')
   gift!.vm.$emit('update:value', 3)
@@ -76,7 +76,7 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
   normal!.vm.$emit('update:value', 30)
   await flushPromises()
   expect(wrapper.text()).toContain('¥60.00')
-  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[6].findAll('.profit-line').at(-1)?.text()).toBe('¥17.00')
+  expect(wrapper.findAll('.profit-table tbody tr')[0].findAll('td')[7].findAll('.profit-line').at(-1)?.text()).toBe('¥14.84')
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   expect(calls.savePricing).toHaveBeenCalledWith('c1', expect.objectContaining({
@@ -101,22 +101,22 @@ it('运费未知时预估利润标注未计运费，运费确认后显示含运�
   await flushPromises()
   let row = wrapper.find('.profit-table tbody tr')
   expect(row.findAll('td')[1].text()).toBe('¥10.00（未计运费）')
-  expect(row.findAll('td')[6].findAll('.profit-line').map(line => line.text()))
-    .toEqual(['¥0.00（未计运费）', '¥5.00（未计运费）'])
   expect(row.findAll('td')[7].findAll('.profit-line').map(line => line.text()))
-    .toEqual(['0.00%（未计运费）', '33.33%（未计运费）'])
+    .toEqual(['-¥0.80（未计运费）', '¥3.80（未计运费）'])
+  expect(row.findAll('td')[8].findAll('.profit-line').map(line => line.text()))
+    .toEqual(['-8.00%（未计运费）', '25.33%（未计运费）'])
   const normal = wrapper.findAllComponents(NInputNumber)
     .find(input => input.props('inputProps')?.['aria-label'] === '白色常规售价')
   normal!.vm.$emit('update:value', 30)
   await flushPromises()
-  expect(wrapper.find('.profit-table tbody tr').findAll('td')[6].findAll('.profit-line')[0].text())
-    .toBe('¥10.00（未计运费）')
+  expect(wrapper.find('.profit-table tbody tr').findAll('td')[7].findAll('.profit-line')[0].text())
+    .toBe('¥8.40（未计运费）')
 
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   row = wrapper.find('.profit-table tbody tr')
   expect(row.findAll('td')[1].text()).toBe('¥12.00（含运费）')
-  expect(row.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['¥8.00', '¥13.00'])
+  expect(row.findAll('td')[7].findAll('.profit-line').map(line => line.text())).toEqual(['¥6.40', '¥11.00'])
   wrapper.unmount()
 })
 
@@ -128,8 +128,39 @@ it('没有新人礼金时按常规售价预估，货款也未知时保持空白'
   const wrapper = mountPlan()
   await flushPromises()
   const [known, unknown] = wrapper.findAll('.profit-table tbody tr')
-  expect(known.findAll('td')[6].text()).toBe('¥10.00（未计运费）')
-  expect(unknown.findAll('td')[6].text()).toBe('—')
+  expect(known.findAll('td')[7].text()).toBe('¥8.40（未计运费）')
+  expect(unknown.findAll('td')[7].text()).toBe('—')
+  wrapper.unmount()
+})
+
+it('已修正 SKU 显示预估退货运费并扣除平台费', async () => {
+  calls.pricing.mockResolvedValue({ ...structuredClone(plan), transferred:true,
+    stages:[{ id:'s1', name:'阶段一', gift:'6.00' }, { id:'s2', name:'阶段二', gift:'4.00' },
+      { id:'s3', name:'阶段三', gift:'2.00' }],
+    skus:[{ ...plan.skus[0], priceBasis:'listing', normalPrice:'23.64', listingPrice:'47.28',
+      supplierGoodsCost:'11.50', supplierCost:'14.50', shipping:'3.00', shippingEstimated:true }] })
+  const wrapper = mountPlan()
+  await flushPromises()
+  const cells = wrapper.find('.profit-table tbody tr').findAll('td')
+  expect(cells[1].text()).toBe('¥14.50（含预估退货运费）')
+  expect(cells[2].text()).toBe('¥3.00（预估）')
+  expect(cells[3].text()).toBe('¥23.64')
+  expect(cells[4].text()).toBe('¥47.28')
+  expect(cells[6].findAll('.profit-line').map(line => line.text())).toEqual(['¥17.64', '¥19.64', '¥21.64'])
+  expect(cells[7].findAll('.profit-line').map(line => line.text())).toEqual(['¥1.73', '¥3.57', '¥5.41'])
+  expect(cells[8].findAll('.profit-line').map(line => line.text())).toEqual(['9.81%', '18.18%', '25.00%'])
+  expect(wrapper.text()).toContain('已扣 8% 平台费')
+  wrapper.unmount()
+})
+
+it('回滚后的旧版编辑使修正过期时提示重新核对', async () => {
+  calls.pricing.mockResolvedValue({ ...structuredClone(plan), transferred:true,
+    skus:[{ ...plan.skus[0], matched:false, normalPrice:null, listingPrice:null, supplierCost:null,
+      pricingCorrectionStale:true }] })
+  const wrapper = mountPlan()
+  await flushPromises()
+  expect(wrapper.text()).toContain('部分 SKU 的定价修正已过期')
+  expect(wrapper.find('.profit-table tbody tr').findAll('td')[4].text()).toBe('—')
   wrapper.unmount()
 })
 
