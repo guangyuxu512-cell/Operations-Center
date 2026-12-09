@@ -101,9 +101,11 @@ def read(svc, principal, candidate_id):
         if normal is None and listing is not None and promo.discount:
             normal = normal_price_for_listing(listing, promo.discount)
         selected = context.matches.get(sku_id)
-        cost, goods_cost = selected_cost(selected), selected_goods_cost(selected)
+        matched = context.matched(sku_id)
+        cost = selected_cost(selected)
+        goods_cost = selected_goods_cost(selected) if matched else None
         skus.append({'skuId':sku_id, 'name':sku.get('name') or sku_id, 'merchantCode':sku.get('merchantCode'),
-            'matched':context.matched(sku_id), 'normalPrice':_amount(normal) if normal is not None else None,
+            'matched':matched, 'normalPrice':_amount(normal) if normal is not None else None,
             'listingPrice':_amount(listing) if listing is not None else None, 'supplierCost':_amount(cost) if cost is not None else None,
             'supplierGoodsCost':_amount(goods_cost) if goods_cost is not None else None,
             'priceBasis':'listing' if context.transfer or plan is None else 'normal'})

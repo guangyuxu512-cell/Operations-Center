@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
-from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourceMatch, SourcingJob
+from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourceMatch, SourcingDraft, SourcingJob
 from test_sourcing import candidate, setup_app
 from test_sourcing_pricing import prepared
 
@@ -142,6 +142,16 @@ def test_product_pricing_exposes_goods_cost_without_treating_unknown_shipping_as
             white = session.scalar(select(SourceMatch).where(SourceMatch.candidate_id == candidate_id,
                 SourceMatch.sku_id == 'white', SourceMatch.selected.is_(True)))
             white.unit_price = Decimal('10')
+            draft = session.get(SourcingDraft, candidate_id)
+            original_payload = draft.payload
+            draft.payload = {**original_payload, 'skus':[row for row in original_payload['skus'] if row['skuId'] != 'white']}
+        white = next(row for row in client.get(pricing, headers=admin).json()['skus'] if row['skuId'] == 'white')
+        assert not white['matched'] and white['supplierGoodsCost'] is None
+
+        with app.state.database.sessions.begin() as session:
+            session.get(SourcingDraft, candidate_id).payload = original_payload
+            white = session.scalar(select(SourceMatch).where(SourceMatch.candidate_id == candidate_id,
+                SourceMatch.sku_id == 'white', SourceMatch.selected.is_(True)))
             white.ai_info = {**white.ai_info, 'captureVersion':'b' * 64}
         white = next(row for row in client.get(pricing, headers=admin).json()['skus'] if row['skuId'] == 'white')
         assert white['supplierGoodsCost'] is None and white['supplierCost'] is None
