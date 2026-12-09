@@ -81,6 +81,7 @@ export interface ProductPricingSku {
   normalPrice: string | null
   listingPrice: string | null
   supplierCost: string | null
+  supplierGoodsCost?: string | null
   priceBasis: 'normal' | 'listing'
 }
 export interface ProductPricingPlan {

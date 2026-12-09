@@ -115,6 +115,7 @@ AI 查看原商品和候选图片、标题及代发区间后，可以对多个�
 ### 商品优惠与 SKU 定价
 
 用 `GET /api/v1/candidates/{candidateId}/sourcing/pricing-plan` 一次读取商品折扣、全部阶段及各 SKU 的常规售价、上货价和货源成本。
+SKU 的 `supplierGoodsCost` 是货源单价乘份数，不含运费；`supplierCost` 仅在运费已知时返回含运费的成本。页面在运费未知但货款已知时显示明确标注“未计运费”的预估毛利；这不会把未知运费保存为零。
 候选分组、`candidate.read` 和 `collection.read` 权限用于读取。写入还需要 `candidate.source`。
 先匹配要定价的 SKU，再提交商品共用的折扣和阶段。只需在 `skuPrices` 中列出本次要设置常规售价的规格。
 

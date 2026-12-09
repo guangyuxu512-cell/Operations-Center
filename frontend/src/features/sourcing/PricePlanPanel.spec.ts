@@ -92,6 +92,47 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
   wrapper.unmount()
 })
 
+it('运费未知时预估利润标注未计运费，运费确认后显示含运费结果', async () => {
+  const sku = { ...plan.skus[0], supplierCost: null, supplierGoodsCost: '10.00' }
+  calls.pricing.mockResolvedValue({ ...structuredClone(plan), skus: [sku] })
+  calls.savePricing.mockResolvedValue({ ...structuredClone(plan), version: 3,
+    skus: [{ ...sku, normalPrice: '30.00', listingPrice: '60.00', supplierCost: '12.00' }] })
+  const wrapper = mountPlan()
+  await flushPromises()
+  let row = wrapper.find('.profit-table tbody tr')
+  expect(row.findAll('td')[1].text()).toBe('¥10.00（未计运费）')
+  expect(row.findAll('td')[6].findAll('.profit-line').map(line => line.text()))
+    .toEqual(['¥0.00（未计运费）', '¥5.00（未计运费）'])
+  expect(row.findAll('td')[7].findAll('.profit-line').map(line => line.text()))
+    .toEqual(['0.00%（未计运费）', '33.33%（未计运费）'])
+  const normal = wrapper.findAllComponents(NInputNumber)
+    .find(input => input.props('inputProps')?.['aria-label'] === '白色常规售价')
+  normal!.vm.$emit('update:value', 30)
+  await flushPromises()
+  expect(wrapper.find('.profit-table tbody tr').findAll('td')[6].findAll('.profit-line')[0].text())
+    .toBe('¥10.00（未计运费）')
+
+  await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
+  await flushPromises()
+  row = wrapper.find('.profit-table tbody tr')
+  expect(row.findAll('td')[1].text()).toBe('¥12.00（含运费）')
+  expect(row.findAll('td')[6].findAll('.profit-line').map(line => line.text())).toEqual(['¥8.00', '¥13.00'])
+  wrapper.unmount()
+})
+
+it('没有新人礼金时按常规售价预估，货款也未知时保持空白', async () => {
+  calls.pricing.mockResolvedValue({ ...structuredClone(plan), stages: [], skus: [
+    { ...plan.skus[0], supplierCost: null, supplierGoodsCost: '10.00' },
+    { ...plan.skus[1], supplierCost: null, supplierGoodsCost: null },
+  ] })
+  const wrapper = mountPlan()
+  await flushPromises()
+  const [known, unknown] = wrapper.findAll('.profit-table tbody tr')
+  expect(known.findAll('td')[6].text()).toBe('¥10.00（未计运费）')
+  expect(unknown.findAll('td')[6].text()).toBe('—')
+  wrapper.unmount()
+})
+
 it('已转入商品保留上货价，按新折扣预览常规售价，未知成本显示待确认', async () => {
   calls.pricing.mockResolvedValue({ ...plan, transferred: true,
     skus: [{ ...plan.skus[0], priceBasis: 'listing', supplierCost: null }] })

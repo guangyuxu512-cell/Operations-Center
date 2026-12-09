@@ -12,6 +12,7 @@ type StageProfit = Pick<Stage, 'id' | 'name'> & {
   buyer: number | null
   gross: number | null
   rate: number | null
+  estimated: boolean
 }
 type PricingRow = ProductPricingSku & { profits: StageProfit[] }
 const props = defineProps<{ candidateId: string; writable: boolean }>()
@@ -40,19 +41,21 @@ function listingCents(row: ProductPricingSku) {
   const normal = normalCents(row), rate = cents(discount.value)
   return normal != null && rate && rate > 0 ? Math.round(normal * 1000 / rate) : null
 }
-function stageProfit(normal: number | null, cost: number | null, gift: number | null) {
-  if (normal == null || gift == null || gift > normal) return { buyer: null, gross: null, rate: null }
+function stageProfit(normal: number | null, cost: number | null, goodsCost: number | null, gift: number | null) {
+  if (normal == null || gift == null || gift > normal) return { buyer: null, gross: null, rate: null, estimated: false }
   const buyer = normal - gift
-  const gross = cost == null ? null : buyer - cost
-  return { buyer, gross, rate: gross == null || buyer <= 0 ? null : gross * 100 / buyer }
+  const estimated = cost == null && goodsCost != null
+  const knownCost = cost ?? goodsCost
+  const gross = knownCost == null ? null : buyer - knownCost
+  return { buyer, gross, rate: gross == null || buyer <= 0 ? null : gross * 100 / buyer, estimated }
 }
 const money = (value: number | null) => amount(value == null ? null : value / 100)
 const pricingRows = computed<PricingRow[]>(() => {
   const visibleStages = stages.value.length ? stages.value : [{ id: 'regular', name: '无新人礼金', gift: 0 }]
   return (plan.value?.skus ?? []).map(row => {
-    const normal = normalCents(row), cost = cents(row.supplierCost)
+    const normal = normalCents(row), cost = cents(row.supplierCost), goodsCost = cents(row.supplierGoodsCost ?? null)
     return { ...row, profits: visibleStages.map(stage => ({
-      id: stage.id, name: stage.name || '未命名阶段', ...stageProfit(normal, cost, cents(stage.gift)),
+      id: stage.id, name: stage.name || '未命名阶段', ...stageProfit(normal, cost, goodsCost, cents(stage.gift)),
     })) }
   })
 })
@@ -69,8 +72,10 @@ function profitLines(row: PricingRow, text: (profit: StageProfit) => string, isL
 const columns: DataTableColumns<PricingRow> = [
   { title: '商品 SKU', key: 'skuId', width: 176, render: row =>
     h(NSpace, { vertical: true, size: 2 }, { default: () => [row.name, h(SkuCode, { code: row.merchantCode, compact: true })] }) },
-  { title: '成本（含运费）', key: 'supplierCost', width: 114, align: 'right',
-    render: row => row.supplierCost == null ? '待确认' : money(cents(row.supplierCost)) },
+  { title: '参考成本', key: 'supplierCost', width: 150, align: 'right', render: row => {
+    if (row.supplierCost != null) return `${money(cents(row.supplierCost))}（含运费）`
+    return row.supplierGoodsCost == null ? '待确认' : `${money(cents(row.supplierGoodsCost))}（未计运费）`
+  } },
   { title: '常规售价', key: 'normalPrice', width: 118, align: 'right', render: row => {
     const normal = normalCents(row)
     if (!canEdit.value || plan.value?.transferred || !row.matched) return money(normal)
@@ -83,10 +88,10 @@ const columns: DataTableColumns<PricingRow> = [
   { title: '上货价', key: 'listingPrice', width: 100, align: 'right', render: row => money(listingCents(row)) },
   { title: '阶段', key: 'stage', width: 128, render: row => profitLines(row, p => p.name) },
   { title: '新人到手价', key: 'buyer', width: 104, align: 'right', render: row => profitLines(row, p => money(p.buyer)) },
-  { title: '参考毛利', key: 'gross', width: 94, align: 'right',
-    render: row => profitLines(row, p => money(p.gross), p => (p.gross ?? 0) < 0) },
-  { title: '毛利率', key: 'rate', width: 90, align: 'right',
-    render: row => profitLines(row, p => p.rate == null ? '—' : `${p.rate.toFixed(2)}%`, p => (p.rate ?? 0) < 0) },
+  { title: '参考毛利', key: 'gross', width: 160, align: 'right',
+    render: row => profitLines(row, p => `${money(p.gross)}${p.estimated ? '（未计运费）' : ''}`, p => (p.gross ?? 0) < 0) },
+  { title: '毛利率', key: 'rate', width: 154, align: 'right',
+    render: row => profitLines(row, p => p.rate == null ? '—' : `${p.rate.toFixed(2)}%${p.estimated ? '（未计运费）' : ''}`, p => (p.rate ?? 0) < 0) },
 ]
 const profitWidth = columns.reduce((width, column) => width + Number(column.width), 0)
 
