@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
-from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourcingJob
+from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourceMatch, SourcingJob
 from test_sourcing import candidate, setup_app
 from test_sourcing_pricing import prepared
 
@@ -111,6 +111,40 @@ def test_shared_stages_atomic_prices_and_transfer(tmp_path):
         lookup = client.get(url, headers=admin).json()
         assert lookup['discountZhe'] == '6.00' and lookup['stages'][0]['buyerPrice'] == '19.00'
         assert lookup['listingPrice'] == '40.00' and len(submitted) == 1
+
+
+def test_product_pricing_exposes_goods_cost_without_treating_unknown_shipping_as_free(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, base, _ = multiple_skus(client, admin)
+        pricing = base + '/pricing-plan'
+        assert client.put(pricing, headers=admin, json=plan_body()).status_code == 200
+        with app.state.database.sessions.begin() as session:
+            rows = {row.sku_id:row for row in session.scalars(select(SourceMatch).where(
+                SourceMatch.candidate_id == candidate_id, SourceMatch.selected.is_(True)))}
+            rows['white'].quantity, rows['white'].shipping = 2, None
+            rows['black'].shipping = Decimal('0')
+
+        skus = {row['skuId']:row for row in client.get(pricing, headers=admin).json()['skus']}
+        assert (skus['white']['supplierGoodsCost'], skus['white']['supplierCost']) == ('20.00', None)
+        assert (skus['black']['supplierGoodsCost'], skus['black']['supplierCost']) == ('12.00', '12.00')
+        white = client.get(base+'/skus/white/pricing-plan', headers=admin).json()
+        assert white['supplierCost'] is None and white['stages'][0]['grossProfit'] is None
+
+        with app.state.database.sessions.begin() as session:
+            white = session.scalar(select(SourceMatch).where(SourceMatch.candidate_id == candidate_id,
+                SourceMatch.sku_id == 'white', SourceMatch.selected.is_(True)))
+            white.unit_price = None
+        white = next(row for row in client.get(pricing, headers=admin).json()['skus'] if row['skuId'] == 'white')
+        assert white['supplierGoodsCost'] is None and white['supplierCost'] is None
+
+        with app.state.database.sessions.begin() as session:
+            white = session.scalar(select(SourceMatch).where(SourceMatch.candidate_id == candidate_id,
+                SourceMatch.sku_id == 'white', SourceMatch.selected.is_(True)))
+            white.unit_price = Decimal('10')
+            white.ai_info = {**white.ai_info, 'captureVersion':'b' * 64}
+        white = next(row for row in client.get(pricing, headers=admin).json()['skus'] if row['skuId'] == 'white')
+        assert white['supplierGoodsCost'] is None and white['supplierCost'] is None
 
 
 def test_legacy_conflict_requires_explicit_product_plan(tmp_path):

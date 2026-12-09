@@ -131,9 +131,16 @@ def _capture_sku(session, candidate, sku_id):
     return capture, matches[0]
 
 
+def selected_goods_cost(selected):
+    if selected and selected.unit_price is not None:
+        return selected.unit_price * selected.quantity
+    return None
+
+
 def selected_cost(selected):
-    if selected and selected.unit_price is not None and selected.shipping is not None:
-        return selected.unit_price * selected.quantity + selected.shipping
+    goods_cost = selected_goods_cost(selected)
+    if goods_cost is not None and selected.shipping is not None:
+        return goods_cost + selected.shipping
     return None
 
 

@@ -12,7 +12,7 @@ from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.models import SourceMatch, SkuPricingPlan, SourcingDraft, SourcingTransfer
 from app.sourcing.pricing import (PositiveMoney, PromotionInput, _amount, _require_read, listing_price,
-    normal_price_for_listing, read_promotion, selected_cost, stage_values, write_promotion)
+    normal_price_for_listing, read_promotion, selected_cost, selected_goods_cost, stage_values, write_promotion)
 from app.sourcing.sku_codes import with_merchant_codes
 
 
@@ -100,10 +100,12 @@ def read(svc, principal, candidate_id):
         normal = plan.normal_price if plan else None
         if normal is None and listing is not None and promo.discount:
             normal = normal_price_for_listing(listing, promo.discount)
-        cost = selected_cost(context.matches.get(sku_id))
+        selected = context.matches.get(sku_id)
+        cost, goods_cost = selected_cost(selected), selected_goods_cost(selected)
         skus.append({'skuId':sku_id, 'name':sku.get('name') or sku_id, 'merchantCode':sku.get('merchantCode'),
             'matched':context.matched(sku_id), 'normalPrice':_amount(normal) if normal is not None else None,
             'listingPrice':_amount(listing) if listing is not None else None, 'supplierCost':_amount(cost) if cost is not None else None,
+            'supplierGoodsCost':_amount(goods_cost) if goods_cost is not None else None,
             'priceBasis':'listing' if context.transfer or plan is None else 'normal'})
     return {'candidateId':candidate.id, 'captureVersion':context.capture.payload_sha256, 'status':promo.status,
         'version':promo.version, 'updatedAt':promo.updated_at, 'discountZhe':_amount(promo.discount) if promo.discount else None,
