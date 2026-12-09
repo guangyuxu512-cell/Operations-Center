@@ -83,8 +83,8 @@ def test_shared_stages_atomic_prices_and_transfer(tmp_path):
         black = client.get(base+'/skus/black/pricing-plan', headers=admin).json()
         assert white['discountZhe'] == black['discountZhe'] == '5.00'
         assert [item['id'] for item in white['stages']] == [item['id'] for item in black['stages']]
-        assert white['stages'][0]['grossProfit'] == '0.00'
-        assert black['stages'][0]['grossProfit'] == '-1.00'
+        assert white['stages'][0]['grossProfit'] == '-0.80'
+        assert black['stages'][0]['grossProfit'] == '-2.12'
         assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'ready_to_transfer'
 
         rejected = client.put(pricing, headers=admin, json=plan_body(1, '6', (21,)))

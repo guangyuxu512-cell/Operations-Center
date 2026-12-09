@@ -46,7 +46,7 @@ function stageProfit(normal: number | null, cost: number | null, goodsCost: numb
   const buyer = normal - gift
   const estimated = cost == null && goodsCost != null
   const knownCost = cost ?? goodsCost
-  const gross = knownCost == null ? null : buyer - knownCost
+  const gross = knownCost == null ? null : Math.round(buyer * 92 / 100) - knownCost
   return { buyer, gross, rate: gross == null || buyer <= 0 ? null : gross * 100 / buyer, estimated }
 }
 const money = (value: number | null) => amount(value == null ? null : value / 100)
@@ -72,10 +72,12 @@ function profitLines(row: PricingRow, text: (profit: StageProfit) => string, isL
 const columns: DataTableColumns<PricingRow> = [
   { title: '商品 SKU', key: 'skuId', width: 176, render: row =>
     h(NSpace, { vertical: true, size: 2 }, { default: () => [row.name, h(SkuCode, { code: row.merchantCode, compact: true })] }) },
-  { title: '参考成本', key: 'supplierCost', width: 150, align: 'right', render: row => {
-    if (row.supplierCost != null) return `${money(cents(row.supplierCost))}（含运费）`
+  { title: '参考成本', key: 'supplierCost', width: 196, align: 'right', render: row => {
+    if (row.supplierCost != null) return `${money(cents(row.supplierCost))}${row.shippingEstimated ? '（含预估退货运费）' : '（含运费）'}`
     return row.supplierGoodsCost == null ? '待确认' : `${money(cents(row.supplierGoodsCost))}（未计运费）`
   } },
+  { title: '运费', key: 'shipping', width: 130, align: 'right', render: row => row.shipping == null
+    ? '待确认' : `${money(cents(row.shipping))}${row.shippingEstimated ? '（预估）' : ''}` },
   { title: '常规售价', key: 'normalPrice', width: 118, align: 'right', render: row => {
     const normal = normalCents(row)
     if (!canEdit.value || plan.value?.transferred || !row.matched) return money(normal)
@@ -169,6 +171,7 @@ async function save() {
     <div v-else-if="plan" class="pricing-body">
       <NAlert v-if="plan.status === 'needs_review'" type="warning">旧 SKU 的优惠方案有差异，请设置商品统一优惠。</NAlert>
       <NAlert v-if="plan.transferPending" type="warning">转入商品库待确认，当前方案暂不可编辑。</NAlert>
+      <NAlert v-if="plan.skus.some(sku => sku.pricingCorrectionStale)" type="warning">部分 SKU 的定价修正已过期，请重新核对商品库价格。</NAlert>
       <NSpace align="end" justify="space-between" class="pricing-controls">
         <NFormItem label="统一折扣（折）" :show-feedback="false"><NInputNumber v-model:value="discount" :min="0.01" :max="10"
           :precision="2" size="small" :disabled="disabled" :input-props="{ 'aria-label': '统一折扣' }" /></NFormItem>
@@ -200,7 +203,7 @@ async function save() {
       </NGrid>
       <NText v-else depth="3">暂无新人礼金阶段</NText>
       <NSpace class="profit-heading" align="center" justify="space-between">
-        <strong>SKU 利润</strong>
+        <NSpace align="center"><strong>SKU 利润</strong><NText depth="3">已扣 8% 平台费</NText></NSpace>
         <NText v-if="losses" type="error">{{ losses }} 个 SKU 有阶段毛利为负</NText>
       </NSpace>
       <DataTable class="profit-table" :columns="columns" :data="pricingRows" :row-key="row => (row as PricingRow).skuId"

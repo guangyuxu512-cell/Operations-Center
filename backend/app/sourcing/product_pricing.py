@@ -11,8 +11,9 @@ from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.models import SourceMatch, SkuPricingPlan, SourcingDraft, SourcingTransfer
-from app.sourcing.pricing import (PositiveMoney, PromotionInput, _amount, _require_read, listing_price,
-    normal_price_for_listing, read_promotion, selected_cost, selected_goods_cost, stage_values, write_promotion)
+from app.sourcing.pricing import (PositiveMoney, PromotionInput, _amount, _require_read, corrected_normal, correction_for,
+    listing_price, normal_price_for_listing, read_promotion, selected_cost, selected_goods_cost, selected_shipping,
+    stage_values, write_promotion)
 from app.sourcing.sku_codes import with_merchant_codes
 
 
@@ -59,6 +60,19 @@ class PricingContext:
         value = self.decisions.get(sku_id, {}).get('salePrice')
         return Decimal(str(value)) if value is not None else None
 
+    def correction(self, sku_id):
+        return correction_for(self.matches.get(sku_id), self.transfer, self.capture.payload_sha256,
+                              self.skus[sku_id].get('merchantCode'), self.current_plan(sku_id))
+
+    def pricing_listing(self, sku_id):
+        correction = self.correction(sku_id)
+        return correction['listingAmount'] if correction else self.prior_listing(sku_id)
+
+    def correction_stale(self, sku_id):
+        match = self.matches.get(sku_id)
+        return bool(self.transfer and self.transfer.product_id and match and isinstance(match.ai_info, dict)
+                    and 'pricingCorrection' in match.ai_info and not self.correction(sku_id))
+
 
 def _context(session, candidate):
     capture = session.get(CapturedProduct, candidate.id, populate_existing=True)
@@ -94,20 +108,26 @@ def read(svc, principal, candidate_id):
     skus = []
     for sku_id, sku in context.skus.items():
         plan = context.current_plan(sku_id)
-        listing = context.prior_listing(sku_id)
-        if listing is None and plan is not None:
+        correction = context.correction(sku_id)
+        correction_stale = context.correction_stale(sku_id)
+        listing = None if correction_stale else context.pricing_listing(sku_id)
+        if listing is None and plan is not None and not correction_stale:
             listing = plan.listing_price
-        normal = plan.normal_price if plan else None
+        normal = (corrected_normal(correction, promo.discount) if correction and promo.discount else
+                  plan.normal_price if plan and not correction_stale else None)
         if normal is None and listing is not None and promo.discount:
             normal = normal_price_for_listing(listing, promo.discount)
         selected = context.matches.get(sku_id)
-        matched = context.matched(sku_id)
-        cost = selected_cost(selected)
+        matched = context.matched(sku_id) and not correction_stale
+        shipping = selected_shipping(selected, correction) if not correction_stale else None
+        cost = selected_cost(selected, shipping) if not correction_stale else None
         goods_cost = selected_goods_cost(selected) if matched else None
         skus.append({'skuId':sku_id, 'name':sku.get('name') or sku_id, 'merchantCode':sku.get('merchantCode'),
             'matched':matched, 'normalPrice':_amount(normal) if normal is not None else None,
             'listingPrice':_amount(listing) if listing is not None else None, 'supplierCost':_amount(cost) if cost is not None else None,
             'supplierGoodsCost':_amount(goods_cost) if goods_cost is not None else None,
+            'shipping':_amount(shipping) if shipping is not None else None, 'shippingEstimated':bool(correction),
+            'pricingCorrectionStale':correction_stale,
             'priceBasis':'listing' if context.transfer or plan is None else 'normal'})
     return {'candidateId':candidate.id, 'captureVersion':context.capture.payload_sha256, 'status':promo.status,
         'version':promo.version, 'updatedAt':promo.updated_at, 'discountZhe':_amount(promo.discount) if promo.discount else None,
@@ -126,6 +146,8 @@ def save(svc, principal, candidate_id, body):
         raise DomainError(409, '商品定价方案已更新，请刷新后重试')
     if context.transfer and not context.transfer.product_id:
         raise DomainError(409, '商品正在转入商品库，请稍后再试')
+    if any(context.correction_stale(sku_id) for sku_id in context.skus):
+        raise DomainError(409, '已修正的定价资料发生变化，请重新核对')
     requested = {item.sku_id:item.normal_price for item in body.sku_prices}
     if any(not context.matched(sku_id) for sku_id in requested):
         raise DomainError(409, '请先匹配需要定价的 SKU')
@@ -137,7 +159,7 @@ def save(svc, principal, candidate_id, body):
         if not context.matched(sku_id):
             continue
         current = context.current_plan(sku_id)
-        previous = context.prior_listing(sku_id)
+        previous = context.pricing_listing(sku_id)
         if sku_id in requested:
             normal = requested[sku_id]
             listing = listing_price(normal, body.discount_zhe)
@@ -159,14 +181,22 @@ def save(svc, principal, candidate_id, body):
     now = int(time.time())
     for sku_id, (normal, listing) in prices.items():
         row = context.plans.get(sku_id)
+        correction = context.correction(sku_id)
         if row is None:
             row = SkuPricingPlan(candidate_id=candidate_id, sku_id=sku_id, stages=[], version=0)
             svc.session.add(row)
         row.capture_sha256 = body.capture_version
         row.merchant_code = context.skus[sku_id]['merchantCode']
-        row.normal_price, row.listing_price, row.discount_zhe = normal, listing, body.discount_zhe
+        if not correction:
+            row.normal_price, row.listing_price, row.discount_zhe = normal, listing, body.discount_zhe
         row.version += 1
         row.updated_at = now
+        if correction:
+            match = context.matches[sku_id]
+            info = dict(match.ai_info)
+            info['pricingCorrection'] = {**info['pricingCorrection'], 'normalPrice':_amount(normal),
+                'discountZhe':_amount(body.discount_zhe), 'planVersion':row.version}
+            match.ai_info = info
     if prices and not context.transfer:
         payload = dict(context.draft.payload)
         payload['skus'] = [{**item, 'salePrice':_amount(prices[item['skuId']][1])}
