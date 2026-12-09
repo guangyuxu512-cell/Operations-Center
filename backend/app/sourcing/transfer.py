@@ -12,11 +12,14 @@ from fastapi import HTTPException
 from pydantic import Field
 from sqlalchemy import select
 
+from app.selection.attribute_backfill import with_supplement
+from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _safe_origin
 from app.sourcing.models import SkuPricingPlan, SourcingDraft, SourcingTransfer
+from app.sourcing.capture_metadata import captured_attributes, resolve_source_category
 from app.sourcing.sku_codes import merchant_code, with_merchant_codes
 
 
@@ -42,8 +45,10 @@ def _digest(value):
         separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def make_product(candidate, capture, draft, group_id, draft_hash, session=None):
+def make_product(candidate, capture, draft, group_id, draft_hash, session=None, category=None):
     payload = with_merchant_codes(candidate, capture.payload, session)
+    if session is not None:
+        payload = with_supplement(session, capture, payload)
     if candidate.platform != 'douyin' or not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集商品身份不一致')
     title = payload.get('title')
@@ -116,10 +121,15 @@ def make_product(candidate, capture, draft, group_id, draft_hash, session=None):
     if len({group['name'] for group in groups}) != len(groups):
         raise DomainError(409, '商品规格维度名称重复')
     structure_groups = [{'sourceIndex':None, 'name':group['name'], 'values':list(group['values'].values())} for group in groups]
+    edit = {'expectedVersion':'0'*64, 'title':title, 'mainImages':main, 'detailImages':detail,
+            'specStructure':{'groups':structure_groups, 'skus':structure}}
+    if category:
+        edit['category'] = category
+    attributes = captured_attributes(payload)
+    if attributes is not None:
+        edit['attributes'] = attributes
     return {'title':title, 'draftSeed':candidate.id.replace('-', ''), 'sourcePlatform':'douyin',
-        'sourceProductId':candidate.product_id, 'groupId':group_id,
-        'edit':{'expectedVersion':'0'*64, 'title':title, 'mainImages':main, 'detailImages':detail,
-                'specStructure':{'groups':structure_groups, 'skus':structure}},
+        'sourceProductId':candidate.product_id, 'groupId':group_id, 'edit':edit,
         'transferRef':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256, 'draftHash':draft_hash}}
 
 
@@ -190,7 +200,16 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
                 decision.get('merchantCode') != plan.merchant_code or decision.get('salePrice') is None or
                 Decimal(str(decision['salePrice'])) != plan.listing_price):
             raise DomainError(409, 'SKU 定价方案与本次上货价不一致，请先核对')
-    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash, svc.session)
+    category = None
+    source_category = source_category_for_candidate(svc.session, candidate)
+    if source_category and source_category.get('leafCategoryId'):
+        try:
+            async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False, transport=transport,
+                    headers={'Authorization':'Bearer '+token, 'User-Agent':'Operations-Center/1.0'}) as client:
+                category = await resolve_source_category(client, origin, source_category)
+        except (httpx.HTTPError, OSError, ValueError, TypeError):
+            raise DomainError(503, '商品库类目树暂时无法读取，请稍后重试') from None
+    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash, svc.session, category)
     if pending is None:
         pending = SourcingTransfer(candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
             draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()))
@@ -222,6 +241,10 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
                     svc.session.delete(pending)
                     svc.commit()
                     raise DomainError(409, '商品资料不符合商品库要求，请检查标题、规格和图片')
+                elif response.status_code == 404 and response.json().get('code') == 'PRODUCT_GROUP_NOT_FOUND':
+                    svc.session.delete(pending)
+                    svc.commit()
+                    raise DomainError(409, '商品库目标分组不存在，请重新选择')
                 elif not response.is_success:
                     raise DomainError(503, '商品库暂时无法写入')
                 else:
