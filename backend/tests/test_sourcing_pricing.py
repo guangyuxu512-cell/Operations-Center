@@ -27,7 +27,7 @@ def prepared(client, admin):
                          'specs':[{'name':'颜色','value':'白色','image':None}]}]}))
         session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
             operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
-            result={'offerId':'123456789','priceSource':'dropship_selector', 'skus':[{
+            result={'offerId':'123456789','priceSource':'dropship_selector', 'shippingRegionCode':None, 'skus':[{
                 'skuId':'supplier-white', 'spec':'白色', 'unitPrice':'10.00', 'stock':10}]}))
     base = f'/api/v1/candidates/{candidate_id}/sourcing'
     response = client.put(base+'/ai-draft', headers=admin, json={'captureVersion':'a'*64,

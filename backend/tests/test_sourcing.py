@@ -178,7 +178,7 @@ def test_native_capture_drives_sourcing_without_reading_product_library(tmp_path
         with app.state.database.sessions.begin() as session:
             session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
                 operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
-                result={'offerId':'123456789','priceSource':'dropship_selector',
+                result={'offerId':'123456789','priceSource':'dropship_selector','shippingRegionCode':None,
                         'skus':[{'skuId':'sku-1688','spec':'白色','unitPrice':'8.50','imageUrl':'https://img.alicdn.com/white.jpg'}]}))
         draft = {'captureVersion':'a'*64, 'offerUrl':'https://detail.1688.com/offer/123456789.html',
                  'skus':[{'skuId':'sku-white', 'status':'matched', 'supplierSkuId':'sku-1688',

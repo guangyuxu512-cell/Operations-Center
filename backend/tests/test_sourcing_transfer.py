@@ -57,7 +57,7 @@ def test_transfer_uses_verified_selection_category_and_capture_attributes(tmp_pa
                     state='saved', attributes=attributes, created_at=1, updated_at=1))
             session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
                 operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
-                result={'offerId': '123456789', 'priceSource': 'dropship_selector', 'skus': [
+                result={'offerId': '123456789', 'priceSource': 'dropship_selector', 'shippingRegionCode':None, 'skus': [
                     {'skuId': 'supplier-1', 'spec': '白色', 'unitPrice': '8.50', 'stock': 10}]}))
         prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
         draft = {'captureVersion': 'a'*64, 'offerUrl': 'https://detail.1688.com/offer/123456789.html',
@@ -113,7 +113,7 @@ def test_sku_without_image_can_be_matched_and_transferred(tmp_path, capture_imag
                              'specs':[{'name':'颜色', 'value':'白色', 'image':None}]}]}))
             session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
                 operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
-                result={'offerId':'123456789', 'priceSource':'dropship_selector', 'skus':[{'skuId':'supplier-1',
+                result={'offerId':'123456789', 'priceSource':'dropship_selector', 'shippingRegionCode':None, 'skus':[{'skuId':'supplier-1',
                     'spec':'白色', 'unitPrice':'8.50', 'stock':10, 'imageUrl':supplier_image}]}))
         prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
         draft = {'captureVersion':'a'*64, 'offerUrl':'https://detail.1688.com/offer/123456789.html',
@@ -178,7 +178,7 @@ def test_priced_capture_moves_once_without_exporting_supplier_data(tmp_path, sta
                              'specs':[{'name':'颜色','value':'白色','image':None}]}]}))
             session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
                 operation='detail', offer_id='123456789', state='success', attempts=1, created_at=1, updated_at=1,
-                result={'offerId':'123456789','priceSource':'dropship_selector',
+                result={'offerId':'123456789','priceSource':'dropship_selector','shippingRegionCode':None,
                         'skus':[{'skuId':'supplier-1','spec':'白色','unitPrice':'8.50','imageUrl':'https://img.alicdn.com/white.jpg'}]}))
         prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
         draft = {'captureVersion':'a'*64,'offerUrl':'https://detail.1688.com/offer/123456789.html',
