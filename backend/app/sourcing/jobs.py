@@ -121,6 +121,7 @@ class SupplierSku(Input):
     image_url: str | None = Field(default=None, alias='imageUrl')
     stock: Annotated[int | None, Field(default=None, ge=0, strict=True)]
     unit_price: Annotated[Decimal | None, Field(default=None, ge=0, le=9999999999, decimal_places=2, alias='unitPrice')]
+    shipping: Annotated[Decimal | None, Field(default=None, ge=0, le=9999999999, decimal_places=2)]
     _valid_image = field_validator('image_url')(_image)
 
 
@@ -132,6 +133,7 @@ class DetailResult(Input):
     one_piece: bool | None = Field(default=None, alias='onePiece')
     douyin_waybill: bool | None = Field(default=None, alias='douyinWaybill')
     price_source: Literal['dropship_selector', 'unavailable'] = Field(alias='priceSource')
+    shipping_region_code: Annotated[StrictStr | None, Field(default=None, pattern=r'^\d{6}$', alias='shippingRegionCode')]
 
     @field_validator('image_urls')
     @classmethod
@@ -146,6 +148,18 @@ class DetailResult(Input):
         if self.price_source == 'unavailable' and any(sku.unit_price is not None for sku in self.skus):
             raise ValueError('未确认的代发价不能作为代发价返回')
         return self
+
+
+def _detail_result(value: dict) -> dict:
+    validated = DetailResult.model_validate(value)
+    result = validated.model_dump(mode='json', by_alias=True)
+    # Preserve the canonical digest of results sent by older workers.
+    if 'shipping_region_code' not in validated.model_fields_set:
+        result.pop('shippingRegionCode', None)
+    for sku, stored in zip(validated.skus, result['skus'], strict=True):
+        if 'shipping' not in sku.model_fields_set:
+            stored.pop('shipping', None)
+    return result
 
 
 class ClaimInput(Input):
@@ -337,7 +351,7 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
     candidate = svc.candidate(principal, job.candidate_id)
     try:
         result = (_search_result(body.result) if job.operation == 'search' else
-                  DetailResult.model_validate(body.result).model_dump(mode='json', by_alias=True)) if body.status == 'success' else None
+                  _detail_result(body.result)) if body.status == 'success' else None
     except (ValidationError, TypeError, ValueError):
         raise DomainError(422, '货源结果格式无效') from None
     if job.operation == 'detail' and result is not None and result.get('offerId') != job.offer_id:

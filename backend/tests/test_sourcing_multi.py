@@ -8,7 +8,7 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, event, text
+from sqlalchemy import create_engine, event, select, text
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
 from app.sourcing.models import SourcingJob
@@ -32,7 +32,7 @@ def seed_capture(client, candidate_id):
         for offer in ('123450001', '123450002', '123450003'):
             session.add(SourcingJob(id=str(uuid4()), candidate_id=candidate_id, capture_sha256='a'*64,
                 operation='detail', offer_id=offer, state='success', attempts=1, created_at=1, updated_at=1,
-                result={'offerId':offer, 'priceSource':'dropship_selector',
+                result={'offerId':offer, 'priceSource':'dropship_selector', 'shippingRegionCode':None,
                     'skus':[{'skuId':f'{offer}-{i}', 'spec':f'货源颜色{i}', 'unitPrice':'8.50',
                              'imageUrl':f'https://img.alicdn.com/{offer}-{i}.jpg'} for i in range(5)]}))
 
@@ -83,6 +83,49 @@ def test_manual_price_change_does_not_claim_to_be_platform_verified(tmp_path):
         assert response.status_code == 200 and response.json()['priceSource'] == 'manual'
         code = response.json()['merchantCode']
         assert client.get('/api/v1/sourcing/sku/'+code, headers=admin).json()['selected']['priceSource'] == 'manual'
+
+
+def test_one_piece_freight_flows_into_matching_without_guessing_other_quantities(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, admin, legacy=False)
+        seed_capture(client, candidate_id)
+        with app.state.database.sessions.begin() as session:
+            job = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate_id,
+                SourcingJob.offer_id == '123450001'))
+            rows = [dict(row, shipping='2.80') if row['skuId'] == '123450001-0' else row for row in job.result['skus']]
+            job.result = {**job.result, 'shippingRegionCode':'445200', 'skus':rows}
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        payload = body()
+        assert client.put(prefix+'/ai-draft', headers=admin, json=payload).status_code == 200
+        match = next(item for item in client.get(prefix, headers=admin).json()['matches']
+                     if item['skuId'] == 'sku-0' and item['selected'])
+        assert match['shipping'] == '2.80' and match['totalCost'] == '11.30'
+        payload['skus'][0]['candidates'][0]['shipping'] = '0'
+        assert client.put(prefix+'/ai-draft', headers=admin, json=payload).status_code == 409
+        payload['skus'][0]['candidates'][0].update({'shipping':None, 'quantity':2})
+        assert client.put(prefix+'/ai-draft', headers=admin, json=payload).status_code == 200
+        match = next(item for item in client.get(prefix, headers=admin).json()['matches']
+                     if item['skuId'] == 'sku-0' and item['selected'])
+        assert match['shipping'] is None and match['totalCost'] is None
+
+
+def test_legacy_detail_price_requires_a_fresh_one_piece_read(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, _ = candidate(client, admin, legacy=False)
+        seed_capture(client, candidate_id)
+        with app.state.database.sessions.begin() as session:
+            job = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate_id,
+                SourcingJob.offer_id == '123450001'))
+            job.result = {key:value for key,value in job.result.items() if key != 'shippingRegionCode'}
+        prefix = f'/api/v1/candidates/{candidate_id}/sourcing'
+        response = client.put(prefix+'/ai-draft', headers=admin, json=body())
+        assert response.status_code == 409 and '多件价' in response.text
+        with app.state.database.session() as session:
+            job = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate_id,
+                SourcingJob.offer_id == '123450001'))
+            assert 'shippingRegionCode' not in job.result and job.result['skus'][0]['unitPrice'] == '8.50'
 
 
 def test_supplier_images_require_the_same_offer_version_sku_spec_and_permission(tmp_path):

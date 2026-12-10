@@ -190,9 +190,24 @@ def _validate_choice(detail, choice):
     if choice.selected:
         if source.get('stock') == 0:
             raise DomainError(409, '匹配的货源 SKU 当前无库存')
+    if choice.unit_price is not None and 'shippingRegionCode' not in detail:
+        raise DomainError(409, '旧版货源价格可能是多件价，请重新读取一件代发详情')
     if choice.unit_price is not None and (detail.get('priceSource') != 'dropship_selector'
             or source.get('unitPrice') is None or Decimal(str(source['unitPrice'])) != choice.unit_price):
         raise DomainError(409, '货源单价与代发规格结果不一致')
+    _choice_shipping(detail, choice)
+
+
+def _choice_shipping(detail, choice):
+    # The collected quote is for exactly one item. Other quantities need their own quote.
+    if detail is not None and choice.quantity == 1:
+        sku = next((row for row in detail.get('skus', []) if row.get('skuId') == choice.supplier_sku_id), None)
+        if sku is not None and sku.get('shipping') is not None:
+            actual = Decimal(str(sku['shipping']))
+            if choice.shipping is not None and choice.shipping != actual:
+                raise DomainError(409, '货源运费与一件代发报价不一致')
+            return actual
+    return choice.shipping
 
 
 def read(svc, principal, candidate_id):
@@ -342,8 +357,9 @@ def save(svc, principal, candidate_id, body: DraftInput):
                 svc.session.add(match)
             match.sku_name = sku_name[:500]
             match.merchant_code = original_sku.get('merchantCode')
-            match.unit_price, match.shipping, match.quantity = choice.unit_price, choice.shipping, choice.quantity
-            match.price_recorded_at = now if choice.unit_price is not None or choice.shipping is not None else None
+            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache)
+            match.unit_price, match.shipping, match.quantity = choice.unit_price, _choice_shipping(detail, choice), choice.quantity
+            match.price_recorded_at = now if match.unit_price is not None or match.shipping is not None else None
             match.ai_info = {'supplierSkuId':choice.supplier_sku_id, 'aiScore':choice.ai_score,
                 'reason':choice.reason, 'captureVersion':body.capture_version,
                 'priceSource':'dropship_selector' if offer.platform == '1688' else 'ai_supplied'}

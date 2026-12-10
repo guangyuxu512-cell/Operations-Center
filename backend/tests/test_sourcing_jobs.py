@@ -170,7 +170,30 @@ def test_ai_and_independent_account_worker_exchange_search_and_detail(tmp_path):
         assert client.post(result_url, headers=worker, json={**detailed, 'result':{
             **detailed['result'], 'offerId':'987654321'}}).status_code == 409
         assert client.post(result_url, headers=worker, json=detailed).status_code == 200
-        assert client.get(prefix+'/'+detail['jobId'], headers=admin).json()['result']['skus'][0]['unitPrice'] == '5.40'
+        assert client.post(result_url, headers=worker, json=detailed).status_code == 200
+        old_result = client.get(prefix+'/'+detail['jobId'], headers=admin).json()['result']
+        assert old_result == {'offerId':'123456789','title':'货源','imageUrls':['https://img.alicdn.com/a.jpg'],
+            'onePiece':None,'douyinWaybill':None,'priceSource':'dropship_selector',
+            'skus':[{'skuId':'s1','spec':'白色','imageUrl':None,'unitPrice':'5.40','stock':1}]}
+        assert 'shipping' not in old_result['skus'][0] and 'shippingRegionCode' not in old_result
+        old_digest = hashlib.sha256(json.dumps({'status':'success', 'result':old_result, 'errorCode':None},
+            ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+        with app.state.database.session() as session:
+            assert session.get(SourcingJob, detail['jobId']).result_sha256 == old_digest
+
+        detail = client.post(prefix, headers=admin, json={'operation':'detail','offerId':'987654321'}).json()
+        claimed = client.post('/api/v1/sourcing/worker/claim', headers=worker, json={'slotId':slot}).json()['job']
+        report = {'slotId':slot,'leaseId':claimed['leaseId'],'status':'success','result':{
+            'offerId':'987654321','priceSource':'dropship_selector','shippingRegionCode':'445200',
+            'skus':[{'skuId':'a','spec':'包邮','unitPrice':'2.83','shipping':'0'},
+                    {'skuId':'b','spec':'另付','unitPrice':'1.15','shipping':'2.80'},
+                    {'skuId':'c','spec':'未知','unitPrice':'1.20','shipping':None}]}}
+        result_url = '/api/v1/sourcing/worker/jobs/'+detail['jobId']+'/result'
+        assert client.post(result_url, headers=worker, json=report).status_code == 200
+        assert client.post(result_url, headers=worker, json=report).status_code == 200
+        stored = client.get(prefix+'/'+detail['jobId'], headers=admin).json()['result']
+        assert stored['shippingRegionCode'] == '445200'
+        assert [row['shipping'] for row in stored['skus']] == ['0', '2.80', None]
         assert not calls
 
 
