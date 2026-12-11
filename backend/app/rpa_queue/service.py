@@ -22,7 +22,10 @@ class QueueConflict(ValueError):
 
 
 def pending_state(kind: str, request: dict) -> str:
-    # Old servers only claim "pending", so they cannot take a v2 gift task.
+    # Old servers only claim "pending", so they cannot take a v2 gift task;
+    # single-discount tasks additionally require a v3 workstation.
+    if kind == 'marketing' and request.get('promotion_type') == 'single_discount':
+        return 'pending_v3'
     return 'pending_v2' if kind == 'marketing' and request.get('promotion_type') == 'newcomer_gift' else 'pending'
 
 
@@ -62,7 +65,7 @@ def _gap(previous: RpaTask, current: RpaTask) -> int:
 def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
     from app.marketing.models import MarketingRun
     run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
-    if task.request.get('operation') == 'add':
+    if task.request.get('operation') in ('add', 'create', 'remove'):
         # The platform may have committed a write even when the device went offline.
         if run is not None and run.state in ('queued', 'running'):
             run.state, run.error_code, run.updated_at = 'unknown', 'MARKETING_RESULT_UNKNOWN', now
@@ -85,9 +88,11 @@ def expire_marketing_leases(session: Session, *, now: int) -> int:
 
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False, allow_gift: bool = False) -> dict | None:
+          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
+    if allow_single and not allow_gift:
+        raise ValueError('single-discount capability requires gift capability')
     now = int(time.time()) if now is None else now
     device_id = str(UUID(device_id))
     # A fenced attempt may be redelivered only after its lease expires. A late
@@ -106,14 +111,17 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     def unsupported(task):
         if not allow_marketing:
             return task.kind != 'marketing'
+        promotion = func.coalesce(task.request['promotion_type'].as_string(), 'full_discount')
         if not allow_gift:
-            return or_(task.kind != 'marketing',
-                       func.coalesce(task.request['promotion_type'].as_string(), 'full_discount') != 'newcomer_gift')
+            return or_(task.kind != 'marketing', promotion != 'newcomer_gift')
+        if not allow_single:
+            return or_(task.kind != 'marketing', promotion != 'single_discount')
         return None
 
     earlier = aliased(RpaTask)
     earlier_filter, task_filter = unsupported(earlier), unsupported(RpaTask)
-    waiting_states = ('pending', 'pending_v2') if allow_gift else ('pending',)
+    waiting_states = (('pending', 'pending_v2', 'pending_v3') if allow_single
+                      else ('pending', 'pending_v2') if allow_gift else ('pending',))
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
         earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state.in_(waiting_states),
         *([earlier_filter] if earlier_filter is not None else []),

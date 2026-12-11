@@ -200,6 +200,6 @@ def test_expired_gift_read_returns_to_v2_queue(context, monkeypatch):
     assert client.post('/internal/worker/v1/direct/claim', headers=headers).json()['direct_attempt'] == 2
 
 
-def test_invalid_v2_header_is_rejected(context, monkeypatch):
+def test_invalid_capability_version_header_is_rejected(context, monkeypatch):
     client, _app, _admin, device, _body = prepared(context, monkeypatch)
-    assert client.post('/internal/worker/v1/direct/claim', headers=auth(device, '3')).status_code == 422
+    assert client.post('/internal/worker/v1/direct/claim', headers=auth(device, '4')).status_code == 422
