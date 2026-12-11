@@ -142,13 +142,15 @@ def test_create_records_new_activity_and_blocks_parallel_create(context, monkeyp
     receipt = {'status': 'success', 'result': {'kind': 'douyin.marketing', 'operation': 'create',
         'platform_shop_id': '123', 'data': {'activity_id': '777', 'campaign_id': '778',
         'requested_product_ids': ['1001', '1002'],
-        'sku_prices': [{'product_id': '1001', 'sku_id': '2001', 'activity_price_fen': 4594},
+        'sku_prices': [{'product_id': '1001', 'sku_id': '2001', 'activity_price_fen': 4594,
+                        'general_final_price_fen': 4594, 'lowest_final_price_fen': 3794},
                        {'product_id': '1002', 'sku_id': '2002', 'activity_price_fen': 980}],
         'after_count': 2}}}
     _claimed, delivered = claim_and_deliver(client, device, receipt)
     assert delivered.status_code == 200
     result = client.get('/api/v1/marketing/runs/' + run.json()['runId'], headers=admin).json()
     assert result['state'] == 'succeeded' and result['activityId'] == '777'
+    assert result['result']['sku_prices'][0]['lowest_final_price_fen'] == 3794
 
 
 def test_remove_receipt_counts(context, monkeypatch):
