@@ -206,6 +206,7 @@ class SingleAddData(Receipt):
     requested_product_ids: list[ProductId] = Field(min_length=1, max_length=50)
     sku_prices: list[SingleSkuReceipt] = Field(min_length=1, max_length=10000)
     added_product_ids: list[ProductId] = Field(max_length=50)
+    updated_product_ids: list[ProductId] = Field(max_length=50)
     already_product_ids: list[ProductId] = Field(max_length=50)
     before_count: int = Field(ge=0)
     after_count: int = Field(ge=0)
@@ -213,13 +214,15 @@ class SingleAddData(Receipt):
 
     @model_validator(mode='after')
     def coherent_counts(self):
-        requested, added, already = map(set, (self.requested_product_ids, self.added_product_ids,
-                                              self.already_product_ids))
+        requested = set(self.requested_product_ids)
+        parts = [self.added_product_ids, self.updated_product_ids, self.already_product_ids]
+        grouped = [set(values) for values in parts]
         priced = [(item.product_id, item.sku_id) for item in self.sku_prices]
-        if (len(requested) != len(self.requested_product_ids) or len(added) != len(self.added_product_ids)
-                or len(already) != len(self.already_product_ids) or added & already
-                or added | already != requested or self.preserved_originals is not True
-                or self.after_count != self.before_count + len(added)
+        if (len(requested) != len(self.requested_product_ids)
+                or any(len(values) != len(grouped[index]) for index, values in enumerate(parts))
+                or sum(map(len, grouped)) != len(set().union(*grouped)) or set().union(*grouped) != requested
+                or self.preserved_originals is not True
+                or self.after_count != self.before_count + len(grouped[0])
                 or len(priced) != len(set(priced)) or {item[0] for item in priced} != requested):
             raise ValueError('inconsistent single-discount receipt')
         return self

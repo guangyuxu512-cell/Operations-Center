@@ -115,7 +115,7 @@ def test_add_is_device_bound_idempotent_and_v2_cannot_claim(context, monkeypatch
         'requested_product_ids': ['1001', '1002'],
         'sku_prices': [{'product_id': '1001', 'sku_id': '2001', 'activity_price_fen': 4594},
                        {'product_id': '1002', 'sku_id': '2002', 'activity_price_fen': 980}],
-        'added_product_ids': ['1001'], 'already_product_ids': ['1002'],
+        'added_product_ids': ['1001'], 'updated_product_ids': ['1002'], 'already_product_ids': [],
         'before_count': 1, 'after_count': 2, 'preserved_originals': True}}}
     headers = auth(device)
     claimed = client.post('/internal/worker/v1/direct/claim', headers=headers)
