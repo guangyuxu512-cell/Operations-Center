@@ -117,3 +117,29 @@ def test_postgres_v2_queue_upgrade_and_downgrade_guard(tmp_path, monkeypatch, so
         with admin.begin() as db:
             db.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+def test_sqlite_single_discount_upgrade_and_downgrade_guard(tmp_path, monkeypatch):
+    root = Path(__file__).resolve().parents[1]
+    url = f"sqlite+pysqlite:///{(tmp_path / 'single.sqlite').as_posix()}"
+    monkeypatch.setenv('OPS_DATABASE_URL', url)
+    monkeypatch.setenv('OPS_STATE_DIR', str(tmp_path))
+    config = Config(str(root / 'alembic.ini'))
+    config.set_main_option('script_location', str(root / 'migrations'))
+    command.upgrade(config, 'head')
+    engine = create_engine(url)
+    with engine.begin() as db:
+        db.execute(text("INSERT INTO ops_marketing_runs "
+            "(id,request_key,device_id,local_shop_id,platform_shop_id,operation,activity_id,request,state,created_at,updated_at) "
+            "VALUES ('create1','key1','device','local','123','create',NULL,'{}','queued',1,1)"))
+        db.execute(text("INSERT INTO ops_rpa_tasks "
+            "(id,kind,dispatch_id,device_id,local_shop_id,platform_shop_id,skill_id,request,state,attempt,created_at,updated_at) "
+            "VALUES ('task1','marketing','create1','device','local','123','douyin.marketing','{}','pending_v3',0,1,1)"))
+    with pytest.raises(IntegrityError):
+        with engine.begin() as db:
+            db.execute(text("INSERT INTO ops_marketing_runs "
+                "(id,request_key,device_id,local_shop_id,platform_shop_id,operation,activity_id,request,state,created_at,updated_at) "
+                "VALUES ('create2','key2','device','local','123','create',NULL,'{}','queued',1,1)"))
+    with pytest.raises(RuntimeError, match='single-discount marketing history must be preserved'):
+        command.downgrade(config, '0032_native_attribute_backfill')
+    engine.dispose()

@@ -85,7 +85,7 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
     if (capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation')
-            or capability_version not in (None, '2')
+            or capability_version not in (None, '2', '3')
             or (capability_version and (executor != 'workstation' or capability != 'douyin.marketing'))):
         raise HTTPException(422, '执行端能力无效')
     workstation = None
@@ -106,14 +106,15 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if (executor is None and request.app.state.settings.native_workstation_operations_enabled
             and str(device_id) in request.app.state.settings.native_workstation_only_devices):
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
-    gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '2'
+    gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version in ('2', '3')
+    single = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '3'
     task = claim_task(session, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
-                      allow_gift=gift)
+                      allow_gift=gift, allow_single=single)
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     if gift:
-        response.headers['X-Operations-Capability-Version'] = '2'
+        response.headers['X-Operations-Capability-Version'] = capability_version
     return task if task else Response(status_code=204, headers=dict(response.headers))
 
 
@@ -170,7 +171,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
         elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
-              and not (task.kind == 'marketing' and task.request.get('operation') == 'add')):
+              and not (task.kind == 'marketing'
+                       and task.request.get('operation') in ('add', 'create', 'remove'))):
             # No platform request has occurred. Keep the same dispatch and
             # shop; remember this receipt before safely making it claimable.
             now = int(time.time())

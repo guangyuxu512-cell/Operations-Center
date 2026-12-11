@@ -36,6 +36,11 @@ def _gift_available(shop):
         (version.group(4) is None or int(version.group(4)) >= 113))
 
 
+def _single_available(shop):
+    # Capability v3 workstations declare skill 3.0.0; they build on the v2 gift floor.
+    return _gift_available(shop) and _supported_worker(shop.skill_version, (3, 0, 0))
+
+
 def _unscoped(principal: Principal):
     if principal.groups is not None:
         raise DomainError(403, '限定候选分组的 Token 不能访问店铺营销')
@@ -74,7 +79,8 @@ async def shops(request: Request, principal: Reader):
     return {'shops': [{'deviceId': row.device_id, 'deviceName': row.device_name,
                        'localShopId': row.local_shop_id, 'platformShopId': row.platform_shop_id,
                        'shopName': row.shop_name, 'available': row.available, 'reason': row.reason,
-                       'newcomerGiftAvailable': row.available and _gift_available(row)}
+                       'newcomerGiftAvailable': row.available and _gift_available(row),
+                       'singleDiscountAvailable': row.available and _single_available(row)}
                       for row in rows if row.executor_kind == 'workstation']}
 
 
@@ -100,19 +106,39 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
         raise DomainError(409, '所选工作站或店铺当前不可用')
     if body.promotion_type == 'newcomer_gift' and not _gift_available(chosen[0]):
         raise DomainError(409, '工作站尚未安装新人礼金能力')
+    if body.promotion_type == 'single_discount' and not _single_available(chosen[0]):
+        raise DomainError(409, '工作站尚未安装普通降价促销能力')
     now = int(time.time())
     snapshot = body.model_dump(mode='json', by_alias=True)
     if body.promotion_type == 'full_discount':
         # Keep old requests readable by the earlier Operations release on rollback.
         snapshot.pop('promotionType')
         snapshot.pop('giftProducts')
+    if body.promotion_type != 'single_discount':
+        snapshot.pop('discountProducts')
+        snapshot.pop('title')
+        snapshot.pop('durationDays')
     run = MarketingRun(id=str(uuid4()), request_key=str(body.request_key), device_id=str(body.device_id),
                        local_shop_id=body.local_shop_id, platform_shop_id=body.platform_shop_id,
                        operation=body.operation, activity_id=body.activity_id,
                        request=snapshot, state='queued',
                        created_at=now, updated_at=now)
     payload = {'correlation_id': run.id, 'operation': body.operation}
-    if body.promotion_type == 'newcomer_gift':
+    if body.promotion_type == 'single_discount':
+        payload['promotion_type'] = 'single_discount'
+        if body.operation == 'list':
+            if body.activity_id is not None:
+                payload['activity_id'] = body.activity_id
+            payload.update(page=body.page, page_size=body.page_size)
+        elif body.operation == 'create':
+            payload.update(title=body.title, duration_days=body.duration_days,
+                           discount_products=[item.model_dump() for item in body.discount_products])
+        elif body.operation == 'add':
+            payload.update(activity_id=body.activity_id,
+                           discount_products=[item.model_dump() for item in body.discount_products])
+        else:
+            payload.update(activity_id=body.activity_id, product_ids=body.product_ids)
+    elif body.promotion_type == 'newcomer_gift':
         payload['promotion_type'] = 'newcomer_gift'
         if body.activity_id is not None:
             payload['activity_id'] = body.activity_id
@@ -156,7 +182,7 @@ def acknowledge(run_id: UUID, body: ReconcileInput, session: Database, principal
     run = session.scalar(select(MarketingRun).where(MarketingRun.id == str(run_id)).with_for_update())
     if run is None:
         raise DomainError(404, '营销任务不存在')
-    if run.operation != 'add' or run.state != 'unknown':
+    if run.operation not in ('add', 'create', 'remove') or run.state != 'unknown':
         raise DomainError(409, '该任务无需人工核对')
     now = int(time.time())
     run.state, run.updated_at = 'resolved', now

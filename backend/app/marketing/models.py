@@ -9,14 +9,18 @@ class MarketingRun(Base):
     __tablename__ = 'ops_marketing_runs'
     __table_args__ = (
         UniqueConstraint('request_key', name='uq_ops_marketing_request'),
-        CheckConstraint("operation IN ('list', 'add')", name='ck_ops_marketing_operation'),
+        CheckConstraint("operation IN ('list', 'add', 'create', 'remove')", name='ck_ops_marketing_operation'),
         CheckConstraint("state IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'resolved')",
                         name='ck_ops_marketing_state'),
-        CheckConstraint("operation <> 'add' OR activity_id IS NOT NULL", name='ck_ops_marketing_activity'),
+        CheckConstraint("operation NOT IN ('add', 'remove') OR activity_id IS NOT NULL",
+                        name='ck_ops_marketing_activity'),
         Index('ix_ops_marketing_shop_created', 'platform_shop_id', 'created_at'),
         Index('uq_ops_marketing_active_activity', 'platform_shop_id', 'activity_id', unique=True,
-              sqlite_where=text("operation = 'add' AND state IN ('queued', 'running', 'unknown')"),
-              postgresql_where=text("operation = 'add' AND state IN ('queued', 'running', 'unknown')")),
+              sqlite_where=text("operation IN ('add', 'remove') AND state IN ('queued', 'running', 'unknown')"),
+              postgresql_where=text("operation IN ('add', 'remove') AND state IN ('queued', 'running', 'unknown')")),
+        Index('uq_ops_marketing_active_create', 'platform_shop_id', unique=True,
+              sqlite_where=text("operation = 'create' AND state IN ('queued', 'running', 'unknown')"),
+              postgresql_where=text("operation = 'create' AND state IN ('queued', 'running', 'unknown')")),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
