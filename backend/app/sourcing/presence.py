@@ -26,6 +26,15 @@ class AccountStatus(Input):
     session_status: Literal['unverified', 'valid', 'expired', 'needs_verification'] = Field(alias='sessionStatus')
     session_checked_at: Annotated[int | None, Field(default=None, ge=0, strict=True, alias='sessionCheckedAt')]
     work_status: Literal['idle', 'working'] = Field(alias='workStatus')
+    latest_scene_id: Annotated[StrictStr | None, Field(default=None, max_length=120, alias='latestSceneId')]
+    latest_scene_at: Annotated[int | None, Field(default=None, ge=0, strict=True, alias='latestSceneAt')]
+
+    @field_validator('latest_scene_id')
+    @classmethod
+    def scene_id_no_control_characters(cls, value):
+        if value is not None and any(ord(ch) < 32 for ch in value):
+            raise ValueError('现场编号无效')
+        return value
 
     @field_validator('name')
     @classmethod

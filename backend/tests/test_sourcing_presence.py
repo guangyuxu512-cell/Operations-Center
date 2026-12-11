@@ -79,6 +79,16 @@ def test_presence_is_scoped_to_worker_and_never_accepts_session_material(tmp_pat
         current = client.get('/api/v1/sourcing/worker/overview', headers=admin).json()['items']
         assert current[0]['online'] is True and current[0]['accounts'] == []
         assert current[1]['online'] is False
+        scene = {**data, 'accounts':[{**data['accounts'][0], 'latestSceneId':'20261211T131200-19f0bf91-001',
+                                      'latestSceneAt':int(time.time())}]}
+        assert client.put(url, headers=first, json=scene).status_code == 204
+        account = client.get('/api/v1/sourcing/worker/overview', headers=admin).json()['items'][0]['accounts'][0]
+        assert account['latestSceneId'] == '20261211T131200-19f0bf91-001'
+        assert isinstance(account['latestSceneAt'], int)
+        bad_scene = {**data, 'accounts':[{**data['accounts'][0], 'latestSceneId':'bad\nscene'}]}
+        assert client.put(url, headers=first, json=bad_scene).status_code == 422
+        bad_scene_at = {**data, 'accounts':[{**data['accounts'][0], 'latestSceneAt':-1}]}
+        assert client.put(url, headers=first, json=bad_scene_at).status_code == 422
         future = {**data, 'accounts':[{**data['accounts'][0], 'sessionCheckedAt':int(time.time()) + 10000}]}
         assert client.put(url, headers=first, json=future).status_code == 204
         account = client.get('/api/v1/sourcing/worker/overview', headers=admin).json()['items'][0]['accounts'][0]
