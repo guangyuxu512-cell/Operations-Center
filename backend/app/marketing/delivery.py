@@ -198,6 +198,10 @@ class SingleSkuReceipt(Receipt):
     product_id: ProductId
     sku_id: ProductId
     activity_price_fen: int = Field(ge=1)
+    # Buyer-price preview recorded by the skill before writing (optional for
+    # receipts produced by older skill versions).
+    general_final_price_fen: int | None = Field(default=None, ge=0)
+    lowest_final_price_fen: int | None = Field(default=None, ge=0)
 
 
 class SingleAddData(Receipt):
