@@ -8,6 +8,7 @@ from ipaddress import ip_address
 import os
 from pathlib import Path
 import re
+from secrets import token_hex
 import shutil
 import socket
 import ssl
@@ -16,7 +17,7 @@ from time import monotonic
 from urllib.parse import urlsplit, urlunsplit
 
 from fastapi import APIRouter, HTTPException as ApiError, Request
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, Response
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 
@@ -210,17 +211,70 @@ class CaptureImageStorage:
                     temporary.unlink(missing_ok=True)
 
 
+def _image_response(image, request: Request):
+    """Keep HEAD and byte-range requests compatible with the previous FileResponse."""
+    contents = image.contents
+    headers = dict(image.headers)
+    range_header = request.headers.get('range')
+    if_range = request.headers.get('if-range')
+    if range_header is not None and (if_range is None or if_range in (headers['etag'], headers['last-modified'])):
+        unit, separator, spec = range_header.partition('=')
+        if not separator or unit.strip().lower() != 'bytes':
+            return Response('Invalid range', status_code=400)
+        parts = spec.split(',')
+        ranges = []
+        if len(parts) <= 100:
+            for part in parts:
+                match = re.fullmatch(r'\s*(\d*)\s*-\s*(\d*)\s*', part)
+                if not match or not any(match.groups()):
+                    continue
+                start, end = match.groups()
+                try:
+                    start = int(start) if start else max(len(contents) - int(end), 0)
+                    end = min(int(end) + 1, len(contents)) if end and match.group(1) else len(contents)
+                except ValueError:
+                    continue
+                if start >= len(contents):
+                    return Response(status_code=416, headers={'Content-Range': f'bytes */{len(contents)}'})
+                if start >= end:
+                    return Response('Invalid range', status_code=400)
+                ranges.append((start, end))
+            if not ranges:
+                return Response('Invalid range', status_code=400)
+        ranges.sort()
+        merged = []
+        for start, end in ranges:
+            if merged and start <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        if len(merged) == 1:
+            start, end = merged[0]
+            headers['content-range'] = f'bytes {start}-{end - 1}/{len(contents)}'
+            headers['content-length'] = str(end - start)
+            return Response(contents[start:end] if request.method != 'HEAD' else b'', status_code=206, headers=headers)
+        if len(merged) > 1:
+            boundary = token_hex(13)
+            content_type = headers['content-type']
+            body = b''.join(
+                (f'--{boundary}\r\nContent-Type: {content_type}\r\n'
+                 f'Content-Range: bytes {start}-{end - 1}/{len(contents)}\r\n\r\n').encode('ascii')
+                + contents[start:end] + b'\r\n' for start, end in merged
+            ) + f'--{boundary}--'.encode('ascii')
+            headers['content-type'] = f'multipart/byteranges; boundary={boundary}'
+            headers['content-length'] = str(len(body))
+            return Response(body if request.method != 'HEAD' else b'', status_code=206, headers=headers)
+    return Response(contents if request.method != 'HEAD' else b'', headers=headers)
+
+
 @router.get(MEDIA_ROUTE + '/{name}', response_class=FileResponse)
 @router.head(MEDIA_ROUTE + '/{name}', response_class=FileResponse)
-def get_image(name: str, request: Request):
+async def get_image(name: str, request: Request):
     storage = request.app.state.capture_image_storage
     try:
-        target = storage.locate(name) if storage else None
+        image = await request.app.state.capture_image_cache.get(storage, name) if storage else None
     except (OSError, ImageProcessingError):
         raise ApiError(503, '采集图片暂不可用') from None
-    if target is None:
+    if image is None:
         raise ApiError(404, '找不到采集图片')
-    return FileResponse(target, media_type=MIME_TYPES[target.suffix[1:]], headers={
-        'Cache-Control': 'public, max-age=31536000, immutable',
-        'X-Content-Type-Options': 'nosniff',
-    })
+    return _image_response(image, request)
