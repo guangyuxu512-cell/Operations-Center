@@ -10,6 +10,7 @@ from app.database import Database
 from app.security.api import router as token_router
 from app.selection.api import router as selection_router
 from app.selection.capture_images import CaptureImageStorage, router as capture_image_router
+from app.selection.capture_image_cache import CaptureImageCache
 from app.selection.capture_image_queue import run_forever as process_capture_images_forever
 from app.selection.worker_delivery import router as worker_delivery_router
 from app.selection.orchestrator import run_forever
@@ -56,6 +57,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             CaptureImageStorage(settings.capture_image_dir, settings.capture_image_base, local_schema=settings.local_schema,
                                 min_free_bytes=settings.capture_image_min_free_bytes)
             if settings.capture_image_dir and settings.capture_image_base else None)
+        app.state.capture_image_cache = CaptureImageCache()
         if settings.capture_image_processing_enabled and app.state.capture_image_storage is None:
             raise RuntimeError('采集图片处理需要配置可用的持久存储')
         if settings.selection_enabled:
