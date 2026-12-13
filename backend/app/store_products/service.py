@@ -18,6 +18,14 @@ SKILL_ID = 'douyin.merchant_products'
 STATES = ('on_sale', 'offline', 'forbidden', 'draft')
 PAGE_SIZE = 20
 MAX_ATTEMPTS = 3
+# Warehouse online/offline writes ship in merchant_products 2.0.0; older
+# skill versions only implement the read-only list operation.
+WAREHOUSE_MIN_SKILL = (2, 0, 0)
+
+
+def warehouse_available(shop) -> bool:
+    from app.selection.center_client import _supported_worker
+    return _supported_worker(getattr(shop, 'skill_version', ''), WAREHOUSE_MIN_SKILL)
 
 
 def require_unscoped(principal: Principal):

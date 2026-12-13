@@ -19,6 +19,7 @@ from app.rpa_queue.service import QueueConflict, claim as claim_task, current, p
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
 from app.store_products.worker_delivery import apply_store_result
 from app.marketing.delivery import apply_marketing_result
+from app.warehouse.delivery import apply_warehouse_result
 
 
 router = APIRouter(prefix='/internal/worker/v1/direct', tags=['operations-direct-worker'])
@@ -84,9 +85,16 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
-    if (capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation')
-            or capability_version not in (None, '2', '3')
-            or (capability_version and (executor != 'workstation' or capability != 'douyin.marketing'))):
+    # Marketing capability is workstation-only (v2 gift, v3 single-discount).
+    # Warehouse writes ride merchant_products v2 on either executor kind;
+    # executors that do not declare it never see pending_wh tasks.
+    if capability == 'douyin.marketing':
+        capability_ok = executor == 'workstation' and capability_version in (None, '2', '3')
+    elif capability == 'douyin.merchant_products':
+        capability_ok = capability_version == '2'
+    else:
+        capability_ok = capability is None and capability_version is None
+    if not capability_ok:
         raise HTTPException(422, '执行端能力无效')
     workstation = None
     if executor == 'workstation':
@@ -108,12 +116,13 @@ async def claim(request: Request, response: Response, session: Annotated[Session
         return Response(status_code=204, headers={'Cache-Control': 'no-store'})
     gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version in ('2', '3')
     single = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '3'
+    warehouse = capability == 'douyin.merchant_products' and capability_version == '2'
     task = claim_task(session, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
-                      allow_gift=gift, allow_single=single)
+                      allow_gift=gift, allow_single=single, allow_warehouse=warehouse)
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
-    if gift:
+    if gift or warehouse:
         response.headers['X-Operations-Capability-Version'] = capability_version
     return task if task else Response(status_code=204, headers=dict(response.headers))
 
@@ -171,6 +180,7 @@ async def receive(task_id: UUID, request: Request, response: Response,
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
         elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
+              and task.kind != 'warehouse'
               and not (task.kind == 'marketing'
                        and task.request.get('operation') in ('add', 'create', 'remove'))):
             # No platform request has occurred. Keep the same dispatch and
@@ -184,6 +194,7 @@ async def receive(task_id: UUID, request: Request, response: Response,
             task.credential_hash, task.lease_until, task.updated_at = None, now + delay, now
         else:
             context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
+                       'product_id': task.request.get('product_id'),
                        'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
             if task.kind == 'selection':
                 apply_selection_result(session, task_id, device_id, context, terminal, digest)
@@ -191,6 +202,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
                 apply_store_result(session, task_id, device_id, context, terminal, digest)
             elif task.kind == 'marketing':
                 apply_marketing_result(session, device_id, context, terminal)
+            elif task.kind == 'warehouse':
+                apply_warehouse_result(session, device_id, context, terminal)
             else:
                 raise HTTPException(409, '任务类型无效')
             task.state, task.payload_sha256 = 'done', digest

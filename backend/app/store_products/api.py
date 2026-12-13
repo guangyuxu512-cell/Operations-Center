@@ -35,7 +35,8 @@ async def shops(request: Request, principal: Reader):
         raise DomainError(503, '设备店铺清单暂不可用') from None
     return {'shops': [{'deviceId': row.device_id, 'deviceName': row.device_name, 'localShopId': row.local_shop_id,
         'platformShopId': row.platform_shop_id, 'shopName': row.shop_name,
-        'available': row.available, 'reason': row.reason} for row in rows]}
+        'available': row.available, 'reason': row.reason,
+        'warehouseAvailable': row.available and service.warehouse_available(row)} for row in rows]}
 
 
 @router.post('/store-product-syncs', status_code=202)

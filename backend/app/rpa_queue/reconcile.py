@@ -6,7 +6,7 @@ import time
 from sqlalchemy import select
 
 from app.rpa_queue.models import RpaTask
-from app.rpa_queue.service import expire_marketing_leases
+from app.rpa_queue.service import expire_write_leases
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionDispatch
 from app.store_products.models import StoreDispatch, StoreSync
@@ -21,7 +21,7 @@ async def tick(app, *, now: int | None = None) -> int:
         return 0
     now = int(time.time()) if now is None else now
     with app.state.database.sessions.begin() as session:
-        expired = expire_marketing_leases(session, now=now)
+        expired = expire_write_leases(session, now=now)
     with app.state.database.sessions() as session:
         kinds = set(session.scalars(select(RpaTask.kind).where(RpaTask.state == 'pending',
             RpaTask.kind.in_(('selection', 'store')),
