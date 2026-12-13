@@ -14,7 +14,7 @@ from app.rpa_queue.models import RpaTask
 
 LEASE_SECONDS = 180
 SKILLS = {'selection': 'douyin.compass_selection', 'store': 'douyin.merchant_products',
-          'marketing': 'douyin.marketing'}
+          'marketing': 'douyin.marketing', 'warehouse': 'douyin.merchant_products'}
 
 
 class QueueConflict(ValueError):
@@ -23,7 +23,11 @@ class QueueConflict(ValueError):
 
 def pending_state(kind: str, request: dict) -> str:
     # Old servers only claim "pending", so they cannot take a v2 gift task;
-    # single-discount tasks additionally require a v3 workstation.
+    # single-discount tasks additionally require a v3 workstation, and
+    # warehouse writes require a merchant_products v2 executor. Older
+    # executors therefore never claim a warehouse write they cannot perform.
+    if kind == 'warehouse':
+        return 'pending_wh'
     if kind == 'marketing' and request.get('promotion_type') == 'single_discount':
         return 'pending_v3'
     return 'pending_v2' if kind == 'marketing' and request.get('promotion_type') == 'newcomer_gift' else 'pending'
@@ -62,13 +66,24 @@ def _gap(previous: RpaTask, current: RpaTask) -> int:
     return lower + sample % (upper - lower + 1)
 
 
-def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
-    from app.marketing.models import MarketingRun
-    run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
-    if task.request.get('operation') in ('add', 'create', 'remove'):
+def _write_run(session: Session, task: RpaTask):
+    if task.kind == 'warehouse':
+        from app.warehouse.models import WarehouseRun
+        model = WarehouseRun
+    else:
+        from app.marketing.models import MarketingRun
+        model = MarketingRun
+    return session.scalar(select(model).where(model.id == task.dispatch_id).with_for_update())
+
+
+def _expire_write(session: Session, task: RpaTask, now: int) -> None:
+    run = _write_run(session, task)
+    if task.kind == 'warehouse' or task.request.get('operation') in ('add', 'create', 'remove'):
         # The platform may have committed a write even when the device went offline.
         if run is not None and run.state in ('queued', 'running'):
-            run.state, run.error_code, run.updated_at = 'unknown', 'MARKETING_RESULT_UNKNOWN', now
+            run.state, run.updated_at = 'unknown', now
+            run.error_code = ('WAREHOUSE_RESULT_UNKNOWN' if task.kind == 'warehouse'
+                              else 'MARKETING_RESULT_UNKNOWN')
         task.state, task.finished_at, task.updated_at = 'done', now, now
     else:
         if run is not None and run.state == 'running':
@@ -76,19 +91,24 @@ def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
         task.state, task.credential_hash, task.lease_until, task.updated_at = pending_state(task.kind, task.request), None, None, now
 
 
-def expire_marketing_leases(session: Session, *, now: int) -> int:
-    """Settle expired marketing attempts without waiting for a device to reconnect."""
-    expired = session.scalars(select(RpaTask).where(RpaTask.kind == 'marketing', RpaTask.state == 'running',
-        RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
+def expire_write_leases(session: Session, *, now: int) -> int:
+    """Settle expired write attempts without waiting for a device to reconnect."""
+    expired = session.scalars(select(RpaTask).where(RpaTask.kind.in_(('marketing', 'warehouse')),
+        RpaTask.state == 'running', RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for task in expired:
-        _expire_marketing(session, task, now)
+        _expire_write(session, task, now)
     session.flush()
     return len(expired)
 
 
+# Backwards-compatible alias for the marketing-only name.
+expire_marketing_leases = expire_write_leases
+
+
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False) -> dict | None:
+          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
+          allow_warehouse: bool = False) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
     if allow_single and not allow_gift:
@@ -101,35 +121,39 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for old in expired:
-        if old.kind == 'marketing':
-            _expire_marketing(session, old, now)
+        if old.kind in ('marketing', 'warehouse'):
+            _expire_write(session, old, now)
         else:
             old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
     session.flush()
     # Consider the oldest pending task for each shop. Limiting raw task rows
     # lets a backlog for one busy shop hide all work for other shops.
-    def unsupported(task):
-        if not allow_marketing:
-            return task.kind != 'marketing'
-        promotion = func.coalesce(task.request['promotion_type'].as_string(), 'full_discount')
-        if not allow_gift:
-            return or_(task.kind != 'marketing', promotion != 'newcomer_gift')
-        if not allow_single:
-            return or_(task.kind != 'marketing', promotion != 'single_discount')
-        return None
+    def claimable(task):
+        parts = [task.kind.notin_(('marketing', 'warehouse'))]
+        if allow_marketing:
+            promotion = func.coalesce(task.request['promotion_type'].as_string(), 'full_discount')
+            promotions = ['full_discount']
+            if allow_gift:
+                promotions.append('newcomer_gift')
+            if allow_single:
+                promotions.append('single_discount')
+            parts.append(and_(task.kind == 'marketing', promotion.in_(promotions)))
+        if allow_warehouse:
+            parts.append(task.kind == 'warehouse')
+        return or_(*parts)
 
     earlier = aliased(RpaTask)
-    earlier_filter, task_filter = unsupported(earlier), unsupported(RpaTask)
-    waiting_states = (('pending', 'pending_v2', 'pending_v3') if allow_single
-                      else ('pending', 'pending_v2') if allow_gift else ('pending',))
+    waiting_states = (['pending'] + (['pending_v2'] if allow_gift else [])
+                      + (['pending_v3'] if allow_single else [])
+                      + (['pending_wh'] if allow_warehouse else []))
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
         earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state.in_(waiting_states),
-        *([earlier_filter] if earlier_filter is not None else []),
+        claimable(earlier),
         or_(earlier.created_at < RpaTask.created_at,
             and_(earlier.created_at == RpaTask.created_at, earlier.id < RpaTask.id))))
     candidates = session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
         RpaTask.state.in_(waiting_states), or_(RpaTask.lease_until.is_(None), RpaTask.lease_until <= now),
-        *([task_filter] if task_filter is not None else []),
+        claimable(RpaTask),
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:
@@ -144,11 +168,10 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             continue
         task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
         task.lease_until, task.updated_at = now + LEASE_SECONDS, now
-        if task.kind == 'marketing':
-            from app.marketing.models import MarketingRun
-            run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())
+        if task.kind in ('marketing', 'warehouse'):
+            run = _write_run(session, task)
             if run is None or run.state not in ('queued', 'running'):
-                raise QueueConflict('marketing run is no longer available')
+                raise QueueConflict(f'{task.kind} run is no longer available')
             run.state, run.updated_at = 'running', now
         try:
             session.flush()
