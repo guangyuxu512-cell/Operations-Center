@@ -45,6 +45,15 @@ def upgrade():
     op.create_index('uq_ops_warehouse_active_product', 'ops_warehouse_runs',
                     ['platform_shop_id', 'product_id'], unique=True,
                     postgresql_where=active, sqlite_where=active)
+    # Production migrations may run as a superuser while the app connects as
+    # operations_center_app; without this grant the API 500s on first use
+    # (observed 2026-12-14). No-op where the role does not exist (tests/dev).
+    if op.get_bind().dialect.name == 'postgresql':
+        op.execute("""DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'operations_center_app') THEN
+                GRANT SELECT, INSERT, UPDATE, DELETE ON ops_warehouse_runs TO operations_center_app;
+            END IF;
+        END $$""")
 
 
 def downgrade():
