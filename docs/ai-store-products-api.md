@@ -4,6 +4,41 @@
 
 需授予 `store_product.read`（读取）、`store_product.sync`（发起同步）和按需的 `store_product.group`（管理自建分组）。限定在候选池分组的 Token 不自动获得店铺商品范围；需要独立的非候选分组限定 Token。旧 Token 的权限不会自动扩张。
 
+## 商品上下架和删除（候选，尚未启用）
+
+先同步店铺商品，再用 `GET /store-products?platformShopId=<平台店铺ID>&state=offline` 选取已下架商品。
+`warehouse` 同时含封禁商品，不能据此直接上架。需要下架时只选 `on_sale`。所有商品 ID 都使用十进制字符串。
+仅使用 `GET /store-product-shops` 返回的同一行设备和店铺标识。该行必须具备 `productActionsAvailable=true`。
+候选要求工作站至少 0.6.0-dev.120 且商品技能为 2.x，领取时还须双方确认商品协议 v2。旧版继续只读。
+
+除 `store_product.read` 外，每个动作单独授予下表权限。营销活动、商品分组、同步权限都不能操作在售状态。
+
+| 动作 | operation | 额外权限 | 限制 |
+| --- | --- | --- | --- |
+| 重新上架 | relist | store_product.relist | 仅已下架 |
+| 下架 | delist | store_product.delist | 仅售卖中 |
+| 删除 | delete | store_product.delete | 仅已下架，每次一件，必须另传与 productId 完全相同的 confirmDeleteId |
+
+单件用 `POST /store-product-actions`，请求体如下。示例均为占位符。
+
+```json
+{"requestKey":"<新UUID>","deviceId":"<设备UUID>","localShopId":"<本机店铺ID>","platformShopId":"<平台店铺ID>","operation":"relist","productId":"<商品ID>"}
+```
+
+多件上下架共用该入口，将 `productId` 换成 `"productIds":["<第一件ID>","<第二件ID>"]`。
+一次允许同一店铺 2–20 件，禁止重复或混入其他状态。整批校验后一次入队，工作站按同店节奏逐件在商品管理页操作。
+这是运营中心的批量入口。平台原生批量请求尚未验证。批次内各件独立结算，可能只有部分成功。
+
+HTTP 202 只代表受理。单件读 `actionId`，批次遍历 `items`，逐件查询 `GET /store-product-actions/{actionId}`。
+相同请求原样重发复用原单，不改变 ID 顺序。排队满 30 分钟未领取记为失败。新鲜页面重新查到该商品目标状态才是
+`succeeded`。没有查到商品不算删除成功。需要审核、登录或人工确认时不得重复点击。待核对 `unknown`
+会阻止同一商品再次操作。待执行已停止且人工已查明结果，持 `store_product.reconcile` 的人员才可调用
+`POST /store-product-actions/{actionId}/acknowledge`，使用 `{"observedState":"applied","executionStopped":true}`，
+也允许 `not_applied` 或 `other`。这只结束人工核对，不修改商品。之后按下文重新同步商品清单。
+
+运营中心迁移 `0034_store_actions` 以 `0033_single_discount` 为基础。变更前须备份并验证恢复。
+回退前停止新提交、排空待处理任务并核对未知结果。有商品操作历史时禁止降表，保留历史及兼容读端。
+
 ## 读取店铺与同步
 
 1. `GET /store-product-shops`：返回 `shops`，每项含 `deviceId`、`deviceName`、`localShopId`、`platformShopId`、`shopName`、`available` 和不可用原因。店铺来自 RPA 的本机映射，抖店商品读取不要求罗盘会话有效。启用直连后，仅支持具备对应技能、执行端版本不低于 0.5.28 的在线设备。

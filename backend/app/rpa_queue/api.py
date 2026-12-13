@@ -18,6 +18,7 @@ from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
 from app.store_products.worker_delivery import apply_store_result
+from app.store_products.actions import apply_result as apply_store_action
 from app.marketing.delivery import apply_marketing_result
 
 
@@ -78,13 +79,15 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                 instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
                 generation: str | None = Header(default=None, alias='X-Workstation-Generation'),
                 capability: str | None = Header(default=None, alias='X-Operations-Capability'),
-                capability_version: str | None = Header(default=None, alias='X-Operations-Capability-Version')):
+                capability_version: str | None = Header(default=None, alias='X-Operations-Capability-Version'),
+                product_version: str | None = Header(default=None, alias='X-Store-Product-Capability-Version')):
     if not request.app.state.settings.direct_rpa_enabled:
         raise HTTPException(404, '接口不存在')
     device_id, token, digest = _identity(authorization, device)
     if executor not in (None, 'workstation'):
         raise HTTPException(422, '执行端类型无效')
-    if (capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation')
+    if ((product_version is not None and (product_version != '2' or executor != 'workstation'))
+            or capability not in (None, 'douyin.marketing') or (capability and executor != 'workstation')
             or capability_version not in (None, '2', '3')
             or (capability_version and (executor != 'workstation' or capability != 'douyin.marketing'))):
         raise HTTPException(422, '执行端能力无效')
@@ -110,11 +113,13 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     single = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '3'
     task = claim_task(session, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
-                      allow_gift=gift, allow_single=single)
+                      allow_gift=gift, allow_single=single, allow_product_actions=product_version == '2')
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     if gift:
         response.headers['X-Operations-Capability-Version'] = capability_version
+    if product_version:
+        response.headers['X-Store-Product-Capability-Version'] = product_version
     return task if task else Response(status_code=204, headers=dict(response.headers))
 
 
@@ -171,6 +176,7 @@ async def receive(task_id: UUID, request: Request, response: Response,
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
         elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
+              and task.kind != 'store_action'
               and not (task.kind == 'marketing'
                        and task.request.get('operation') in ('add', 'create', 'remove'))):
             # No platform request has occurred. Keep the same dispatch and
@@ -189,6 +195,8 @@ async def receive(task_id: UUID, request: Request, response: Response,
                 apply_selection_result(session, task_id, device_id, context, terminal, digest)
             elif task.kind == 'store':
                 apply_store_result(session, task_id, device_id, context, terminal, digest)
+            elif task.kind == 'store_action':
+                apply_store_action(session, task, terminal)
             elif task.kind == 'marketing':
                 apply_marketing_result(session, device_id, context, terminal)
             else:

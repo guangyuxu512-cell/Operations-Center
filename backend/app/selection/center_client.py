@@ -45,6 +45,15 @@ class MappedShop(EligibleShop):
                 and _supported_worker(self.skill_version, (1, 1, 0)))
 
 
+def supports_workstation(value: str, minimum_dev: int) -> bool:
+    version = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?', value or '')
+    if not version:
+        return False
+    base = tuple(map(int, version.group(1, 2, 3)))
+    return base > (0, 6, 0) or (base == (0, 6, 0) and
+        (version.group(4) is None or int(version.group(4)) >= minimum_dev))
+
+
 def _supported_worker(value: str, minimum=(0, 5, 9)) -> bool:
     match = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:[-+].*)?', value or '')
     return bool(match and tuple(map(int, match.groups())) >= minimum)

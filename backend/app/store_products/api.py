@@ -1,3 +1,4 @@
+import time
 from typing import Annotated, Literal
 from uuid import UUID
 
@@ -10,9 +11,10 @@ from app.security.scoped_tokens import Principal
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _session
-from app.store_products.models import StoreSync
-from app.store_products.schemas import BatchGroupSelection, GroupInput, GroupSelection, SyncInput
-from app.store_products import service
+from app.marketing.schemas import ReconcileInput
+from app.store_products.models import StoreProductAction, StoreSync
+from app.store_products.schemas import ActionInput, BatchActionInput, BatchGroupSelection, GroupInput, GroupSelection, SyncInput
+from app.store_products import actions, service
 
 
 router = APIRouter(prefix='/api/v1', tags=['store-products'])
@@ -35,7 +37,57 @@ async def shops(request: Request, principal: Reader):
         raise DomainError(503, '设备店铺清单暂不可用') from None
     return {'shops': [{'deviceId': row.device_id, 'deviceName': row.device_name, 'localShopId': row.local_shop_id,
         'platformShopId': row.platform_shop_id, 'shopName': row.shop_name,
-        'available': row.available, 'reason': row.reason} for row in rows]}
+        'available': row.available, 'reason': row.reason,
+        'productActionsAvailable': actions.available(row)} for row in rows]}
+
+
+@router.post('/store-product-actions', status_code=202)
+async def create_action(body: ActionInput | BatchActionInput, request: Request, session: DatabaseSession, principal: Reader):
+    service.require_unscoped(principal)
+    if not principal.has('store_product.' + body.operation):
+        raise DomainError(403, '没有此商品操作权限')
+    previous = actions.existing(session, body)
+    if previous:
+        return previous
+    settings = request.app.state.settings
+    if not (settings.direct_rpa_enabled and settings.native_workstation_operations_enabled
+            and settings.center_origin and settings.center_token and settings.public_origin):
+        raise DomainError(503, '工作站商品操作尚未启用')
+    try:
+        rows = await CenterClient(settings, transport=getattr(request.app.state, 'center_transport', None)).mapped_shops(
+            include_unavailable=False, skill_id=service.SKILL_ID, require_compass=False)
+    except CenterError:
+        raise DomainError(503, '设备店铺清单暂不可用') from None
+    targets = [row for row in rows if actions.available(row) and
+               (row.device_id, row.local_shop_id, row.platform_shop_id) ==
+               (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
+    if len(targets) != 1:
+        raise DomainError(409, '工作站未具备商品操作能力或店铺不可用')
+    return actions.submit(session, body, principal.token_id or 'master')
+
+
+@router.get('/store-product-actions/{action_id}')
+def get_action(action_id: UUID, session: DatabaseSession, principal: Reader):
+    service.require_unscoped(principal)
+    row = session.get(StoreProductAction, str(action_id))
+    if row is None:
+        raise DomainError(404, '商品操作不存在')
+    return actions.view(row)
+
+
+@router.post('/store-product-actions/{action_id}/acknowledge')
+def reconcile_action(action_id: UUID, body: ReconcileInput, session: DatabaseSession,
+                     principal: Annotated[Principal, Depends(require_permission('store_product.reconcile'))]):
+    service.require_unscoped(principal)
+    row = session.get(StoreProductAction, str(action_id), with_for_update=True)
+    if row is None:
+        raise DomainError(404, '商品操作不存在')
+    if row.state != 'unknown':
+        raise DomainError(409, '该操作无需核对')
+    row.state, row.updated_at = 'resolved', int(time.time())
+    row.result = {'observedState': body.observed_state, 'actor': principal.token_id or 'master'}
+    session.commit()
+    return actions.view(row)
 
 
 @router.post('/store-product-syncs', status_code=202)

@@ -1,4 +1,4 @@
-from sqlalchemy import JSON, Boolean, ForeignKey, Index, Integer, String, UniqueConstraint, text
+from sqlalchemy import JSON, Boolean, CheckConstraint, ForeignKey, Index, Integer, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.selection.models import Base
@@ -26,6 +26,35 @@ class StoreProduct(Base):
     platform_data_fetched_at: Mapped[int | None] = mapped_column(Integer, nullable=True)
     visible: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     fetched_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class StoreProductAction(Base):
+    """商品操作与只读同步分开，待核对时同一商品不能再发起写入。"""
+    __tablename__ = 'ops_store_product_actions'
+    __table_args__ = (
+        UniqueConstraint('request_key', 'item_index', name='uq_store_action_request_item'),
+        CheckConstraint("operation IN ('relist', 'delist', 'delete')", name='ck_store_action_operation'),
+        CheckConstraint("state IN ('queued', 'running', 'succeeded', 'failed', 'unknown', 'resolved')",
+                        name='ck_store_action_state'),
+        Index('uq_store_action_live', 'platform_shop_id', 'product_id', unique=True,
+              sqlite_where=text("state IN ('queued', 'running', 'unknown')"),
+              postgresql_where=text("state IN ('queued', 'running', 'unknown')")),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_key: Mapped[str] = mapped_column(String(36))
+    item_index: Mapped[int] = mapped_column(Integer, server_default='0')
+    device_id: Mapped[str] = mapped_column(String(36))
+    local_shop_id: Mapped[str] = mapped_column(String(160))
+    platform_shop_id: Mapped[str] = mapped_column(String(160))
+    product_id: Mapped[str] = mapped_column(String(32))
+    operation: Mapped[str] = mapped_column(String(16))
+    actor: Mapped[str] = mapped_column(String(64))
+    state: Mapped[str] = mapped_column(String(16))
+    result: Mapped[dict | None] = mapped_column(JSON)
+    error_code: Mapped[str | None] = mapped_column(String(64))
+    created_at: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[int] = mapped_column(Integer)
 
 
 class StoreProductAssignment(Base):

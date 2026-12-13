@@ -1,6 +1,5 @@
 """Submit only device-bound, explicitly authorised marketing operations."""
 import time
-import re
 from typing import Annotated
 from uuid import UUID, uuid4
 
@@ -14,7 +13,7 @@ from app.marketing.schemas import ReconcileInput, RunInput
 from app.rpa_queue.service import enqueue
 from app.security.access import require_permission
 from app.security.scoped_tokens import Principal
-from app.selection.center_client import CenterClient, CenterError, _supported_worker
+from app.selection.center_client import CenterClient, CenterError, _supported_worker, supports_workstation
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _session
 
@@ -28,12 +27,7 @@ SKILL_ID = 'douyin.marketing'
 
 
 def _gift_available(shop):
-    version = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?', shop.workstation_version or '')
-    if not version or not _supported_worker(shop.skill_version, (2, 0, 0)):
-        return False
-    base = tuple(map(int, version.group(1, 2, 3)))
-    return base > (0, 6, 0) or (base == (0, 6, 0) and
-        (version.group(4) is None or int(version.group(4)) >= 113))
+    return supports_workstation(shop.workstation_version, 113) and _supported_worker(shop.skill_version, (2, 0, 0))
 
 
 def _single_available(shop):

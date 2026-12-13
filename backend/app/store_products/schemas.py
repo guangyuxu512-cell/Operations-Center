@@ -20,6 +20,38 @@ class SyncInput(Input):
     request_key: UUID = Field(alias='requestKey', default_factory=uuid4)
 
 
+ProductId = Annotated[str, Field(pattern=r'^[1-9][0-9]{0,31}$', strict=True)]
+
+
+class BatchActionInput(SyncInput):
+    request_key: UUID = Field(alias='requestKey')
+    operation: Literal['relist', 'delist']
+    product_ids: list[ProductId] = Field(alias='productIds', min_length=2, max_length=20)
+
+    @field_validator('product_ids')
+    @classmethod
+    def unique_ids(cls, values):
+        if len(set(values)) != len(values):
+            raise ValueError('商品 ID 不能重复')
+        return values
+
+
+class ActionInput(SyncInput):
+    request_key: UUID = Field(alias='requestKey')
+    operation: Literal['relist', 'delist', 'delete']
+    product_id: ProductId = Field(alias='productId')
+    confirm_delete_id: str | None = Field(default=None, alias='confirmDeleteId', strict=True)
+
+    @model_validator(mode='after')
+    def check_delete(self):
+        if self.operation == 'delete':
+            if self.confirm_delete_id != self.product_id:
+                raise ValueError('删除时请再次确认同一商品 ID')
+        elif 'confirm_delete_id' in self.model_fields_set:
+            raise ValueError('上下架不能携带删除确认')
+        return self
+
+
 class GroupInput(Input):
     name: str = Field(min_length=1, max_length=100)
 

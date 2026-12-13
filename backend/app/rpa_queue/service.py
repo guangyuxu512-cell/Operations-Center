@@ -1,4 +1,4 @@
-"""Device-bound queue shared by selection and store-product reads."""
+"""Device-bound queue for selection, store products and marketing."""
 from datetime import UTC, datetime
 import hashlib
 import hmac
@@ -10,11 +10,13 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
 from app.rpa_queue.models import RpaTask
+from app.store_products.models import StoreProductAction
 
 
 LEASE_SECONDS = 180
+PRODUCT_QUEUE_TTL = 30 * 60
 SKILLS = {'selection': 'douyin.compass_selection', 'store': 'douyin.merchant_products',
-          'marketing': 'douyin.marketing'}
+          'marketing': 'douyin.marketing', 'store_action': 'douyin.merchant_products'}
 
 
 class QueueConflict(ValueError):
@@ -22,6 +24,8 @@ class QueueConflict(ValueError):
 
 
 def pending_state(kind: str, request: dict) -> str:
+    if kind == 'store_action':
+        return 'pending_action'
     # Old servers only claim "pending", so they cannot take a v2 gift task;
     # single-discount tasks additionally require a v3 workstation.
     if kind == 'marketing' and request.get('promotion_type') == 'single_discount':
@@ -76,19 +80,40 @@ def _expire_marketing(session: Session, task: RpaTask, now: int) -> None:
         task.state, task.credential_hash, task.lease_until, task.updated_at = pending_state(task.kind, task.request), None, None, now
 
 
-def expire_marketing_leases(session: Session, *, now: int) -> int:
-    """Settle expired marketing attempts without waiting for a device to reconnect."""
-    expired = session.scalars(select(RpaTask).where(RpaTask.kind == 'marketing', RpaTask.state == 'running',
-        RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
+def _expire(session: Session, task: RpaTask, now: int) -> None:
+    if task.kind == 'store_action':
+        # 已领取的商品写操作不能按商品列表读取的规则重新派发。
+        action = session.get(StoreProductAction, task.dispatch_id, with_for_update=True)
+        if action and action.state == 'queued' and task.attempt == 0:
+            action.state, action.error_code, action.updated_at = 'failed', 'PRODUCT_QUEUE_EXPIRED', now
+        elif action and action.state == 'running':
+            action.state, action.error_code, action.updated_at = 'unknown', 'PRODUCT_ACTION_UNKNOWN', now
+        task.state, task.finished_at, task.updated_at = 'done', now, now
+    elif task.kind == 'marketing':
+        _expire_marketing(session, task, now)
+    else:
+        task.state, task.credential_hash, task.lease_until, task.updated_at = 'pending', None, None, now
+
+
+def _overdue(now):
+    return or_(and_(RpaTask.state == 'running', RpaTask.lease_until <= now),
+               and_(RpaTask.state == 'pending_action', RpaTask.created_at <= now - PRODUCT_QUEUE_TTL))
+
+
+def expire_write_leases(session: Session, *, now: int) -> int:
+    """Settle write leases even if the workstation never reconnects."""
+    expired = session.scalars(select(RpaTask).where(RpaTask.kind.in_(('marketing', 'store_action')),
+        _overdue(now)).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for task in expired:
-        _expire_marketing(session, task, now)
+        _expire(session, task, now)
     session.flush()
     return len(expired)
 
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False) -> dict | None:
+          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
+          allow_product_actions: bool = False) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
     if allow_single and not allow_gift:
@@ -97,14 +122,10 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     device_id = str(UUID(device_id))
     # A fenced attempt may be redelivered only after its lease expires. A late
     # result from that attempt is rejected and cannot replace the new receipt.
-    expired = session.scalars(select(RpaTask).where(RpaTask.state == 'running',
-        RpaTask.lease_until <= now).order_by(RpaTask.lease_until)
+    expired = session.scalars(select(RpaTask).where(_overdue(now)).order_by(RpaTask.lease_until)
         .with_for_update(skip_locked=True).limit(100)).all()
     for old in expired:
-        if old.kind == 'marketing':
-            _expire_marketing(session, old, now)
-        else:
-            old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
+        _expire(session, old, now)
     session.flush()
     # Consider the oldest pending task for each shop. Limiting raw task rows
     # lets a backlog for one busy shop hide all work for other shops.
@@ -122,6 +143,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     earlier_filter, task_filter = unsupported(earlier), unsupported(RpaTask)
     waiting_states = (('pending', 'pending_v2', 'pending_v3') if allow_single
                       else ('pending', 'pending_v2') if allow_gift else ('pending',))
+    if allow_product_actions:
+        waiting_states += ('pending_action',)
     has_earlier = exists(select(1).where(earlier.device_id == RpaTask.device_id,
         earlier.platform_shop_id == RpaTask.platform_shop_id, earlier.state.in_(waiting_states),
         *([earlier_filter] if earlier_filter is not None else []),
@@ -133,6 +156,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     for task in candidates:
+        if task.kind == 'store_action' and task.created_at <= now - PRODUCT_QUEUE_TTL:
+            continue
         running = session.scalar(select(RpaTask.id).where(RpaTask.platform_shop_id == task.platform_shop_id,
                                                           RpaTask.state == 'running').limit(1))
         if running is not None:
@@ -144,6 +169,11 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             continue
         task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
         task.lease_until, task.updated_at = now + LEASE_SECONDS, now
+        if task.kind == 'store_action':
+            action = session.get(StoreProductAction, task.dispatch_id, with_for_update=True)
+            if not allow_product_actions or action is None or action.state != 'queued' or task.attempt != 1:
+                raise QueueConflict('store action is no longer available')
+            action.state, action.updated_at = 'running', now
         if task.kind == 'marketing':
             from app.marketing.models import MarketingRun
             run = session.scalar(select(MarketingRun).where(MarketingRun.id == task.dispatch_id).with_for_update())

@@ -16,6 +16,9 @@ from app.rpa_queue.service import claim, enqueue
 from app.reporting.models import ReportingOutbox
 from app.selection.models import Group, READY_GROUP_ID, SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy
 from app.selection.schedules import trigger_once
+from app.store_products import actions
+from app.store_products.models import StoreProduct, StoreProductAction
+from app.store_products.schemas import ActionInput
 
 
 @pytest.fixture
@@ -33,7 +36,8 @@ def pg_sessions():
         connection.execute(text(f'CREATE SCHEMA "{schema}"'))
     engine = create_engine(parsed.update_query_dict({'options': '-csearch_path=' + schema}))
     tables = [Group.__table__, Strategy.__table__, SelectionRun.__table__, SelectionSchedule.__table__,
-              SelectionScheduleRun.__table__, RpaTask.__table__, ReportingOutbox.__table__]
+              SelectionScheduleRun.__table__, RpaTask.__table__, ReportingOutbox.__table__,
+              StoreProduct.__table__, StoreProductAction.__table__]
     try:
         for table in tables:
             table.create(engine)
@@ -46,6 +50,32 @@ def pg_sessions():
         with admin.begin() as connection:
             connection.execute(text(f'DROP SCHEMA "{schema}" CASCADE'))
         admin.dispose()
+
+
+def test_product_write_one_submission_and_one_claim(pg_sessions):
+    body = ActionInput(device_id=uuid4(), local_shop_id='local', platform_shop_id='123', product_id='12',
+                       operation='delete', confirm_delete_id='12', request_key=uuid4())
+    with pg_sessions.begin() as session:
+        session.add(StoreProduct(platform_shop_id='123', product_id='12', name='测试',
+                                 state='offline', visible=True, fetched_at=1))
+    barrier = Barrier(4)
+
+    def submit(_):
+        with pg_sessions() as session:
+            barrier.wait(timeout=10)
+            return actions.submit(session, body, 'test')['actionId']
+
+    def take(_):
+        with pg_sessions.begin() as session:
+            barrier.wait(timeout=10)
+            return claim(session, str(body.device_id), 'a' * 64, allow_product_actions=True)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        assert len(set(pool.map(submit, range(4)))) == 1
+        assert sum(task is not None for task in pool.map(take, range(4))) == 1
+    with pg_sessions() as session:
+        assert session.scalars(select(RpaTask.attempt)).all() == [1]
+        assert session.scalars(select(StoreProductAction.state)).all() == ['running']
 
 
 def test_two_devices_cannot_claim_the_same_shop_concurrently(pg_sessions):
