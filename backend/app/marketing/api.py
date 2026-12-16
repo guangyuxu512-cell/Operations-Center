@@ -41,6 +41,12 @@ def _single_available(shop):
     return _gift_available(shop) and _supported_worker(shop.skill_version, (3, 0, 0))
 
 
+def _gift_create_available(shop):
+    # Creating a newcomer-gift activity needs skill 3.1.0 on the v3 tier;
+    # older gift skills only list and add to existing activities.
+    return _gift_available(shop) and _supported_worker(shop.skill_version, (3, 1, 0))
+
+
 def _unscoped(principal: Principal):
     if principal.groups is not None:
         raise DomainError(403, '限定候选分组的 Token 不能访问店铺营销')
@@ -80,6 +86,7 @@ async def shops(request: Request, principal: Reader):
                        'localShopId': row.local_shop_id, 'platformShopId': row.platform_shop_id,
                        'shopName': row.shop_name, 'available': row.available, 'reason': row.reason,
                        'newcomerGiftAvailable': row.available and _gift_available(row),
+                       'newcomerGiftCreateAvailable': row.available and _gift_create_available(row),
                        'singleDiscountAvailable': row.available and _single_available(row)}
                       for row in rows if row.executor_kind == 'workstation']}
 
@@ -104,20 +111,28 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
               == (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
     if len(chosen) != 1:
         raise DomainError(409, '所选工作站或店铺当前不可用')
+    if body.promotion_type == 'newcomer_gift' and body.operation == 'create' \
+            and not _gift_create_available(chosen[0]):
+        raise DomainError(409, '工作站尚未安装新人礼金新建能力')
     if body.promotion_type == 'newcomer_gift' and not _gift_available(chosen[0]):
         raise DomainError(409, '工作站尚未安装新人礼金能力')
     if body.promotion_type == 'single_discount' and not _single_available(chosen[0]):
         raise DomainError(409, '工作站尚未安装普通降价促销能力')
     now = int(time.time())
     snapshot = body.model_dump(mode='json', by_alias=True)
+    gift_create = body.promotion_type == 'newcomer_gift' and body.operation == 'create'
     if body.promotion_type == 'full_discount':
         # Keep old requests readable by the earlier Operations release on rollback.
         snapshot.pop('promotionType')
         snapshot.pop('giftProducts')
-    if body.promotion_type != 'single_discount':
+    if body.promotion_type != 'single_discount' and not gift_create:
         snapshot.pop('discountProducts')
         snapshot.pop('title')
         snapshot.pop('durationDays')
+    if gift_create:
+        snapshot.pop('discountProducts')
+    else:
+        snapshot.pop('renewSwitchOn')
     run = MarketingRun(id=str(uuid4()), request_key=str(body.request_key), device_id=str(body.device_id),
                        local_shop_id=body.local_shop_id, platform_shop_id=body.platform_shop_id,
                        operation=body.operation, activity_id=body.activity_id,
@@ -140,11 +155,16 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
             payload.update(activity_id=body.activity_id, product_ids=body.product_ids)
     elif body.promotion_type == 'newcomer_gift':
         payload['promotion_type'] = 'newcomer_gift'
-        if body.activity_id is not None:
-            payload['activity_id'] = body.activity_id
-        if body.operation == 'add':
-            payload['gift_products'] = [item.model_dump() for item in body.gift_products]
+        if body.operation == 'create':
+            payload.update(title=body.title, duration_days=body.duration_days,
+                           renew_switch_on=body.renew_switch_on,
+                           gift_products=[item.model_dump() for item in body.gift_products])
+        elif body.operation == 'add':
+            payload.update(activity_id=body.activity_id,
+                           gift_products=[item.model_dump() for item in body.gift_products])
         else:
+            if body.activity_id is not None:
+                payload['activity_id'] = body.activity_id
             payload.update(page=body.page, page_size=body.page_size)
     elif body.operation == 'add':
         payload.update(activity_id=body.activity_id, discount_tenths=int(body.discount * 10),

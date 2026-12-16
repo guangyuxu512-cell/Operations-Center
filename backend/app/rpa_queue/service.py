@@ -23,12 +23,16 @@ class QueueConflict(ValueError):
 
 def pending_state(kind: str, request: dict) -> str:
     # Old servers only claim "pending", so they cannot take a v2 gift task;
-    # single-discount tasks additionally require a v3 workstation, and
-    # warehouse writes require a merchant_products v2 executor. Older
-    # executors therefore never claim a warehouse write they cannot perform.
+    # single-discount tasks and newcomer-gift creation additionally require a
+    # v3 workstation (the skill 3.1.0 floor for gift creation is enforced at
+    # submission, and the queue is device-bound), and warehouse writes
+    # require a merchant_products v2 executor. Older executors therefore
+    # never claim a write they cannot perform.
     if kind == 'warehouse':
         return 'pending_wh'
-    if kind == 'marketing' and request.get('promotion_type') == 'single_discount':
+    if kind == 'marketing' and (request.get('promotion_type') == 'single_discount'
+                                 or (request.get('promotion_type') == 'newcomer_gift'
+                                     and request.get('operation') == 'create')):
         return 'pending_v3'
     return 'pending_v2' if kind == 'marketing' and request.get('promotion_type') == 'newcomer_gift' else 'pending'
 
