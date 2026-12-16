@@ -12,7 +12,6 @@ from fastapi import HTTPException
 from pydantic import Field
 from sqlalchemy import select
 
-from app.selection.attribute_backfill import with_supplement
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
@@ -20,7 +19,8 @@ from app.selection.service import DomainError
 from app.selection.worker_delivery import _safe_origin
 from app.sourcing.models import SkuPricingPlan, SourcingDraft, SourcingTransfer
 from app.sourcing.capture_metadata import captured_attributes, resolve_source_category
-from app.sourcing.sku_codes import merchant_code, with_merchant_codes
+from app.sourcing.captured_product import projected_payload
+from app.sourcing.sku_codes import merchant_code
 
 
 class TransferInput(Input):
@@ -46,9 +46,7 @@ def _digest(value):
 
 
 def make_product(candidate, capture, draft, group_id, draft_hash, session=None, category=None):
-    payload = with_merchant_codes(candidate, capture.payload, session)
-    if session is not None:
-        payload = with_supplement(session, capture, payload)
+    payload = projected_payload(session, candidate, capture)
     if candidate.platform != 'douyin' or not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集商品身份不一致')
     title = payload.get('title')

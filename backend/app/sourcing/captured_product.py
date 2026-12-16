@@ -2,6 +2,8 @@
 
 from app.selection.attribute_backfill import with_supplement
 from app.selection.candidate_context import source_category_for_candidate
+from app.selection.capture_images import image_slots
+from app.selection.capture_links import replacements
 from app.selection.models import CapturedProduct
 from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.service import DomainError
@@ -20,11 +22,24 @@ def _sku_images(sku):
     return images
 
 
+def projected_payload(session, candidate, captured):
+    # with_merchant_codes returns a private copy. Never edit the stored receipt.
+    payload = with_merchant_codes(candidate, captured.payload, session)
+    if session is None or not isinstance(payload, dict):
+        return payload
+    slots = list(image_slots(payload))
+    links = replacements(session, (item[key] for item, key in slots))
+    for item, key in slots:
+        if item[key] in links:
+            item[key] = links[item[key]]
+    return with_supplement(session, captured, payload)
+
+
 def project(session, candidate):
     captured = session.get(CapturedProduct, candidate.id)
     if captured is None:
         return None
-    payload = with_supplement(session, captured, with_merchant_codes(candidate, captured.payload, session))
+    payload = projected_payload(session, candidate, captured)
     if not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集资料与候选商品不一致')
     skus = payload.get('skus')
@@ -72,6 +87,14 @@ def project(session, candidate):
     return {'state': 'available', 'product': product}
 
 
+def _original(session, choices, image):
+    # Old clients and already queued jobs retain the original identity for deduplication.
+    if image is None or image in choices:
+        return image
+    links = replacements(session, choices)
+    return next((url for url in choices if links.get(url) == image), image)
+
+
 def search_image(session, candidate, sku_id=None, image=None):
     """Resolve an explicitly chosen image from this product's captured receipt."""
     captured = session.get(CapturedProduct, candidate.id)
@@ -98,6 +121,7 @@ def search_image(session, candidate, sku_id=None, image=None):
             raise DomainError(409, '该 SKU 没有采集到图片')
         if image is None and len(choices) != 1:
             raise DomainError(409, '该 SKU 有多张图片，请指定 imageUrl')
+        image = _original(session, choices, image)
         if image is not None and image not in choices:
             raise DomainError(409, '指定图片不属于该 SKU')
         selected = image if image is not None else choices[0]
@@ -109,6 +133,7 @@ def search_image(session, candidate, sku_id=None, image=None):
         for sku in skus:
             if isinstance(sku, dict):
                 choices.extend(_sku_images(sku))
+        image = _original(session, choices, image)
         if image not in choices:
             raise DomainError(409, '指定图片不属于当前商品采集资料')
         selected = image

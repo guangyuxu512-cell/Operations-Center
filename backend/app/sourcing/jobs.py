@@ -16,6 +16,7 @@ from sqlalchemy.exc import IntegrityError
 from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
+from app.selection.capture_links import public_copy
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.schemas import Input
@@ -188,7 +189,7 @@ def _worker(principal):
         raise DomainError(403, '请使用独立的 1688 Worker Token')
 
 
-def _view(job):
+def _view(job, session):
     result = {'jobId':job.id, 'candidateId':job.candidate_id, 'captureVersion':job.capture_sha256,
             'operation':job.operation, 'offerId':job.offer_id, 'state':job.state,
             'result':job.result, 'errorCode':job.error_code, 'attempts':job.attempts}
@@ -200,7 +201,7 @@ def _view(job):
     if job.source_sku_id is not None:
         result['skuId'] = job.source_sku_id
     if job.source_image_url is not None:
-        result['imageUrl'] = job.source_image_url
+        result['imageUrl'] = public_copy(session, job.source_image_url)
     return result
 
 
@@ -229,7 +230,7 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
         SourcingJob.state.in_(['queued', 'running', 'waiting']))
         .order_by(SourcingJob.created_at.desc()))
     if existing:
-        return _view(existing)
+        return _view(existing, svc.session)
     now = int(time.time())
     job = SourcingJob(id=str(uuid4()), candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
         operation=body.operation, offer_id=body.offer_id, source_sku_id=body.sku_id,
@@ -237,7 +238,7 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
         state='queued', attempts=0, created_at=now, updated_at=now)
     svc.session.add(job)
     svc.commit()
-    return _view(job)
+    return _view(job, svc.session)
 
 
 @router.get('/candidates/{candidate_id}/sourcing/jobs/{job_id}')
@@ -249,7 +250,7 @@ def get_job(candidate_id: UUID, job_id: UUID, svc: Service,
     job = svc.session.get(SourcingJob, str(job_id))
     if job is None or job.candidate_id != str(candidate_id):
         raise DomainError(404, '货源任务不存在')
-    return _view(job)
+    return _view(job, svc.session)
 
 
 @router.post('/sourcing/worker/claim')
@@ -335,7 +336,8 @@ def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depend
                 job.state, job.error_code, job.updated_at = 'failed', 'SOURCE_IMAGE_UNAVAILABLE', now
                 svc.commit()
                 return {'job':None}
-    data = _view(job)
+        image = public_copy(svc.session, image)
+    data = _view(job, svc.session)
     data.update({'leaseId':job.lease_id, 'leaseUntil':job.lease_until, 'imageUrl':image})
     return {'job':data}
 

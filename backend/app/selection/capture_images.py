@@ -46,13 +46,17 @@ class ImageProcessingError(Exception):
 def image_slots(product):
     """Yield image positions exactly as provided by the collector."""
     for key in ('mainImages', 'detailImages'):
-        for index, _ in enumerate(product[key]):
-            yield product[key], index
-    for sku in product['skus']:
+        if isinstance(product.get(key), list):
+            for index, value in enumerate(product[key]):
+                if isinstance(value, str):
+                    yield product[key], index
+    for sku in product.get('skus') or []:
+        if not isinstance(sku, dict):
+            continue
         if sku.get('image'):
             yield sku, 'image'
-        for spec in sku['specs']:
-            if spec.get('image'):
+        for spec in sku.get('specs') or []:
+            if isinstance(spec, dict) and spec.get('image'):
                 yield spec, 'image'
 
 
