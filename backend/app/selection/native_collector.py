@@ -9,7 +9,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.security.scoped_tokens import Principal
-from app.selection.attribute_backfill import with_supplement
+from app.selection.capture_links import replacements
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.capture_completeness import missing_fields, missing_in, repair_blocker, summary_columns
 from app.selection.capture_images import image_slots
@@ -43,8 +43,10 @@ def collection_views(session, ids):
                  .outerjoin(CapturedProduct, and_(CapturedProduct.submission_id == NativeCollectionJob.id,
                                                   CapturedProduct.candidate_id == NativeCollectionJob.candidate_id))
                  .where(NativeCollectionJob.candidate_id.in_(ids)))
-    return {row.candidate_id: (read(row, missing_fields(title, image) if captured else ()), title, image)
-            for row, captured, title, image in session.execute(statement)}
+    rows = session.execute(statement).all()
+    links = replacements(session, (image for _, _, _, image in rows))
+    return {row.candidate_id: (read(row, missing_fields(title, image) if captured else ()), title, links.get(image, image))
+            for row, captured, title, image in rows}
 
 
 def _worker_allowed(principal: Principal):
@@ -136,8 +138,8 @@ def capture(service: SelectionService, principal: Principal, candidate_id: str):
     row = service.session.get(CapturedProduct, candidate.id)
     if row is None:
         raise DomainError(404, '该商品还没有采集资料')
-    from app.sourcing.sku_codes import with_merchant_codes
-    product = with_supplement(service.session, row, with_merchant_codes(candidate, row.payload, service.session))
+    from app.sourcing.captured_product import projected_payload
+    product = projected_payload(service.session, candidate, row)
     category = source_category_for_candidate(service.session, candidate)
     if category:
         product = {**product, 'sourceCategory': category}

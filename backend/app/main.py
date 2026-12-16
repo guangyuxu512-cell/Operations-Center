@@ -18,6 +18,7 @@ from app.selection.collector_sync import run_forever as sync_collection_forever
 from app.selection.service import DomainError
 from app.sourcing.api import router as sourcing_router
 from app.sourcing.api import lookup_router as sourcing_lookup_router
+from app.sourcing.image_link_sync import run_forever as sync_library_images
 from app.sourcing.jobs import router as sourcing_jobs_router
 from app.sourcing.presence import router as sourcing_presence_router
 from app.sourcing.releases import router as sourcing_releases_router
@@ -53,6 +54,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         direct_reconcile = None
         reporting = None
         image_queue = None
+        image_links = None
         if bool(settings.capture_image_dir) != bool(settings.capture_image_base):
             raise RuntimeError('采集图片存储与公开地址需要同时配置')
         app.state.capture_image_storage = (
@@ -81,9 +83,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.capture_image_processing_enabled:
             image_queue = asyncio.create_task(process_capture_images_forever(app.state.database, app.state.capture_image_storage),
                                               name='operations-capture-images')
+        if settings.capture_image_base and settings.product_library_origin and settings.product_library_token_file:
+            image_links = asyncio.create_task(sync_library_images(app.state.database, settings),
+                                              name='operations-library-image-links')
         try:
             yield
         finally:
+            if image_links is not None:
+                image_links.cancel()
+                with suppress(asyncio.CancelledError):
+                    await image_links
             if dispatcher is not None:
                 dispatcher.cancel()
                 with suppress(asyncio.CancelledError):

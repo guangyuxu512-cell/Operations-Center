@@ -1,6 +1,6 @@
 from uuid import NAMESPACE_URL, uuid5
 
-from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
+from sqlalchemy import Boolean, CheckConstraint, ForeignKey, Index, Integer, JSON, String, Text, UniqueConstraint, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -283,6 +283,13 @@ class CapturedProduct(Base):
     # The original collector receipt keeps its digest when the local SKU list is edited.
     original_payload_sha256: Mapped[str | None] = mapped_column(String(64))
     captured_at: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class CaptureImageLink(Base):
+    __tablename__ = 'ops_capture_image_links'
+    source_url: Mapped[str] = mapped_column(Text, primary_key=True)
+    cdn_url: Mapped[str] = mapped_column(Text, nullable=False)
+    verified_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class CaptureCorrection(Base):
