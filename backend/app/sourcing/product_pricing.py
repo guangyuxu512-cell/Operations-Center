@@ -68,6 +68,16 @@ class PricingContext:
         correction = self.correction(sku_id)
         return correction['listingAmount'] if correction else self.prior_listing(sku_id)
 
+    def normal_price(self, sku_id, discount):
+        correction = self.correction(sku_id)
+        if correction and discount:
+            return corrected_normal(correction, discount)
+        plan = self.current_plan(sku_id)
+        if plan:
+            return plan.normal_price
+        listing = self.prior_listing(sku_id)
+        return normal_price_for_listing(listing, discount) if listing is not None and discount else None
+
     def correction_stale(self, sku_id):
         match = self.matches.get(sku_id)
         return bool(self.transfer and self.transfer.product_id and match and isinstance(match.ai_info, dict)
@@ -113,10 +123,7 @@ def read(svc, principal, candidate_id):
         listing = None if correction_stale else context.pricing_listing(sku_id)
         if listing is None and plan is not None and not correction_stale:
             listing = plan.listing_price
-        normal = (corrected_normal(correction, promo.discount) if correction and promo.discount else
-                  plan.normal_price if plan and not correction_stale else None)
-        if normal is None and listing is not None and promo.discount:
-            normal = normal_price_for_listing(listing, promo.discount)
+        normal = None if correction_stale else context.normal_price(sku_id, promo.discount)
         selected = context.matches.get(sku_id)
         matched = context.matched(sku_id) and not correction_stale
         shipping = selected_shipping(selected, correction) if not correction_stale else None
@@ -152,7 +159,11 @@ def save(svc, principal, candidate_id, body):
     if any(not context.matched(sku_id) for sku_id in requested):
         raise DomainError(409, '请先匹配需要定价的 SKU')
     if context.transfer and requested:
-        raise DomainError(409, '商品已转入商品库，请按现有上货价测算优惠')
+        # Clients may echo the prices from GET while correcting the shared gift stages.
+        if body.discount_zhe != promo.discount or any(
+                price != context.normal_price(sku_id, promo.discount) for sku_id, price in requested.items()):
+            raise DomainError(409, '商品已转入商品库，请按现有上货价测算优惠')
+        requested.clear()
     largest_gift = max((stage.gift for stage in body.stages), default=Decimal(0))
     prices = {}
     for sku_id in context.skus:
@@ -163,6 +174,9 @@ def save(svc, principal, candidate_id, body):
         if sku_id in requested:
             normal = requested[sku_id]
             listing = listing_price(normal, body.discount_zhe)
+        elif context.transfer and current and body.discount_zhe == promo.discount:
+            normal = context.normal_price(sku_id, promo.discount)
+            listing = current.listing_price
         elif current is not None and not context.transfer:
             normal = current.normal_price
             listing = listing_price(normal, body.discount_zhe)

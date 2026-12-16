@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import select
 
 from app.selection.models import CapturedProduct, NativeCollectionJob
-from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourceMatch, SourcingDraft, SourcingJob
+from app.sourcing.models import ProductPricingPlan, SkuPricingPlan, SourceMatch, SourcingDraft, SourcingJob, SourcingTransfer
 from test_sourcing import candidate, setup_app
 from test_sourcing_pricing import prepared
 
@@ -111,6 +111,69 @@ def test_shared_stages_atomic_prices_and_transfer(tmp_path):
         lookup = client.get(url, headers=admin).json()
         assert lookup['discountZhe'] == '6.00' and lookup['stages'][0]['buyerPrice'] == '19.00'
         assert lookup['listingPrice'] == '40.00' and len(submitted) == 1
+
+
+def test_gifts_are_whole_yuan_on_both_write_paths(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        _, _, base, _ = prepared(client, admin)
+        product, sku = base + '/pricing-plan', base + '/skus/white/pricing-plan'
+        body = plan_body(gifts=(0,), with_prices=False)
+        del body['skuPrices']
+        for invalid in ('4.19', 5.75, '0.001', -1, True):
+            body['stages'][0]['gift'] = invalid
+            assert client.put(product, headers=admin, json=body).status_code == 422
+            assert client.put(sku, headers=admin, json={**body, 'normalPrice':'15.06'}).status_code == 422
+        assert client.get(product, headers=admin).json()['version'] == 0
+        body['stages'][0]['gift'] = 6
+        body['discountZhe'] = '5.25'
+        saved = client.put(sku, headers=admin, json={**body, 'normalPrice':'15.06'})
+        assert saved.status_code == 200
+        assert saved.json()['stages'][0]['buyerPrice'] == '9.06'
+        assert saved.json()['discountZhe'] == '5.25'
+
+
+def test_fix_legacy_gifts_after_transfer_with_unchanged_sku_prices(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        candidate_id, base, _ = multiple_skus(client, admin)
+        url = base + '/pricing-plan'
+        body = plan_body(gifts=(6, 4, 2))
+        body['skuPrices'][0]['normalPrice'] = '15.06'
+        assert client.put(url, headers=admin, json=body).status_code == 200
+        with app.state.database.sessions.begin() as session:
+            session.get(ProductPricingPlan, candidate_id).stages = plan_body(gifts=('5.75', '4.19', '2.00'))['stages']
+            session.add(SourcingTransfer(candidate_id=candidate_id, capture_sha256='a'*64,
+                draft_sha256='b'*64, updated_at=1))
+            draft = session.get(SourcingDraft, candidate_id).payload
+        body['expectedVersion'] = 1
+        assert client.put(url, headers=admin, json=body).status_code == 409
+        with app.state.database.sessions.begin() as session:
+            session.get(SourcingTransfer, candidate_id).product_id = 'manual:12345678'
+
+        old = client.get(url, headers=admin).json()
+        assert [s['gift'] for s in old['stages']] == ['5.75', '4.19', '2.00']
+        assert client.put(url, headers=admin, json={**body, 'stages':old['stages']}).status_code == 422
+        for change in ({'skuPrices':[{'skuId':'black', 'normalPrice':'24.01'}]},
+                       {'discountZhe':'6'}, {'captureVersion':'c'*64}, {'expectedVersion':0}):
+            assert client.put(url, headers=admin, json={**body, **change}).status_code == 409
+        assert client.put(url, headers=admin, json={**body, 'stages':[{'name':'阶段', 'gift':16}]}).status_code == 422
+        assert client.get(url, headers=admin).json() == old
+
+        saved = client.put(url, headers=admin, json=body)
+        assert saved.status_code == 200, saved.text
+        result = client.get(url, headers=admin).json()
+        assert result == saved.json() and result['version'] == 2
+        assert result['skus'] == old['skus']
+        assert [s['gift'] for s in result['stages']] == ['6.00', '4.00', '2.00']
+        assert client.put(url, headers=admin, json=body).status_code == 409
+        for sku, price in [('white', '9.06'), ('black', '18.00')]:
+            row = client.get(base + f'/skus/{sku}/pricing-plan', headers=admin).json()
+            assert row['stages'][0]['buyerPrice'] == price
+        with app.state.database.sessions() as session:
+            assert session.get(SourcingDraft, candidate_id).payload == draft
+            transfer = session.get(SourcingTransfer, candidate_id)
+            assert (transfer.product_id, transfer.draft_sha256, transfer.updated_at) == ('manual:12345678', 'b'*64, 1)
 
 
 def test_product_pricing_exposes_goods_cost_without_treating_unknown_shipping_as_free(tmp_path):

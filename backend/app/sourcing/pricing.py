@@ -30,7 +30,7 @@ PLATFORM_RETAINED = Decimal('0.92')
 class StageInput(Input):
     id: Annotated[StrictStr, Field(default_factory=lambda: str(uuid4()), min_length=1, max_length=64)]
     name: Annotated[StrictStr, Field(min_length=1, max_length=80)]
-    gift: Money
+    gift: Money = Field(multiple_of=1, description='新人礼金，非负整数元，0 表示无礼金')
 
 
 class PromotionInput(Input):

@@ -50,7 +50,8 @@ it('一份商品优惠同时计算不同 SKU 的上货价和阶段毛利', async
   await wrapper.findAll('button').find(button => button.text() === '保存方案')!.trigger('click')
   await flushPromises()
   expect(calls.savePricing).toHaveBeenCalledWith('c1', {
-    captureVersion: plan.captureVersion, expectedVersion: 2, discountZhe: '5.00', stages: plan.stages, skuPrices: [],
+    captureVersion: plan.captureVersion, expectedVersion: 2, discountZhe: '5.00', skuPrices: [],
+    stages: [{ ...plan.stages[0], gift: '10' }, { ...plan.stages[1], gift: '5' }],
   })
   wrapper.unmount()
 })
@@ -68,9 +69,7 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
   await wrapper.get('button[aria-label="删除阶段 2"]').trigger('click')
   expect(wrapper.findAll('.stage-grid .stage-card')).toHaveLength(5)
   expect(wrapper.findAll('.profit-table tbody tr')[1].findAll('td')[5].text()).not.toContain('后期')
-  const gift = wrapper.findAllComponents(NInputNumber)
-    .find(input => input.props('inputProps')?.['aria-label'] === '阶段 5 新人礼金')
-  gift!.vm.$emit('update:value', 3)
+  await wrapper.get('input[aria-label="阶段 5 新人礼金"]').setValue('3')
   const normal = wrapper.findAllComponents(NInputNumber)
     .find(input => input.props('inputProps')?.['aria-label'] === '白色常规售价')
   normal!.vm.$emit('update:value', 30)
@@ -82,11 +81,11 @@ it('增加与删除指定阶段会更新每个 SKU 的利润行，保存时只�
   expect(calls.savePricing).toHaveBeenCalledWith('c1', expect.objectContaining({
     skuPrices: [{ skuId: 's1', normalPrice: '30.00' }],
     stages: [
-      plan.stages[0],
-      { id: 'stage-1', name: '阶段 3', gift: '0.00' },
-      { id: 'stage-2', name: '阶段 4', gift: '0.00' },
-      { id: 'stage-3', name: '阶段 5', gift: '0.00' },
-      { id: 'stage-4', name: '阶段 6', gift: '3.00' },
+      { ...plan.stages[0], gift: '10' },
+      { id: 'stage-1', name: '阶段 3', gift: '0' },
+      { id: 'stage-2', name: '阶段 4', gift: '0' },
+      { id: 'stage-3', name: '阶段 5', gift: '0' },
+      { id: 'stage-4', name: '阶段 6', gift: '3' },
     ],
   }))
   wrapper.unmount()
@@ -164,13 +163,42 @@ it('回滚后的旧版编辑使修正过期时提示重新核对', async () => {
   wrapper.unmount()
 })
 
+it('已转入商品的历史小数不会被自动取整，全部改为整数后只提交优惠', async () => {
+  calls.pricing.mockResolvedValue({ ...plan, transferred: true,
+    stages: [{ ...plan.stages[0], gift: '5.75' }, { ...plan.stages[1], gift: '4.19' }] })
+  const wrapper = mountPlan()
+  await flushPromises()
+  const [first, second] = wrapper.findAll<HTMLInputElement>('input[aria-label$="新人礼金"]')
+  const save = wrapper.findAll('button').find(button => button.text() === '保存方案')!
+  expect(first.element.value).toBe('5.75')
+  expect(wrapper.text()).toContain('请填写非负整数')
+  expect(wrapper.text()).toContain('¥14.25')
+  await first.setValue('6')
+  for (const value of ['4.19', '-1', '', '4.001', '10000000000']) {
+    await second.setValue(value)
+    await second.trigger('blur')
+    expect(second.element.value).toBe(value)
+    expect(save.element.disabled).toBe(true)
+  }
+  expect(calls.savePricing).not.toHaveBeenCalled()
+  await second.setValue('4')
+  expect(save.element.disabled).toBe(false)
+  await save.trigger('click')
+  await flushPromises()
+  expect(calls.savePricing).toHaveBeenCalledWith('c1', {
+    captureVersion: plan.captureVersion, expectedVersion: 2, discountZhe: '5.00', skuPrices: [],
+    stages: [{ ...plan.stages[0], gift: '6' }, { ...plan.stages[1], gift: '4' }],
+  })
+  wrapper.unmount()
+})
+
 it('已转入商品保留上货价，按新折扣预览常规售价，未知成本显示待确认', async () => {
   calls.pricing.mockResolvedValue({ ...plan, transferred: true,
     skus: [{ ...plan.skus[0], priceBasis: 'listing', supplierCost: null }] })
   const wrapper = mountPlan()
   await flushPromises()
   const inputs = wrapper.findAllComponents(NInputNumber)
-  expect(inputs).toHaveLength(3)
+  expect(inputs).toHaveLength(1)
   inputs.find(input => input.props('inputProps')?.['aria-label'] === '统一折扣')!.vm.$emit('update:value', 6)
   await flushPromises()
   expect(wrapper.text()).toContain('¥24.00')
