@@ -185,6 +185,13 @@ def capture_digest(product):
     return hashlib.sha256(encoded).hexdigest()
 
 
+def fill_capture_fields(existing, added):
+    merged = {**existing.payload, **added}
+    version = capture_digest(merged)
+    existing.original_payload_sha256 = existing.original_payload_sha256 or existing.payload_sha256
+    existing.payload, existing.payload_sha256 = merged, version
+
+
 def save_capture(session, candidate, job, payload, digest, now, *, original_digest=None, message=None):
     from app.sourcing.sku_codes import assign_new_capture_codes
     existing = session.get(CapturedProduct, candidate.id, with_for_update=True)
@@ -199,14 +206,12 @@ def save_capture(session, candidate, job, payload, digest, now, *, original_dige
         missing = missing_in(existing.payload)
         added = {key: payload[key] for key in set(missing) - set(missing_in(payload))}
         if added:
-            merged = {**existing.payload, **added}
             try:
-                version = capture_digest(merged)
+                fill_capture_fields(existing, added)
             except DomainError as error:
                 return set_report_result(session, candidate, job, 'failed', now, message=error.message,
                                          error_code='CAPTURE_TOO_LARGE')
-            existing.original_payload_sha256 = existing.original_payload_sha256 or existing.payload_sha256
-            existing.payload, existing.payload_sha256, existing.captured_at = merged, version, now
+            existing.captured_at = now
         # A repair is not another product collected. Its own unmodified receipt is kept separately.
         if missing_in(existing.payload):
             return set_report_result(session, candidate, job, 'failed', now,

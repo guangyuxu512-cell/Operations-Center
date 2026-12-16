@@ -13,9 +13,10 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
 from app.security.scoped_tokens import Principal
+from app.selection.capture_correction import CorrectionInput, correct
 from app.selection.capture_image_queue import _claim
 from app.selection.attribute_backfill import enqueue, list_jobs
-from app.selection.models import (Base, Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill,
+from app.selection.models import (Base, Candidate, CaptureCorrection, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill,
                                   NativeCaptureImages, NativeCollectionJob)
 from app.selection.native_collector import submit as submit_collection, sync
 from app.selection.native_schemas import NativeWorkerSync
@@ -158,6 +159,29 @@ def test_ten_workers_claim_distinct_tasks_with_postgresql_locks():
         with ThreadPoolExecutor(max_workers=10) as executor:
             retried = list(executor.map(retry, range(10)))
         assert retried.count('queued') == 1 and retried.count(409) == 9
+
+        # A later offline result can repair a failed retry once. Other writers must see the filled fields.
+        candidate_id = backfill_candidates[-1]
+        with sessions.begin() as session:
+            job = session.query(NativeCollectionJob).filter_by(candidate_id=candidate_id).one()
+            job.state, job.item_status = 'completed', 'failed'
+
+        def correct_once(index):
+            data = CorrectionInput(productId='400010', title='A' if index % 2 else 'B',
+                mainImages=['https://image.invalid/main.jpg'], source='guest-backfill', capturedAt=now)
+            with sessions() as session:
+                barrier.wait(timeout=15)
+                try:
+                    return correct(SelectionService(session), api, candidate_id, data)['replayed']
+                except DomainError as exc:
+                    return exc.status
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            writes = list(executor.map(correct_once, range(10)))
+        assert writes.count(False) == 1 and writes.count(True) == 4 and writes.count(409) == 5
+        with sessions() as session:
+            assert session.query(CaptureCorrection).count() == 1
+            assert session.get(CapturedProduct, candidate_id).payload['attributes'] == []
     finally:
         engine.dispose()
         with admin.begin() as connection:
