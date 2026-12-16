@@ -21,6 +21,7 @@ export interface Candidate {
   selectionContext?: SelectionContext | null
   selectedAt?: number
   collection?: CollectionStatus | null
+  captureTitle?: string | null
   sourcing?: { offerCount: number; selectedCount: number }
   processingStatus?: CandidateProcessingStatus
   processingErrorCode?: string | null
@@ -59,6 +60,7 @@ export interface Capabilities {
   selectionAutoWriteback?: boolean
   centralSchedule: boolean
   collector: boolean
+  collectorNative?: boolean
 }
 
 export interface StrategySchedule {
@@ -150,6 +152,7 @@ export interface CollectionStatus {
   errorCode?: string | null
   relayMode?: string
   captureAvailable?: boolean
+  missingFields?: ('title' | 'mainImages')[]
   updatedAt?: number
 }
 
@@ -221,10 +224,11 @@ export const api = {
     method: 'PATCH', body: JSON.stringify({ name }),
   }),
   deleteGroup: (id: string) => request<void>(`/api/v1/groups/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  candidates: (groupId: string | null, offset: number, limit: number, rankingDate: string | null) => {
+  candidates: (groupId: string | null, offset: number, limit: number, rankingDate: string | null, captureIncomplete = false) => {
     const query = new URLSearchParams({ today: 'false', offset: String(offset), limit: String(limit) })
     if (groupId) query.set('groupId', groupId)
     if (rankingDate) query.set('rankingDate', rankingDate)
+    if (captureIncomplete) query.set('captureIncomplete', 'true')
     return request<CandidatePage>(`/api/v1/candidates?${query}`)
   },
   deleteCandidate: (id: string) => request<void>(`/api/v1/candidates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
@@ -268,7 +272,8 @@ export const api = {
     method: 'POST', body: JSON.stringify({ platformShopId }),
   }),
   categories: (id: string) => request<CategoryQuery>(`/api/v1/selection-categories/${encodeURIComponent(id)}`),
-  submitCollection: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`, { method: 'POST' }),
+  submitCollection: (id: string, retry = false) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`,
+    { method: 'POST', body: retry ? JSON.stringify({ retry: true }) : undefined }),
   collectionStatus: (id: string) => request<CollectionStatus>(`/api/v1/candidates/${encodeURIComponent(id)}/collection`),
   collectionCapture: (id: string) => request<{ candidateId: string; capturedAt: number; product: CapturedProduct }>(`/api/v1/candidates/${encodeURIComponent(id)}/capture`),
 }

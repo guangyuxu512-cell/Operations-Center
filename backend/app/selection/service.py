@@ -132,8 +132,8 @@ class SelectionService:
         if principal.has('collection.read'):
             collections = {row.candidate_id: row for row in self.session.scalars(select(CollectionSubmission).where(
                 CollectionSubmission.candidate_id.in_([candidate.id for candidate in rows]))).all()}
-            native_collections = {row.candidate_id: row for row in self.session.scalars(select(NativeCollectionJob).where(
-                NativeCollectionJob.candidate_id.in_([candidate.id for candidate in rows]))).all()}
+            from app.selection.native_collector import collection_views
+            native_collections = collection_views(self.session, [candidate.id for candidate in rows])
         row_ids = [row.id for row in rows]
         offer_counts = dict(self.session.execute(select(SourceOffer.candidate_id, func.count(SourceOffer.id))
                             .where(SourceOffer.candidate_id.in_(row_ids)).group_by(SourceOffer.candidate_id)).all())
@@ -154,8 +154,9 @@ class SelectionService:
                 'browserName': collection.browser_name, 'updatedAt': collection.updated_at} if collection else None)
             native = native_collections.get(row.id)
             if native:
-                from app.selection.native_collector import read as read_native
-                overview['collection'] = read_native(native)
+                overview['collection'], overview['captureTitle'], main_image = native
+                if main_image:
+                    overview['imageUrl'] = public_image(main_image)
             output.append(candidate_read(row, overview))
         if principal.has('collection.read'):
             statuses = candidate_progress(self.session, rows, {item['candidateId']:item['collection'] for item in output})
@@ -245,7 +246,9 @@ class SelectionService:
         self.commit()
 
     def candidates(self, principal: Principal, group_id: str | None, today: bool, offset: int, limit: int,
-                   selected_date: date | None = None, ranking_date: date | None = None):
+                   selected_date: date | None = None, ranking_date: date | None = None, capture_incomplete=False):
+        if capture_incomplete and not principal.has('collection.read'):
+            raise DomainError(403, '需要采集结果读取权限')
         if group_id is not None:
             self.group(principal, group_id)
         start = end = None
@@ -287,7 +290,7 @@ class SelectionService:
             if batch:
                 process(batch)
         rows, total = self.repo.candidates(principal.groups, group_id, start, end, offset, limit,
-                                           ranking_date.isoformat() if ranking_date else None, legacy_ids)
+                                           ranking_date.isoformat() if ranking_date else None, legacy_ids, capture_incomplete)
         return {"items": self.candidate_views(rows, principal), "total": total, "offset": offset, "limit": limit}
 
     def create_candidate(self, principal: Principal, body: CandidateCreate):

@@ -76,10 +76,11 @@ def candidates(svc: Service, principal: Annotated[Principal, Depends(require_per
                group_id: Annotated[UUID | None, Query(alias="groupId")] = None,
                today: bool = False, selected_date: Annotated[date | None, Query(alias="selectedDate")] = None,
                ranking_date: Annotated[date | None, Query(alias="rankingDate")] = None,
+               capture_incomplete: Annotated[bool, Query(alias="captureIncomplete")] = False,
                offset: Annotated[int, Query(ge=0)] = 0,
                limit: Annotated[int, Query(ge=1, le=200)] = 20):
     return svc.candidates(principal, str(group_id) if group_id else None, today, offset, limit, selected_date,
-                          ranking_date)
+                          ranking_date, capture_incomplete)
 
 
 @router.post("/candidates", status_code=201)

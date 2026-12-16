@@ -2,7 +2,8 @@ from sqlalchemy import String, and_, any_, bindparam, func, literal_column, or_,
 from sqlalchemy.dialects.postgresql import ARRAY
 from sqlalchemy.orm import Session
 
-from app.selection.models import Candidate, Group, Strategy
+from app.selection.capture_completeness import incomplete_filter
+from app.selection.models import Candidate, CapturedProduct, Group, Strategy
 
 
 class Repository:
@@ -36,8 +37,11 @@ class Repository:
 
     def candidates(self, allowed: frozenset[str] | None, group_id: str | None, start: int | None,
                    end: int | None, offset: int, limit: int, ranking_date: str | None = None,
-                   legacy_ids: list[str] | None = None):
+                   legacy_ids: list[str] | None = None, capture_incomplete: bool = False):
         statement = self.candidate_scope(allowed, group_id, start, end)
+        if capture_incomplete:
+            statement = statement.join(CapturedProduct, CapturedProduct.candidate_id == Candidate.id).where(
+                Candidate.platform == 'douyin', incomplete_filter())
         if ranking_date is not None:
             if self.session.get_bind().dialect.name == 'postgresql':
                 # Literal JSON paths and normalization match the expression indexes,

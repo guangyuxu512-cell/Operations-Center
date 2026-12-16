@@ -63,7 +63,7 @@ def candidate_progress(session, candidates, collections):
         elif state in ('running', 'processing_images') or item in (
                 'collecting', 'pending_save', 'checking', 'creating', 'pending_verify', 'verifying'):
             status, error = 'collecting', collection.get('errorCode')
-        elif item in ('failed', 'skipped') or state in ('failed', 'attention', 'uncertain'):
+        elif collection.get('missingFields') or item in ('failed', 'skipped') or state in ('failed', 'attention', 'uncertain'):
             status, error = 'collection_failed', collection.get('errorCode')
         elif key in captures:
             job = jobs.get(key)

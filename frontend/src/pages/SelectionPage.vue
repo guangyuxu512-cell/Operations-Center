@@ -10,7 +10,7 @@ import ContextSwitchBar from '@/shared/components/ContextSwitchBar.vue'
 import DataTable from '@/shared/components/DataTable.vue'
 import GroupManagerDialog from '@/shared/components/GroupManagerDialog.vue'
 import { imageRequestProps, renderProductImage } from '@/shared/components/product-image'
-import { activeCollectionStates, collectionLabels } from '@/features/collection/status'
+import { activeCollectionStates, canRetryCollection, collectionLabel } from '@/features/collection/status'
 import SourcingPage from '@/features/sourcing/SourcingPage.vue'
 import StrategyDialog from './StrategyDialog.vue'
 
@@ -22,6 +22,7 @@ const groupId = ref<string | null>(null)
 const rankingDate = ref<string | null>(null)
 const candidates = ref<Candidate[]>([])
 const selectedKeys = ref<DataTableRowKey[]>([])
+const incompleteOnly = ref(false)
 const sourcingDialog = ref(false)
 const sourcingCandidateId = ref<string | null>(null)
 const total = ref(0)
@@ -99,10 +100,10 @@ function productLibraryUrl(value: string | null | undefined) {
   return `https://pdc.mysiyuai.top/#/products?productId=${encodeURIComponent(value)}`
 }
 
-function collectionLabel(value: CollectionStatus | null | undefined) {
-  if (value?.relayMode === 'native' && value.itemStatus === 'saved') return '已采集'
-  return collectionLabels[value?.itemStatus ?? ''] ?? collectionLabels[value?.state ?? ''] ?? value?.state ?? '未提交'
-}
+const nativeCollection = computed(() => can('collection.read') && capabilities.value.collectorNative)
+const retryAllowed = computed(() => nativeCollection.value && can('collection.submit'))
+const retrySelection = computed(() => candidates.value.filter(row =>
+  selectedKeys.value.includes(row.candidateId) && canRetryCollection(row.collection)))
 
 function collectionCell(row: Candidate) {
   if (!can('collection.read')) return null
@@ -138,16 +139,19 @@ function processingCell(row: Candidate) {
   const state = row.processingStatus && processingLabels[row.processingStatus]
   if (!state) return '—'
   const tag = () => h(NTag, { size: 'small', bordered: false, type: state[1] }, { default: () => state[0] })
-  const reason = row.processingErrorCode || (row.processingStatus === 'collection_failed' && row.collection?.message)
+  const reason = (row.processingStatus === 'collection_failed' && row.collection?.message) || row.processingErrorCode
   return reason ? h(NTooltip, {}, { trigger: tag, default: () => reason }) : tag()
 }
 
 const columns: DataTableColumns<Candidate> = [
-  { type: 'selection', disabled: () => !can('candidate.move') && !can('candidate.delete'), width: 50 },
+  { type: 'selection', disabled: row => !can('candidate.move') && !can('candidate.delete')
+    && !(retryAllowed.value && canRetryCollection(row.collection)), width: 50 },
   { title: '商品 / 采集状态', key: 'productId', width: 250, render: row => h('div', {
     style: 'display:flex;align-items:center;gap:8px;white-space:nowrap',
   }, [
     renderProductImage(row.imageUrl), h('div', { style: 'display:flex;flex-direction:column;gap:2px' }, [
+      row.captureTitle ? h('span', { title: row.captureTitle,
+        style: 'max-width:170px;overflow:hidden;text-overflow:ellipsis' }, row.captureTitle) : null,
       h('span', row.productId), collectionCell(row),
     ]),
   ]) },
@@ -164,10 +168,10 @@ const columns: DataTableColumns<Candidate> = [
     can('candidate.read') ? h(NButton, { text: true, type: 'primary',
       onClick: () => { sourcingCandidateId.value = row.candidateId; sourcingDialog.value = true } },
       { default: () => '货源匹配' }) : null,
-    can('collection.submit') && capabilities.value.collector
-      && !row.collection?.taskId
+    (can('collection.submit') && capabilities.value.collector && !row.collection?.taskId)
+      || (retryAllowed.value && canRetryCollection(row.collection))
       ? h(NButton, { text: true, type: 'primary', loading: collectingIds.value.has(row.candidateId),
-          onClick: () => collectCandidate(row) }, { default: () => '提交采集' }) : null,
+          onClick: () => collectCandidate(row) }, { default: () => row.collection?.taskId ? '重新采集' : '提交采集' }) : null,
     can('collection.read') && row.collection ? h(NButton, { text: true, type: 'primary', onClick: () => showCollection(row) },
       { default: () => '采集状态' }) : null,
     can('candidate.delete') ? h(NPopconfirm, { positiveText: '确认', negativeText: '取消',
@@ -282,13 +286,15 @@ async function loadCandidates(silent = false) {
   if (!silent) loading.value = true
   error.value = ''
   try {
-    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, rankingDate.value)
+    const result = await api.candidates(groupId.value, (page.value - 1) * pageSize, pageSize, rankingDate.value,
+      ...(incompleteOnly.value ? [true] : []))
     if (current !== candidateRequest) return
     if (page.value > 1 && result.items.length === 0) {
       page.value = Math.max(1, Math.ceil(result.total / pageSize))
       return
     }
     candidates.value = result.items
+    selectedKeys.value = selectedKeys.value.filter(id => result.items.some(row => row.candidateId === id))
     const activeIds = new Set(result.items.filter(row => row.collection?.taskId
       && activeCollectionStates.has(row.collection.state)).map(row => row.candidateId))
     collectionRefreshErrors.value = new Set([...collectionRefreshErrors.value].filter(id => activeIds.has(id)))
@@ -410,6 +416,13 @@ function selectGroup(value: string) {
   void loadCandidates()
 }
 
+function filterIncomplete(value: boolean) {
+  incompleteOnly.value = value
+  selectedKeys.value = []
+  if (page.value === 1) void loadCandidates()
+  else page.value = 1
+}
+
 function selectCandidateDate(value: string | [string, string] | null) {
   const next = typeof value === 'string' ? value : null
   if (next === rankingDate.value) return
@@ -485,17 +498,36 @@ function updateSourcingCandidate(candidate: Candidate) {
   const index = candidates.value.findIndex(row => row.candidateId === candidate.candidateId)
   if (index >= 0) candidates.value[index] = candidate
 }
+async function requestCollection(candidate: Candidate, retry: boolean) {
+  const id = candidate.candidateId
+  collectingIds.value.add(id)
+  try {
+    candidate.collection = retry ? await api.submitCollection(id, true) : await api.submitCollection(id)
+    return candidate.collection
+  } finally { collectingIds.value.delete(id) }
+}
+
 async function collectCandidate(candidate: Candidate) {
   if (collectingIds.value.has(candidate.candidateId)) return
-  collectingIds.value = new Set(collectingIds.value).add(candidate.candidateId)
   try {
-    collectionResult.value = await api.submitCollection(candidate.candidateId)
-    candidate.collection = collectionResult.value
+    collectionResult.value = await requestCollection(candidate, canRetryCollection(candidate.collection))
     collectionDialog.value = true
     if (candidate.processingStatus) await loadCandidates(true)
   }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '提交失败') }
-  finally { const next = new Set(collectingIds.value); next.delete(candidate.candidateId); collectingIds.value = next }
+}
+
+async function retrySelected() {
+  if (!retryAllowed.value || collectingIds.value.size) return
+  const rows = retrySelection.value
+  if (!rows.length) return
+  const results = await Promise.allSettled(rows.map(row => requestCollection(row, true)))
+  const failed = results.filter(result => result.status === 'rejected')
+  const submitted = new Set(rows.filter((_, i) => results[i]?.status === 'fulfilled').map(row => row.candidateId))
+  selectedKeys.value = selectedKeys.value.filter(id => !submitted.has(String(id)))
+  if (failed.length) message.error(`已提交 ${submitted.size} 件，${failed.length} 件未提交。原因：${failed[0]?.reason?.message ?? '请刷新核对'}`)
+  else message.success(`已提交 ${submitted.size} 件重采`)
+  await loadCandidates(true)
 }
 async function showCollection(candidate: Candidate) {
   try {
@@ -659,9 +691,18 @@ onBeforeUnmount(() => {
           <span>榜单日期</span>
           <NDatePicker :formatted-value="rankingDate" value-format="yyyy-MM-dd" type="date" clearable
             placeholder="全部日期" class="date-select" @update:formatted-value="selectCandidateDate" />
+          <NSpace v-if="nativeCollection" align="center" :size="6">
+            <NSwitch :value="incompleteOnly" aria-label="仅缺标题或主图" @update:value="filterIncomplete" />
+            <span>仅缺标题或主图</span>
+          </NSpace>
         </NSpace>
         <NSpace>
           <NButton v-if="can('group.read')" @click="openGroupManager">分组管理</NButton>
+          <NPopconfirm v-if="retryAllowed && retrySelection.length" positive-text="确认重采" negative-text="取消"
+            @positive-click="retrySelected">
+            <template #trigger><NButton type="primary" :disabled="!!collectingIds.size">重采所选（{{ retrySelection.length }}）</NButton></template>
+            重采本页选中的 {{ retrySelection.length }} 件可重试商品？已有采集资料只补缺失的标题和主图。
+          </NPopconfirm>
           <NButton v-if="can('candidate.move')" :disabled="!selectedKeys.length"
             @click="targetGroup = null; moveDialog = true">移动分组</NButton>
           <NPopconfirm v-if="can('candidate.delete')" positive-text="确认" negative-text="取消"

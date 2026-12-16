@@ -153,6 +153,35 @@ def test_media_queue_restarts_retries_and_preserves_original_receipt(media_setti
         assert len(list(settings.capture_image_dir.glob('*/*.png'))) == 1
 
 
+def test_incomplete_capture_repair_through_image_queue(media_settings):
+    settings, admin, _ = media_settings
+    raw = {**sample_capture('3839700432112975915'), 'mainImages': [], 'detailImages': [SOURCE + 'detail']}
+    app = create_app(settings)
+    sample = png(Image.new('RGB', (600, 600), 'blue'))
+    with TestClient(app) as client:
+        url, sync, worker, body, original = create_job(client, admin, raw)
+        first = client.post(sync, headers=worker, json=body)
+        assert first.json()['acknowledged'] == [original]
+        def process():
+            return process_capture_images(app.state.database, app.state.capture_image_storage, fetch=lambda _: sample)
+        assert process()
+        before = client.get(url+'/capture', headers=admin).json()['product']
+        current = client.post(url+'/collection', headers=admin, json={'retry': True}).json()['taskId']
+        assert client.post(sync, headers=worker, json={**body, 'reports': []}).json()['task']['taskId'] == current
+        fixed = {**raw, 'title': '重采不改原标题', 'mainImages': [SOURCE + 'main'], 'detailImages': []}
+        report = {'taskId': current, 'status': 'saved', 'capture': fixed}
+        replay = {**body, 'reports': [report]}
+        assert client.post(sync, headers=worker, json=replay).json()['acknowledged'] == [current]
+        assert client.get(url+'/capture', headers=admin).json()['product'] == before
+        assert client.get(url+'/collection', headers=admin).json()['captureAvailable']
+        assert process() and not process()
+        assert client.post(sync, headers=worker, json=body).json()['acknowledged'] == [original]
+        assert client.post(sync, headers=worker, json=replay).json()['acknowledged'] == [current]
+        after = client.get(url+'/capture', headers=admin).json()['product']
+        assert after == {**before, 'mainImages': before['detailImages']}
+        assert client.get(url+'/collection', headers=admin).json()['missingFields'] == []
+
+
 def test_permanent_image_failure_is_visible_and_can_retry_collection(media_settings):
     settings, admin, _ = media_settings
     app = create_app(settings)

@@ -7,7 +7,7 @@ import type { DataTableColumns } from 'naive-ui'
 import { api, type Candidate, type Capabilities } from '@/api'
 import DataTable from '@/shared/components/DataTable.vue'
 import { imageRequestProps } from '@/shared/components/product-image'
-import { collectionLabels } from '@/features/collection/status'
+import { canRetryCollection, collectionLabel } from '@/features/collection/status'
 import { sourcingApi, type AiSourcingDraft, type MatchEdit, type Offer, type SourcePlatform, type SourceProduct, type SkuMatch, type Workspace } from './api'
 import SkuImage from './SkuImage.vue'
 import SkuCode from './SkuCode.vue'
@@ -192,10 +192,15 @@ async function removeMatch(row: SkuMatch) {
   try { await sourcingApi.deleteMatch(candidateId.value, row.matchId); await Promise.all([loadWorkspace(), loadAiDraft()]); message.success('已删除') }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '删除失败') }
 }
-async function collect() {
+async function collect(retry = false) {
   if (collecting.value) return
   collecting.value = true
-  try { await api.submitCollection(candidateId.value); await loadWorkspace(); message.success('已提交采集') }
+  try {
+    if (retry) await api.submitCollection(candidateId.value, true)
+    else await api.submitCollection(candidateId.value)
+    await loadWorkspace()
+    message.success(retry ? '已提交重采' : '已提交采集')
+  }
   catch (failure) { message.error(failure instanceof Error ? failure.message : '提交失败') }
   finally { collecting.value = false }
 }
@@ -306,9 +311,10 @@ const matchTableWidth = computed(() => matchColumns.value.reduce((width, column)
       <div v-else class="overview panel">
         <NImage v-if="product?.imageUrl || workspace.candidate.imageUrl" :src="product?.imageUrl || workspace.candidate.imageUrl || ''" :width="56" :height="56" :img-props="imageRequestProps" :previewed-img-props="imageRequestProps" object-fit="cover" />
         <div><strong>{{ product?.title || workspace.candidate.productId }}</strong><div v-if="embedded" class="muted">商品 ID：{{ workspace.candidate.productId }}</div><div class="muted">{{ workspace.candidate.categoryPath.join(' / ') || '—' }}</div>
-          <div v-if="can('collection.read')" class="muted">{{ workspace.candidate.collection ? (collectionLabels[workspace.candidate.collection.itemStatus || ''] || collectionLabels[workspace.candidate.collection.state] || workspace.candidate.collection.state) : '未提交采集' }}</div></div>
+          <div v-if="can('collection.read')" class="muted">{{ workspace.candidate.collection ? collectionLabel(workspace.candidate.collection) : '未提交采集' }}</div></div>
         <NSpace class="overview__actions">
-          <NButton v-if="can('collection.submit') && capabilities.collector && !workspace.candidate.collection?.taskId" size="small" :loading="collecting" @click="collect">采集商品</NButton>
+          <NButton v-if="can('collection.submit') && capabilities.collector && !workspace.candidate.collection?.taskId" size="small" :loading="collecting" @click="collect()">采集商品</NButton>
+          <NButton v-if="can('collection.submit') && can('collection.read') && capabilities.collectorNative && canRetryCollection(workspace.candidate.collection)" size="small" :loading="collecting" @click="collect(true)">重新采集</NButton>
           <NButton v-if="can('collection.read') && workspace.candidate.collection?.taskId" size="small" @click="refreshCollection">刷新采集状态</NButton>
           <NButton v-if="can('collection.read')" size="small" :loading="productLoading" @click="refreshProduct()">刷新商品</NButton>
           <NButton v-if="can('collection.read') && product?.captureVersion" size="small" type="primary" @click="pricingOpen = true">商品定价</NButton>

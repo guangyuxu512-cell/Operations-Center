@@ -100,6 +100,20 @@ it('长 SKU 编码不撑高表格，点击可查看并复制原始编码', async
   Reflect.deleteProperty(navigator, 'clipboard')
 })
 
+it('货源匹配页可对缺主图的原生已采集商品请求重采', async () => {
+  calls.capabilities.mockResolvedValue({ collector: true, collectorNative: true })
+  calls.workspace.mockResolvedValue({ ...view, candidate: { ...view.candidate, collection: {
+    taskId: 'task', state: 'completed', relayMode: 'native', itemStatus: 'saved', missingFields: ['mainImages'],
+  } } })
+  const wrapper = mountPage({ embedded: true, candidateId: 'candidate-1' })
+  await flushPromises()
+  expect(wrapper.text()).toContain('缺主图')
+  await wrapper.findAll('button').find(b => b.text() === '重新采集')!.trigger('click')
+  await flushPromises()
+  expect(calls.submitCollection).toHaveBeenCalledExactlyOnceWith('candidate-1', true)
+  wrapper.unmount()
+})
+
 it('弹窗复用父页面的权限和能力，不重复读取', async () => {
   const wrapper = mountPage({ embedded: true, candidateId: 'candidate-1',
     initialPermissions: ['candidate.read', 'candidate.source', 'collection.read'],
