@@ -4,7 +4,7 @@ import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select
 
@@ -15,9 +15,14 @@ from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.jobs import _worker
 from app.sourcing.models import SourcingAgentPresence
+from app.sourcing.progress import AGENT_FRESH_SECONDS, sourcing_progress
 
 router = APIRouter(prefix='/api/v1/sourcing/worker', tags=['sourcing-worker'])
-ONLINE_SECONDS = 90
+
+
+class DetailWait(Input):
+    reason: Literal['quota', 'cooldown']
+    until: int = Field(strict=True, ge=0)
 
 
 class AccountStatus(Input):
@@ -25,6 +30,7 @@ class AccountStatus(Input):
     name: Annotated[StrictStr, Field(min_length=1, max_length=80)]
     session_status: Literal['unverified', 'valid', 'expired', 'needs_verification'] = Field(alias='sessionStatus')
     session_checked_at: Annotated[int | None, Field(default=None, ge=0, strict=True, alias='sessionCheckedAt')]
+    detail_wait: DetailWait | None = Field(default=None, alias='detailWait')
     work_status: Literal['idle', 'working'] = Field(alias='workStatus')
     latest_scene_id: Annotated[StrictStr | None, Field(default=None, max_length=120, alias='latestSceneId')]
     latest_scene_at: Annotated[int | None, Field(default=None, ge=0, strict=True, alias='latestSceneAt')]
@@ -83,6 +89,9 @@ def report_presence(body: PresenceInput, svc: Service,
             account['sessionCheckedAt'] = None
             if item.session_status == 'valid':
                 account['sessionStatus'] = 'unverified'
+        if not (item.detail_wait and account['sessionStatus'] == 'valid' and item.work_status == 'idle'
+                and now < item.detail_wait.until <= now + 3600):
+            account.pop('detailWait', None)
         projected.append(account)
     row.accounts = projected
     row.last_seen_at = now
@@ -90,15 +99,16 @@ def report_presence(body: PresenceInput, svc: Service,
 
 
 @router.get('/overview')
-def overview(svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
+def overview(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
     # Status contains cross-device data with no central Team mapping.
     if not principal.master:
         raise DomainError(403, '需要运营中心管理员权限')
     now = int(time.time())
     rows = svc.session.scalars(select(SourcingAgentPresence).order_by(SourcingAgentPresence.device_name,
                                                                     SourcingAgentPresence.installation_id)).all()
-    return {'items': [{'reporterId': hashlib.sha256((row.worker_token_id + ':' + row.installation_id).encode()).hexdigest()[:32],
+    progress = sourcing_progress(svc.session, request.app.state.settings.guest_progress_file, rows, now)
+    return {'progress': progress, 'items': [{'reporterId': hashlib.sha256((row.worker_token_id + ':' + row.installation_id).encode()).hexdigest()[:32],
                        'installationId': row.installation_id, 'deviceName': row.device_name,
                        'appVersion': row.app_version, 'lastSeenAt': row.last_seen_at,
-                       'online': now - row.last_seen_at <= ONLINE_SECONDS, 'accounts': row.accounts}
+                       'online': now - row.last_seen_at <= AGENT_FRESH_SECONDS, 'accounts': row.accounts}
                       for row in rows]}

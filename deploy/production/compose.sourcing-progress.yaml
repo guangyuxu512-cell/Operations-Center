@@ -1,0 +1,11 @@
+services:
+  operations:
+    environment:
+      OPS_GUEST_PROGRESS_FILE: /guest-progress/current.json
+    volumes:
+      - type: bind
+        source: ${OPERATIONS_GUEST_PROGRESS_DIR:?dedicated guest progress directory is required}
+        target: /guest-progress
+        read_only: true
+        bind:
+          create_host_path: false
