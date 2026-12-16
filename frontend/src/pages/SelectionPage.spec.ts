@@ -510,6 +510,37 @@ it('各分组无需先确认货源，只有显式点击才提交采集', async (
   wrapper.unmount()
 })
 
+it('原生采集按缺项筛选，批量重采只提交本页符合条件的商品', async () => {
+  calls.permissions.mockResolvedValue({ items: ['candidate.read', 'collection.read', 'collection.submit']
+    .map(id => ({ id, canGrant: true })) })
+  calls.capabilities.mockResolvedValue({ selectionExecution: false, centralSchedule: false, collector: true, collectorNative: true })
+  const rows = ['缺资料', '齐全', '排队'].map((id, i) => ({
+    candidateId: id, productId: '1000' + i, groupId: 'g1', categoryPath: [],
+    collection: { taskId: 't' + i, state: i === 2 ? 'queued' : 'completed', relayMode: 'native',
+      itemStatus: i === 2 ? 'queued' : 'saved', missingFields: i === 1 ? [] : ['title', 'mainImages'] },
+  }))
+  calls.candidates.mockResolvedValue({ items: rows, total: rows.length })
+  const App = defineComponent({ render: () => h(NConfigProvider, null, {
+    default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
+  }) })
+  const wrapper = mount(App, { attachTo: document.body })
+  await flushPromises()
+  expect(wrapper.text()).toContain('缺标题和主图')
+  expect(wrapper.findAll('button').filter(b => b.text() === '重新采集')).toHaveLength(1)
+  await wrapper.get('[aria-label="仅缺标题或主图"]').trigger('click')
+  await flushPromises()
+  expect(calls.candidates).toHaveBeenLastCalledWith(null, 0, 20, null, true)
+  wrapper.findComponent(DataTable).vm.$emit('update:checkedRowKeys', [...rows.map(row => row.candidateId), '不在本页'])
+  await flushPromises()
+  await wrapper.findAll('button').find(b => b.text() === '重采所选（1）')!.trigger('click')
+  await flushPromises()
+  expect(calls.submitCollection).not.toHaveBeenCalled()
+  Array.from(document.querySelectorAll('button')).find(b => b.textContent?.trim() === '确认重采')!.click()
+  await flushPromises()
+  expect(calls.submitCollection).toHaveBeenCalledExactlyOnceWith('缺资料', true)
+  wrapper.unmount()
+})
+
 it('候选池保留图片，移除受限制的字段和按钮', async () => {
   calls.permissions.mockResolvedValue({ items: [
     { id: 'candidate.read', canGrant: true }, { id: 'selection.read', canGrant: true },

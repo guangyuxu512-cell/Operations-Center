@@ -18,6 +18,17 @@ describe('运营中心 API', () => {
     expect((options.headers as Headers).get('Authorization')).toMatch(/^Bearer /)
   })
 
+  it('缺项筛选保留分组与日期，只有明确重采时发送 retry', async () => {
+    const fetcher = vi.fn().mockImplementation(async () => new Response('{}'))
+    vi.stubGlobal('fetch', fetcher)
+    await api.candidates('g', 20, 20, '2026-12-16', true)
+    expect(fetcher.mock.calls[0][0]).toContain('groupId=g&rankingDate=2026-12-16&captureIncomplete=true')
+    await api.submitCollection('one')
+    expect(fetcher.mock.calls[1][1].body).toBeUndefined()
+    await api.submitCollection('one', true)
+    expect(JSON.parse(fetcher.mock.calls[2][1].body)).toEqual({ retry: true })
+  })
+
   it('清除日期时查询全部历史候选', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ items: [], total: 0, offset: 0, limit: 20 }),
       { status: 200, headers: { 'Content-Type': 'application/json' } }))

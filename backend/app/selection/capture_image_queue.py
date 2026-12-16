@@ -65,11 +65,13 @@ def process_capture_images(database, storage, *, fetch=download_image, clock=tim
             NativeCaptureImages.task_id == task_id, NativeCaptureImages.lease_id == lease_id).with_for_update())
         if task is None:
             return True
+        candidate = session.scalar(select(Candidate).join(NativeCollectionJob,
+            NativeCollectionJob.candidate_id == Candidate.id).where(NativeCollectionJob.id == task.job_id)
+            .with_for_update(of=Candidate))
         job = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.id == task.job_id).with_for_update())
         if job is None or job.task_id != task_id or job.state != 'processing_images':
             task.lease_id, task.lease_until = None, 0
             return True
-        candidate = session.get(Candidate, job.candidate_id)
         task.resolved, task.lease_id, task.lease_until = resolved, None, 0
         if len(resolved) > previous_count:
             task.attempts = 0
@@ -102,7 +104,6 @@ def process_capture_images(database, storage, *, fetch=download_image, clock=tim
                                   message='图片处理后的采集资料过大', error_code='COLLECTION_IMAGE_PAYLOAD_TOO_LARGE')
             else:
                 save_capture(session, candidate, job, product, digest, now, original_digest=receipt.payload_sha256)
-                set_report_result(session, candidate, job, 'saved', now)
                 session.delete(task)
     return True
 

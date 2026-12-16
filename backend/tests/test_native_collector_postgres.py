@@ -17,7 +17,7 @@ from app.selection.capture_image_queue import _claim
 from app.selection.attribute_backfill import enqueue, list_jobs
 from app.selection.models import (Base, Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill,
                                   NativeCaptureImages, NativeCollectionJob)
-from app.selection.native_collector import sync
+from app.selection.native_collector import submit as submit_collection, sync
 from app.selection.native_schemas import NativeWorkerSync
 from app.selection.service import DomainError, SelectionService
 
@@ -141,6 +141,23 @@ def test_ten_workers_claim_distinct_tasks_with_postgresql_locks():
         assert set(claimed) == attempts[0]
         with sessions() as session:
             assert session.query(NativeAttributeBackfill).filter_by(state='running').count() == 10
+
+        # The eleventh has no competing attribute job. A busy table must not yield two repair tasks.
+        with sessions() as session:
+            page = SelectionService(session).candidates(api, backfill_group, False, 0, 1, capture_incomplete=True)
+            assert page['total'] == 11 and page['items'][0]['collection']['missingFields'] == ['title', 'mainImages']
+
+        def retry(_):
+            with sessions() as session:
+                barrier.wait(timeout=15)
+                try:
+                    return submit_collection(SelectionService(session), api, backfill_candidates[-1], retry=True)['state']
+                except DomainError as exc:
+                    return exc.status
+
+        with ThreadPoolExecutor(max_workers=10) as executor:
+            retried = list(executor.map(retry, range(10)))
+        assert retried.count('queued') == 1 and retried.count(409) == 9
     finally:
         engine.dispose()
         with admin.begin() as connection:

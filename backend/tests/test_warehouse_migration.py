@@ -77,7 +77,8 @@ def test_postgres_upgrade_preserves_queue_and_unknown_write(tmp_path, monkeypatc
     schema = 'warehouse_test_' + uuid4().hex
     with admin.begin() as db:
         db.execute(text(f'CREATE SCHEMA "{schema}"'))
-    scoped = parsed.update_query_dict({'options': '-csearch_path=' + schema}).render_as_string(hide_password=True)
+    # Pass a usable URL to the isolated migration, never a log-redacted URL.
+    scoped = parsed.update_query_dict({'options': '-csearch_path=' + schema}).render_as_string(hide_password=False)
     try:
         exercise(scoped, tmp_path, monkeypatch)
     finally:

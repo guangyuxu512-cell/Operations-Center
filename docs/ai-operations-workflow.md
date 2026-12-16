@@ -22,6 +22,14 @@
 
 响应含新 `captureVersion`、`deletedSkuIds` 和 `remainingSkuCount`。这是实际从运营中心的待转入资料中删除 SKU，不是隐藏或排除标记；剩余 SKU 的商家编码、货源和定价继续对应。SKU 没有图片仍可处理。网络中断时使用相同 `requestId` 和相同请求体重试；不同请求使用新 UUID。409 时读取最新采集版本和货源任务状态，不可覆盖其他处理。货源任务未结束或转库已开始时不能删除。全部 SKU 删除后不能转入商品库。完成匹配和定价后，现有转库接口只提交剩余 SKU。
 
+## 补采缺失的抖音标题或主图
+
+1. 用 `candidate.read` 和 `collection.read` 请求 `GET /candidates?captureIncomplete=true&today=false&limit=20`。可带当前 `groupId`、榜单日期 `rankingDate` 和分页 `offset`。只统计权限范围内已有原生采集资料、缺标题或主图的候选。不要从榜单缩略图或 SKU 图推断主图齐全。
+2. 检查 `collection.missingFields` 中的 `title`、`mainImages`。只对已结束（`state=completed`）且需要补采的商品调用 `POST /candidates/{candidateId}/collection`，请求体 `{"retry":true}`，另需 `collection.submit`。先试一件，记下新 `taskId`。普通提交复用旧任务。不要删候选、移动分组或自动循环重试。
+3. 轮询 `GET /candidates/{candidateId}/collection`，确认同一任务已结束、`itemStatus=saved` 且 `missingFields` 为空，再用 `GET /candidates/{candidateId}/capture` 核实。补齐后列表会缩小，分批处理前先固定本批候选 ID，避免翻页漏项。再次缺项会保留已补齐的字段和原资料，状态显示失败，可在核实原因后再试。
+
+补采不增加采集成功件数，不改分组、SKU、属性或详情图，也不写商品库。补入字段后 `captureVersion` 会更新。已有货源匹配、草稿、定价、进行中的找货源任务或转库记录时会阻止覆盖。遇到 409 先刷新核实任务及资料，不要直接重发。
+
 ## 补齐历史采集的抖音商品属性
 
 1. 使用现有运营中心 Token。读取需要 `collection.read`，提交需要 `collection.submit`，两者均受分组权限约束。通过 `GET /collection/attribute-backfill?state=missing&limit=100` 查询尚未安排补齐的旧商品，可带 `groupId`。下一页传上页的 `nextCursor` 作为 `cursor`，直到返回空值。商品 ID 用于对账，提交使用 `candidateId`。

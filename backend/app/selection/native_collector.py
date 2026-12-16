@@ -5,12 +5,13 @@ import re
 import time
 from uuid import uuid4
 
-from sqlalchemy import or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.security.scoped_tokens import Principal
 from app.selection.attribute_backfill import with_supplement
 from app.selection.candidate_context import source_category_for_candidate
+from app.selection.capture_completeness import missing_fields, missing_in, repair_blocker, summary_columns
 from app.selection.capture_images import image_slots
 from app.selection.models import (Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill, NativeCaptureImages,
                                   NativeCollectionJob, NativeCollectionReceipt)
@@ -25,13 +26,25 @@ def _message(value: str) -> str:
     return re.sub(r'(?i)https?://\S+|bearer\s+\S+|(?:pdc|ops)_[A-Za-z0-9_-]+', '[已隐藏]', value)[:300]
 
 
-def read(row: NativeCollectionJob):
+def read(row: NativeCollectionJob, missing=()):
+    incomplete = missing and row.item_status == 'saved'
     return {'id':row.id, 'candidateId':row.candidate_id, 'taskId':row.task_id,
             'state':row.state, 'itemStatus':row.item_status, 'productLibraryId':None,
-            'errorCode':row.error_code, 'message':row.message, 'relayMode':'native',
+            'errorCode':'CAPTURE_INCOMPLETE' if incomplete else row.error_code,
+            'message':'采集资料不全，可重新采集' if incomplete else row.message, 'relayMode':'native',
             'browserId':row.browser_id, 'browserName':row.browser_name,
-            'captureAvailable':row.state == 'completed' and row.item_status == 'saved',
+            'captureAvailable':bool(missing) or (row.state == 'completed' and row.item_status == 'saved'),
+            'missingFields':list(missing),
             'updatedAt':row.updated_at}
+
+
+def collection_views(session, ids):
+    statement = (select(NativeCollectionJob, CapturedProduct.candidate_id, *summary_columns())
+                 .outerjoin(CapturedProduct, and_(CapturedProduct.submission_id == NativeCollectionJob.id,
+                                                  CapturedProduct.candidate_id == NativeCollectionJob.candidate_id))
+                 .where(NativeCollectionJob.candidate_id.in_(ids)))
+    return {row.candidate_id: (read(row, missing_fields(title, image) if captured else ()), title, image)
+            for row, captured, title, image in session.execute(statement)}
 
 
 def _worker_allowed(principal: Principal):
@@ -45,7 +58,7 @@ def _worker_allowed(principal: Principal):
 
 def submit(service: SelectionService, principal: Principal, candidate_id: str,
            *, browser_id=None, group_id=None, retry=False, process_images=False):
-    candidate = service.candidate(principal, candidate_id)
+    candidate = service.candidate(principal, candidate_id, lock=retry)
     if not re.fullmatch(r'\d{5,30}', candidate.product_id):
         raise DomainError(422, '商品 ID 不符合采集要求')
     if group_id and group_id != candidate.group_id:
@@ -55,8 +68,22 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
                          .with_for_update())
     if row is not None:
         if retry:
-            if row.state != 'completed' or row.item_status not in ('failed', 'skipped'):
-                raise DomainError(409, '只有失败或跳过的采集任务可以重新采集')
+            if row.state != 'completed':
+                raise DomainError(409, '采集尚未结束，请勿重复提交')
+            capture = session.get(CapturedProduct, candidate.id)
+            missing = missing_in(capture.payload) if capture else []
+            if capture is not None:
+                if not principal.has('collection.read'):
+                    raise DomainError(403, '重采已有资料需要采集结果读取权限')
+                if capture.submission_id != row.id or capture.payload.get('productId') != candidate.product_id:
+                    raise DomainError(409, '采集资料与候选商品不一致')
+                if not missing:
+                    raise DomainError(409, '标题和主图已齐全，无需重采')
+                blocked = repair_blocker(session, candidate.id)
+                if blocked:
+                    raise DomainError(409, blocked)
+            elif row.item_status not in ('failed', 'skipped'):
+                raise DomainError(409, '未找到可重试的采集资料')
             images = session.get(NativeCaptureImages, row.task_id)
             if images is not None:
                 if not process_images:
@@ -65,7 +92,7 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
                 images.available_at, images.attempts, images.lease_until, images.lease_id = now, 0, 0, None
                 mark_processing_images(row, now)
                 session.commit()
-                return read(row)
+                return read(row, missing)
             if browser_id and session.get(CollectionWorker, browser_id) is None:
                 raise DomainError(404, '指定采集窗口不存在')
             row.task_id, row.state, row.item_status = uuid4().hex, 'queued', 'queued'
@@ -73,11 +100,11 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
             row.browser_id, row.browser_name, row.message, row.error_code = None, None, None, None
             row.updated_at = int(time.time())
             session.commit()
-            return read(row)
+            return read(row, missing)
         if ((browser_id and browser_id != row.requested_browser_id) or
                 (group_id and group_id != row.requested_group_id)):
             raise DomainError(409, '该商品已有采集任务，不能更改窗口或分组')
-        return read(row)
+        return collection_views(session, [candidate.id])[candidate.id][0] if principal.has('collection.read') else read(row)
     if browser_id and session.get(CollectionWorker, browser_id) is None:
         raise DomainError(404, '指定采集窗口不存在')
     now = int(time.time())
@@ -100,8 +127,8 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
 
 def status(service: SelectionService, principal: Principal, candidate_id: str):
     candidate = service.candidate(principal, candidate_id)
-    row = service.session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.candidate_id == candidate.id))
-    return read(row) if row else None
+    view = collection_views(service.session, [candidate.id]).get(candidate.id)
+    return view[0] if view else None
 
 
 def capture(service: SelectionService, principal: Principal, candidate_id: str):
@@ -158,21 +185,47 @@ def capture_digest(product):
     return hashlib.sha256(encoded).hexdigest()
 
 
-def save_capture(session, candidate, job, payload, digest, now, *, original_digest=None):
+def save_capture(session, candidate, job, payload, digest, now, *, original_digest=None, message=None):
     from app.sourcing.sku_codes import assign_new_capture_codes
+    existing = session.get(CapturedProduct, candidate.id, with_for_update=True)
+    if existing is not None:
+        if existing.submission_id != job.id or existing.payload.get('productId') != candidate.product_id:
+            raise DomainError(409, '该商品已有不同的采集资料')
+        # Only fill holes. Even a valid new capture can contain different SKUs, prices or photos.
+        blocked = repair_blocker(session, candidate.id)
+        if blocked:
+            return set_report_result(session, candidate, job, 'failed', now, message=blocked,
+                                     error_code='CAPTURE_IN_USE')
+        missing = missing_in(existing.payload)
+        added = {key: payload[key] for key in set(missing) - set(missing_in(payload))}
+        if added:
+            merged = {**existing.payload, **added}
+            try:
+                version = capture_digest(merged)
+            except DomainError as error:
+                return set_report_result(session, candidate, job, 'failed', now, message=error.message,
+                                         error_code='CAPTURE_TOO_LARGE')
+            existing.original_payload_sha256 = existing.original_payload_sha256 or existing.payload_sha256
+            existing.payload, existing.payload_sha256, existing.captured_at = merged, version, now
+        # A repair is not another product collected. Its own unmodified receipt is kept separately.
+        if missing_in(existing.payload):
+            return set_report_result(session, candidate, job, 'failed', now,
+                                     message='重采仍缺资料，已保留原数据', error_code='CAPTURE_INCOMPLETE')
+        return set_report_result(session, candidate, job, 'saved', now, message='已补齐标题和主图', repair=True)
     assign_new_capture_codes(session, candidate, payload, now)
     session.add(CapturedProduct(candidate_id=candidate.id, submission_id=job.id,
                                 payload=payload, payload_sha256=digest, original_payload_sha256=original_digest,
                                 captured_at=now))
+    set_report_result(session, candidate, job, 'saved', now, message=message)
 
 
-def set_report_result(session, candidate, row, status, now, *, message=None, error_code=None):
+def set_report_result(session, candidate, row, status, now, *, message=None, error_code=None, repair=False):
     row.item_status = status
     row.state = 'running' if status == 'collecting' else 'completed'
     row.message = message or ('已采集到运营中心' if status == 'saved' else None)
     row.error_code = error_code or ('COLLECTION_FAILED' if status == 'failed' else None)
     row.updated_at = now
-    if status in ('saved', 'failed'):
+    if status in ('saved', 'failed') and not repair:
         from app.reporting.events import item_result
         item_result(session, candidate, 'collection.'+status, 'collection:'+row.task_id+':'+status,
                     status='completed' if status == 'saved' else 'failed')
@@ -230,12 +283,16 @@ def _apply_report(service, principal, worker, report, now, *, process_images):
         if report.capture is not None and _capture_payload(report, candidate)[1] != receipt.payload_sha256:
             raise DomainError(409, '重复回传的商品资料不一致')
         return
-    row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id == report.task_id).with_for_update())
-    if row is None and _apply_attribute_report(service, principal, worker, report, now):
+    candidate_id = session.scalar(select(NativeCollectionJob.candidate_id).where(NativeCollectionJob.task_id == report.task_id))
+    if candidate_id is None and _apply_attribute_report(service, principal, worker, report, now):
         return
+    if candidate_id is None:
+        raise DomainError(404, '采集任务不存在或不属于此窗口')
+    # Take the candidate lock before its job, as in retry, deletion and sourcing.
+    candidate = service.candidate(principal, candidate_id, lock=True)
+    row = session.scalar(select(NativeCollectionJob).where(NativeCollectionJob.task_id == report.task_id).with_for_update())
     if row is None or row.browser_id != worker.browser_id:
         raise DomainError(404, '采集任务不存在或不属于此窗口')
-    candidate = service.candidate(principal, row.candidate_id)
     payload, digest = (None, None)
     if report.capture is not None:
         payload, digest = _capture_payload(report, candidate)
@@ -250,17 +307,13 @@ def _apply_report(service, principal, worker, report, now, *, process_images):
     if row.state != 'running':
         raise DomainError(409, '采集任务尚未领取')
     if report.status == 'saved':
-        existing = session.get(CapturedProduct, candidate.id)
-        if existing:
-            if existing.submission_id != row.id or (existing.original_payload_sha256 or existing.payload_sha256) != digest:
-                raise DomainError(409, '该商品已有不同的采集资料')
-        elif process_images and next(image_slots(payload), None) is not None:
+        if process_images and next(image_slots(payload), None) is not None:
             session.add(NativeCaptureImages(task_id=row.task_id, job_id=row.id, payload=payload, resolved={},
                                            available_at=now, attempts=0, lease_until=0))
             mark_processing_images(row, now)
         else:
-            save_capture(session, candidate, row, payload, digest, now)
-    if row.state != 'processing_images':
+            save_capture(session, candidate, row, payload, digest, now, message=_message(report.message))
+    else:
         set_report_result(session, candidate, row, report.status, now, message=_message(report.message))
     if report.status != 'collecting':
         session.add(NativeCollectionReceipt(task_id=row.task_id, candidate_id=candidate.id, job_id=row.id,
