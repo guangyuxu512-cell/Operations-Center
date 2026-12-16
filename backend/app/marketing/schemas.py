@@ -60,7 +60,10 @@ class RunInput(BaseModel):
     gift_products: list[GiftProduct] = Field(default_factory=list, alias='giftProducts', max_length=50)
     discount_products: list[DiscountProduct] = Field(default_factory=list, alias='discountProducts', max_length=50)
     title: str | None = Field(default=None, min_length=1, max_length=25)
-    duration_days: int = Field(default=365, alias='durationDays', ge=1, le=365, strict=True)
+    # None means "not supplied": single-discount create defaults to 365 days,
+    # newcomer-gift create to 90. Explicit values are range-checked per type.
+    duration_days: int | None = Field(default=None, alias='durationDays', ge=1, le=365, strict=True)
+    renew_switch_on: bool = Field(default=False, alias='renewSwitchOn', strict=True)
 
     @field_validator('product_ids')
     @classmethod
@@ -73,13 +76,16 @@ class RunInput(BaseModel):
     def operation_fields(self):
         if self.promotion_type == 'single_discount':
             self._single_discount_fields()
+        elif self.promotion_type == 'newcomer_gift' and self.operation == 'create':
+            self._gift_create_fields()
         elif self.operation in ('create', 'remove'):
-            raise ValueError('该操作仅支持普通降价促销')
+            raise ValueError('该优惠类型不支持新建或移除操作')
         elif self.operation == 'list':
             if (self.discount is not None or self.product_ids or self.gift_products or self.discount_products
-                    or self.title is not None or self.duration_days != 365
+                    or self.title is not None or self.duration_days not in (None, 365) or self.renew_switch_on
                     or (self.promotion_type == 'full_discount' and self.activity_id is not None)):
                 raise ValueError('查询活动不接受添加商品参数')
+            self.duration_days = None
         else:
             if self.promotion_type == 'full_discount':
                 if self.activity_id is None or self.discount is None or not self.product_ids or self.gift_products:
@@ -87,32 +93,52 @@ class RunInput(BaseModel):
             elif (self.activity_id is None or self.discount is not None or self.product_ids or not self.gift_products
                   or len({item.product_id for item in self.gift_products}) != len(self.gift_products)):
                 raise ValueError('新人礼金需要活动、商品和整数元金额，商品不能重复')
-            if self.discount_products or self.title is not None or self.duration_days != 365:
+            if self.discount_products or self.title is not None or self.duration_days not in (None, 365) \
+                    or self.renew_switch_on:
                 raise ValueError('该优惠类型不接受普通降价参数')
             if self.page != 1 or self.page_size != 20:
                 raise ValueError('添加商品不接受分页参数')
+            self.duration_days = None
         return self
 
+    def _gift_create_fields(self):
+        if (self.activity_id is not None or self.discount is not None or self.product_ids
+                or self.discount_products or self.title is None or not self.gift_products
+                or len({item.product_id for item in self.gift_products}) != len(self.gift_products)):
+            raise ValueError('创建新人礼金活动需要名称及商品整数元金额，商品不能重复')
+        if self.page != 1 or self.page_size != 20:
+            raise ValueError('写操作不接受分页参数')
+        if self.duration_days is None:
+            self.duration_days = 90
+        elif self.duration_days > 180:
+            raise ValueError('新人礼金活动时长须为1–180天')
+
     def _single_discount_fields(self):
-        if self.discount is not None or self.gift_products:
+        if self.discount is not None or self.gift_products or self.renew_switch_on:
             raise ValueError('普通降价促销不接受折扣或礼金参数')
         if self.operation == 'list':
-            if self.discount_products or self.product_ids or self.title is not None or self.duration_days != 365:
+            if self.discount_products or self.product_ids or self.title is not None \
+                    or self.duration_days not in (None, 365):
                 raise ValueError('查询活动不接受添加商品参数')
+            self.duration_days = 365
             return
         if self.page != 1 or self.page_size != 20:
             raise ValueError('写操作不接受分页参数')
         if self.operation == 'create':
             if self.activity_id is not None or not self.discount_products or self.product_ids or self.title is None:
                 raise ValueError('创建活动需要名称及带SKU价格的商品')
+            if self.duration_days is None:
+                self.duration_days = 365
         elif self.operation == 'add':
             if self.activity_id is None or not self.discount_products or self.product_ids or self.title is not None \
-                    or self.duration_days != 365:
+                    or self.duration_days not in (None, 365):
                 raise ValueError('添加商品需要活动及带SKU价格的商品')
+            self.duration_days = 365
         else:  # remove
             if self.activity_id is None or not self.product_ids or self.discount_products \
-                    or self.title is not None or self.duration_days != 365:
+                    or self.title is not None or self.duration_days not in (None, 365):
                 raise ValueError('移除商品需要活动及商品')
+            self.duration_days = 365
         if len({item.product_id for item in self.discount_products}) != len(self.discount_products):
             raise ValueError('商品不能重复')
 

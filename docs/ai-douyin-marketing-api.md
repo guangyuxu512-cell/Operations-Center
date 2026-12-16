@@ -1,8 +1,8 @@
 # 抖店营销接口（开发中）
 
 此文档描述待验收的接口，不代表已发布。抖店营销技能支持已有的单一折扣满减活动、
-指定商品的新人礼金活动和普通降价促销（单品直降）；满减与新人礼金不创建活动，
-普通降价促销可创建常驻活动。
+指定商品的新人礼金活动和普通降价促销（单品直降）；满减不创建活动，
+新人礼金与普通降价促销可创建活动。
 
 调用方使用运营中心独立 Token；查看与提交分别需要 `marketing.read` 和 `marketing.write`。
 限定候选分组的 Token 不能访问店铺营销。设备身份、店铺会话和签名由已授权工作站处理，
@@ -51,6 +51,21 @@
 为分并以平台预检结果为准。结果分别给出新增、调整和原金额已一致的商品，并核对未指定
 商品的原金额。新人礼金仅支持指定商品活动；不自动更改全店券或转移互斥活动。
 
+新建新人礼金活动使用 `operation: "create"`，不带 `activityId`。该能力要求已验证的
+营销技能版本不低于 `3.1.0`（能力版本 v3），店铺清单中的 `newcomerGiftCreateAvailable`
+为 `true` 时才可提交；旧版工作站不会领取新建任务。`title` 最多 25 字，`durationDays`
+1–180（默认 90），`renewSwitchOn` 为自动续期开关（默认 `false`），`giftProducts`
+同添加商品的整数元金额：
+
+```json
+{"requestKey":"00000000-0000-4000-8000-000000000007","deviceId":"00000000-0000-4000-8000-000000000002","localShopId":"示例店铺","platformShopId":"10001","promotionType":"newcomer_gift","operation":"create","title":"新人礼金","durationDays":90,"renewSwitchOn":false,"giftProducts":[{"productId":"30001","amountYuan":1},{"productId":"30002","amountYuan":2}]}
+```
+
+成功后结果给出新 `activity_id`、逐商品金额回读与 `after_count`，任务的 `activityId`
+同步回填新活动。回读金额与请求不一致时状态为 `unknown` 并锁定该店新建，人工核对
+流程与普通降价相同；同一店铺同时只允许一个新建任务执行中或待确认。新人礼金不支持
+移除商品（`remove`），满减不支持新建与移除。
+
 ## 普通降价促销（单品直降）
 
 店铺清单中的 `singleDiscountAvailable` 为 `true` 时，才向对应工作站提交普通降价任务。
@@ -66,6 +81,9 @@
 - `add`：向已有活动添加商品或修正已在活动 SKU 的活动价，字段同 `create` 的
   `discountProducts`，另需 `activityId`。结果分别给出新增与本来已在活动且价格一致的商品，
   并逐 SKU 回读活动价。
+- `create` 与 `add` 的结果 `sku_prices` 逐 SKU 给出活动价 `activity_price_fen`，并可带
+  工作站提交前读取的买家到手价预览：`general_final_price_fen`（一般到手价，分）与
+  `lowest_final_price_fen`（最低到手价，分）；旧版技能回执可不带这两字段，此时为 `null`。
 - `remove`：从活动移除 `productIds` 中的商品；结果给出已移除与本来不在活动的商品。
 
 ```json

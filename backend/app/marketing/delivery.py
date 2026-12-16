@@ -132,6 +132,25 @@ class GiftAddData(Receipt):
         return self
 
 
+class GiftCreateData(Receipt):
+    activity_id: ProductId
+    name: str = Field(max_length=200)
+    requested_product_ids: list[ProductId] = Field(min_length=1, max_length=50)
+    product_amounts: list[GiftAmount] = Field(min_length=1, max_length=50)
+    after_count: int = Field(ge=1)
+    start_time: int = Field(ge=0)
+    end_time: int = Field(ge=0)
+    renew_switch_on: bool
+
+    @model_validator(mode='after')
+    def coherent_counts(self):
+        if (len(set(self.requested_product_ids)) != len(self.requested_product_ids)
+                or self.after_count != len(self.requested_product_ids)
+                or [item.product_id for item in self.product_amounts] != self.requested_product_ids):
+            raise ValueError('inconsistent gift create receipt')
+        return self
+
+
 class SingleActivity(Receipt):
     activity_id: ProductId
     name: str = Field(max_length=200)
@@ -298,9 +317,11 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
         if single:
             model = {'list': SingleDetailData if detail else SingleListData, 'add': SingleAddData,
                      'create': SingleCreateData, 'remove': SingleRemoveData}[run.operation]
+        elif gift:
+            model = (GiftDetailData if detail else GiftListData if run.operation == 'list'
+                     else GiftCreateData if run.operation == 'create' else GiftAddData)
         else:
-            model = (GiftDetailData if detail else GiftListData if gift and run.operation == 'list'
-                     else GiftAddData if gift else ListData if run.operation == 'list' else AddData)
+            model = ListData if run.operation == 'list' else AddData
         try:
             parsed = model.model_validate(result['data'])
         except (ValueError, ValidationError, TypeError):
@@ -314,6 +335,18 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
             if (parsed.requested_product_ids != ids or received != expected
                     or (run.operation == 'add' and parsed.activity_id != run.activity_id)):
                 raise HTTPException(422, '营销结果与请求商品不一致')
+        elif gift and run.operation == 'create':
+            wanted = run.request['giftProducts']
+            if (parsed.requested_product_ids != [item['productId'] for item in wanted]
+                    or [item.model_dump() for item in parsed.product_amounts] != [
+                        {'product_id': item['productId'], 'amount_yuan': item['amountYuan']} for item in wanted]):
+                # The activity may already exist on the platform with amounts
+                # other than requested: lock for manual reconciliation instead
+                # of recording success or releasing the shop for a new create.
+                run.activity_id = parsed.activity_id
+                run.state, run.error_code, run.result = 'unknown', 'MARKETING_RESULT_UNKNOWN', None
+                run.updated_at = int(time.time())
+                return
         elif run.operation == 'add':
             wanted = run.request.get('giftProducts', []) if gift else run.request['productIds']
             ids = [item['productId'] for item in wanted] if gift else wanted
@@ -330,7 +363,7 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
         if run.operation == 'list' and (parsed.page != run.request['page']
                 or parsed.page_size != run.request['pageSize'] or len(parsed.items) > parsed.page_size):
             raise HTTPException(422, '营销分页结果与请求不一致')
-        if single and run.operation == 'create':
+        if run.operation == 'create':
             run.activity_id = parsed.activity_id
         run.state, run.error_code, run.result = 'succeeded', None, parsed.model_dump(mode='json')
     else:
