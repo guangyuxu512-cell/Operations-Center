@@ -91,6 +91,14 @@ def test_concurrent_account_slots_do_not_claim_the_same_job(tmp_path, sourcing_d
         assert all(response.status_code in (200, 409) for response in same_slot)
         claimed = [response.json()['job']['jobId'] for response in same_slot if response.status_code == 200]
         assert claimed and len(set(claimed)) == 1
+        # A concurrent search is not a logged-in price read.
+        overview = '/api/v1/sourcing/worker/overview'
+        assert client.get(overview, headers=admin).json()['progress']['groups'] == {}
+        response = client.post(f'/api/v1/candidates/{candidate}/sourcing/jobs', headers=admin,
+                               json={'operation': 'detail', 'offerId': '123456789'})
+        assert response.status_code == 202
+        detail = client.get(overview, headers=admin).json()['progress']['groups'][group]['loginDetail']
+        assert (detail['total'], detail['done'], detail['running']) == (1, 0, 0)
 
 
 def test_recovered_job_is_claimed_once_across_concurrent_slots(tmp_path, sourcing_database_url, monkeypatch):
