@@ -4,11 +4,10 @@ import { NAlert, NButton, NCard, NEllipsis, NFormItem, NGi, NGrid, NInput, NInpu
 import type { DataTableColumns } from 'naive-ui'
 
 import DataTable from '@/shared/components/DataTable.vue'
-import { sourcingApi, type ProductPricingPlan, type ProductPricingSku } from './api'
+import { sourcingApi, type PricingStage, type ProductPricingPlan, type ProductPricingSku } from './api'
 import SkuCode from './SkuCode.vue'
 
-type Stage = { id: string; name: string; gift: number | null }
-type StageProfit = Pick<Stage, 'id' | 'name'> & {
+type StageProfit = Pick<PricingStage, 'id' | 'name'> & {
   buyer: number | null
   gross: number | null
   rate: number | null
@@ -19,13 +18,15 @@ const props = defineProps<{ candidateId: string; writable: boolean }>()
 const emit = defineEmits<{ close: []; saved: [] }>()
 const message = useMessage()
 const plan = ref<ProductPricingPlan | null>(null)
-const discount = ref<number | null>(10), stages = ref<Stage[]>([])
+const discount = ref<number | null>(10), stages = ref<PricingStage[]>([])
 const normalEdits = ref(new Map<string, number | null>())
 const loading = ref(false), saving = ref(false), error = ref('')
 let generation = 0
 
 const canEdit = computed(() => props.writable && !!plan.value && !plan.value.transferPending)
 const disabled = computed(() => !canEdit.value || loading.value || saving.value)
+function validGift(value: string) { return /^\d{1,10}$/.test(value) }
+const invalidGift = computed(() => stages.value.some(stage => !validGift(stage.gift)))
 function cents(value: string | number | null) { return value == null ? null : Math.round(Number(value) * 100) }
 function amount(value: number | null) { return value == null ? '—' : `${value < 0 ? '-' : ''}¥${Math.abs(value).toFixed(2)}` }
 function normalCents(row: ProductPricingSku) {
@@ -51,11 +52,12 @@ function stageProfit(normal: number | null, cost: number | null, goodsCost: numb
 }
 const money = (value: number | null) => amount(value == null ? null : value / 100)
 const pricingRows = computed<PricingRow[]>(() => {
-  const visibleStages = stages.value.length ? stages.value : [{ id: 'regular', name: '无新人礼金', gift: 0 }]
+  const visibleStages = stages.value.length ? stages.value : [{ id: 'regular', name: '无新人礼金', gift: '0' }]
   return (plan.value?.skus ?? []).map(row => {
     const normal = normalCents(row), cost = cents(row.supplierCost), goodsCost = cents(row.supplierGoodsCost ?? null)
     return { ...row, profits: visibleStages.map(stage => ({
-      id: stage.id, name: stage.name || '未命名阶段', ...stageProfit(normal, cost, goodsCost, cents(stage.gift)),
+      id: stage.id, name: stage.name || '未命名阶段',
+      ...stageProfit(normal, cost, goodsCost, /^\d{1,10}(\.\d{1,2})?$/.test(stage.gift) ? cents(stage.gift) : null),
     })) }
   })
 })
@@ -100,7 +102,8 @@ const profitWidth = columns.reduce((width, column) => width + Number(column.widt
 function apply(value: ProductPricingPlan) {
   plan.value = value
   discount.value = value.discountZhe == null ? (value.status === 'needs_review' ? null : 10) : Number(value.discountZhe)
-  stages.value = value.stages.map(stage => ({ ...stage, gift: Number(stage.gift) }))
+  // Display historic fractions verbatim. Never round them into a new discount on blur.
+  stages.value = value.stages.map(stage => ({ ...stage, gift: String(stage.gift).replace(/\.0+$/, '') }))
   normalEdits.value.clear()
 }
 
@@ -124,17 +127,17 @@ function addStage() {
   const names = new Set(stages.value.map(stage => stage.name))
   let number = stages.value.length + 1
   while (names.has(`阶段 ${number}`)) number += 1
-  stages.value.push({ id: crypto.randomUUID(), name: `阶段 ${number}`, gift: 0 })
+  stages.value.push({ id: crypto.randomUUID(), name: `阶段 ${number}`, gift: '0' })
 }
 function removeStage(id: string) {
   stages.value = stages.value.filter(stage => stage.id !== id)
 }
 async function save() {
-  if (disabled.value || !plan.value) return
+  if (disabled.value || invalidGift.value || !plan.value) return
   const discountValue = discount.value
   if (discountValue == null || discountValue <= 0 || discountValue > 10) { message.error('请填写商品折扣'); return }
-  if (stages.value.some(stage => !stage.name.trim() || stage.gift == null || stage.gift < 0)) {
-    message.error('请填写阶段名称和新人礼金'); return
+  if (stages.value.some(stage => !stage.name.trim())) {
+    message.error('请填写阶段名称'); return
   }
   const skuPrices = []
   for (const [skuId, normal] of normalEdits.value) {
@@ -147,7 +150,7 @@ async function save() {
     const value = await sourcingApi.savePricing(props.candidateId, {
       captureVersion: plan.value.captureVersion, expectedVersion: plan.value.version,
       discountZhe: discountValue.toFixed(2),
-      stages: stages.value.map(stage => ({ id: stage.id, name: stage.name.trim(), gift: stage.gift!.toFixed(2) })),
+      stages: stages.value.map(stage => ({ id: stage.id, name: stage.name.trim(), gift: stage.gift })),
       skuPrices,
     })
     if (request === generation) { apply(value); emit('saved'); message.success('已保存') }
@@ -162,7 +165,7 @@ async function save() {
     <template #header>商品定价</template>
     <template #header-extra>
       <NSpace size="small">
-        <NButton v-if="canEdit" type="primary" size="small" :loading="saving" :disabled="loading" @click="save">保存方案</NButton>
+        <NButton v-if="canEdit" type="primary" size="small" :loading="saving" :disabled="loading || invalidGift" @click="save">保存方案</NButton>
         <NButton text :disabled="saving" @click="emit('close')">返回货源匹配</NButton>
       </NSpace>
     </template>
@@ -190,13 +193,15 @@ async function save() {
               <NButton text type="error" :disabled="disabled" :aria-label="`删除阶段 ${index + 1}`"
                 @click="removeStage(stage.id)">删除</NButton>
             </template>
-            <NFormItem v-if="canEdit" label="新人礼金（元）" size="small" label-placement="top" :show-feedback="false">
-              <NInputNumber v-model:value="stage.gift" size="small" :min="0" :max="9999999999.99" :precision="2"
-                :disabled="disabled" :input-props="{ 'aria-label': `阶段 ${index + 1} 新人礼金` }" />
+            <NFormItem v-if="canEdit" label="新人礼金（整数元）" size="small" label-placement="top"
+              :show-feedback="!validGift(stage.gift)" :validation-status="validGift(stage.gift) ? undefined : 'error'"
+              feedback="请填写非负整数，0 表示无礼金">
+              <NInput v-model:value="stage.gift" size="small" :disabled="disabled"
+                :input-props="{ inputmode: 'numeric', 'aria-label': `阶段 ${index + 1} 新人礼金` }" />
             </NFormItem>
             <NSpace v-else justify="space-between" align="center">
               <NText depth="3">新人礼金</NText>
-              <NText>{{ amount(stage.gift) }}</NText>
+              <NText>{{ money(cents(stage.gift)) }}</NText>
             </NSpace>
           </NCard>
         </NGi>

@@ -129,13 +129,17 @@ PUT /api/v1/candidates/{candidateId}/sourcing/pricing-plan
 Content-Type: application/json
 
 {"captureVersion":"<采集版本>","expectedVersion":0,"discountZhe":"5.00",
- "stages":[{"id":"early","name":"前期","gift":"10.00"},{"id":"later","name":"后期","gift":"5.00"}],
+ "stages":[{"id":"early","name":"前期","gift":10},{"id":"later","name":"后期","gift":5}],
  "skuPrices":[{"skuId":"<原商品SKU ID>","normalPrice":"20.00"}]}
 ```
 
 `discountZhe` 为商品折数，5 表示五折。`stages` 按传入顺序保存，支持 0 至 50 个阶段。
 `normalPrice` 是折扣后、使用领取的新人礼金前的常规售价。上货价按常规售价除以折扣系数计算并四舍五入到分，转库前写入草稿的 `salePrice`。
-已转入商品可根据既有上货价更新统一折扣及礼金，`skuPrices` 传空数组。
+商品和单 SKU 定价的 `stages[].gift` 只接受非负整数元，0 表示无礼金。金额带角分会整单返回 422，不会自动取整。回读仍使用两位小数金额字符串，`"6.00"` 可原样提交。
+
+**修正已转入商品的礼金**时，用商品级 GET 读取最新方案，PUT 到同一路径。原样传 `captureVersion`、`discountZhe`，用商品方案的 `version` 填 `expectedVersion`，保留各阶段的 `id`、`name` 和顺序，将所有带角分的礼金改为确认的整数，`skuPrices` 传空数组。保存后回读核对各阶段和 SKU 价格。旧小数可读，不会自动改写。此操作只调整运营中心方案，不下发店铺活动。
+
+已转入商品也可根据既有上货价更新统一折扣，此时 `skuPrices` 传空数组。仅改礼金时兼容同时原样带回已匹配 SKU 的当前常规售价。改动已转入的 SKU 价格仍返回 409。
 
 读取返回的 `version` 作为下次的 `expectedVersion`。并发覆盖、采集资料变化或转库尚待确认会返回 409。券额超过已定价的任一 SKU 常规售价时返回 422。
 同商品旧 SKU 的折扣与阶段一致时返回 `legacy`，可首次保存为商品方案。旧规则不一致时返回 `needs_review`，需要一次明确的商品定价。

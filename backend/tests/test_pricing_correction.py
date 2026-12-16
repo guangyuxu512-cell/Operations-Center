@@ -57,6 +57,31 @@ def library(code, *, price='48.28', versions=('c'*64, 'c'*64), duplicate=False, 
     return httpx.MockTransport(handle), calls
 
 
+def test_gift_edit_checks_echoed_price_against_the_verified_correction(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        _, base, code, correction = transferred(client, admin)
+        app.state.product_library_transport, calls = library(code)
+        assert client.post(base+'/pricing-correction', headers=admin, json=correction).status_code == 200
+        calls.clear()
+        url = base+'/pricing-plan'
+        current = client.get(url, headers=admin).json()
+        update = {'expectedVersion':current['version'], 'captureVersion':current['captureVersion'],
+                  'discountZhe':current['discountZhe'], 'stages':current['stages'],
+                  'skuPrices':[{'skuId':'white', 'normalPrice':'21.64'}]}
+        update['stages'][0]['gift'] = 7
+        assert client.put(url, headers=admin, json=update).status_code == 409
+        update['skuPrices'][0]['normalPrice'] = '23.64'
+        result = client.put(url, headers=admin, json=update)
+        assert result.status_code == 200
+        assert result.json()['skus'] == current['skus']
+        assert result.json()['stages'][0]['gift'] == '7.00'
+        detail = client.get(base+'/skus/white/pricing-plan', headers=admin).json()
+        assert detail['stages'][0]['buyerPrice'] == '16.64'
+        assert detail['shipping'] == '3.00' and detail['shippingEstimated']
+        assert not calls
+
+
 def test_correction_keeps_transfer_receipt_and_checks_real_price(tmp_path):
     app, admin, _ = setup_app(tmp_path)
     with TestClient(app) as client:
