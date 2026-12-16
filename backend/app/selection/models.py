@@ -285,6 +285,21 @@ class CapturedProduct(Base):
     captured_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
+class CaptureCorrection(Base):
+    """A durable audit of the empty fields, without storing another copy of the product."""
+    __tablename__ = 'ops_capture_corrections'
+    candidate_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    request_sha256: Mapped[str] = mapped_column(String(64), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    actor_id: Mapped[str] = mapped_column(String(32), nullable=False)
+    source: Mapped[str] = mapped_column(String(64), nullable=False)
+    captured_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    recorded_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    previous_fields: Mapped[dict] = mapped_column(JSON, nullable=False)
+    before_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+    after_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class NativeCollectionReceipt(Base):
     __tablename__ = 'ops_native_collection_receipts'
     task_id: Mapped[str] = mapped_column(String(32), primary_key=True)

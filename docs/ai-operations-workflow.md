@@ -22,6 +22,25 @@
 
 响应含新 `captureVersion`、`deletedSkuIds` 和 `remainingSkuCount`。这是实际从运营中心的待转入资料中删除 SKU，不是隐藏或排除标记；剩余 SKU 的商家编码、货源和定价继续对应。SKU 没有图片仍可处理。网络中断时使用相同 `requestId` 和相同请求体重试；不同请求使用新 UUID。409 时读取最新采集版本和货源任务状态，不可覆盖其他处理。货源任务未结束或转库已开始时不能删除。全部 SKU 删除后不能转入商品库。完成匹配和定价后，现有转库接口只提交剩余 SKU。
 
+## 直接补齐已落盘的标题和主图
+
+已有离线结果时，使用 `POST /candidates/{candidateId}/capture/correction`，每次只处理一件，不重新派单。需要 `collection.submit` 和 `collection.read`，凭据的分组范围必须包括该候选当前所在组。商品编号用字符串，必须与离线结果、候选和原始采集商品一致。下例中的数据仅演示格式。
+
+```json
+{
+  "productId": "1234567890123456789",
+  "source": "guest-backfill",
+  "capturedAt": 1797386400,
+  "title": "示例商品标题",
+  "mainImages": ["https://image.example.com/main.jpg"]
+}
+```
+
+- `capturedAt` 是该件离线结果的实际采集时间，使用 Unix 秒。保留首次请求的时间和原始图片顺序。来源使用简短名称，最多 64 个字符。禁止传凭据。
+- 只传要补的空字段。标题最多 1,000 字，主图为 1–200 个 HTTPS 链接。只缺一项时省略另一项。提供非空旧字段、编号不符、未结束的采集、已终止的候选、已匹配、已有定价或转库等冲突返回 409，整件不写。校验失败返回 422。失败件保留在原组，单独记录候选编号和错误原因。
+- 成功返回候选编号、商品编号、`title`、`mainImages`、`captureVersion`、`filledFields`、`missingFields`、`recordedAt` 和 `replayed`。响应丢失时用同一请求原样重试，命中修正记录后返回当前值和 `replayed=true`。不另记采集业绩，不改 SKU、属性、详情图、原采集时间、分组或商品库。
+- 批量前先按 `groupId` 固定缺失候选清单，再按商品编号与离线结果逐件对应。候选查询另需 `candidate.read`。先试 50 件，逐件用 `GET /candidates/{candidateId}/capture` 核对 `product.productId`、标题、主图顺序和 `captureVersion`。两项均齐、回读一致、候选仍在原组时，再单独调用 `PATCH /candidates/{candidateId}/group`，请求体为 `{"groupId":"<目标组 UUID>"}`，需要 `candidate.move` 和两组权限。核对移动清单及组内件数后再扩大。移组失败只重试移组，禁止重新派单或重写采集。
+
 ## 补采缺失的抖音标题或主图
 
 1. 用 `candidate.read` 和 `collection.read` 请求 `GET /candidates?captureIncomplete=true&today=false&limit=20`。可带当前 `groupId`、榜单日期 `rankingDate` 和分页 `offset`。只统计权限范围内已有原生采集资料、缺标题或主图的候选。不要从榜单缩略图或 SKU 图推断主图齐全。
