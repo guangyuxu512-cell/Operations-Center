@@ -14,6 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.rpa_queue import recheck
 from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
@@ -119,7 +120,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     warehouse = capability == 'douyin.merchant_products' and capability_version == '2'
     task = claim_task(session, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
-                      allow_gift=gift, allow_single=single, allow_warehouse=warehouse)
+                      allow_gift=gift, allow_single=single, allow_warehouse=warehouse,
+                      workstation=executor == 'workstation')
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     if gift or warehouse:
@@ -179,6 +181,11 @@ async def receive(task_id: UUID, request: Request, response: Response,
         elif task.payload_sha256 is not None:
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
+        elif task.pace_scope == recheck.RECHECK:
+            now = int(time.time())
+            session.add(RpaRetryReceipt(task_id=task.id, attempt=attempt_number, device_id=task.device_id,
+                credential_hash=credential_hash, payload_sha256=digest, created_at=now))
+            recheck.accept(session, task, terminal, now)
         elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
               and task.kind != 'warehouse'
               and not (task.kind == 'marketing'
@@ -200,10 +207,21 @@ async def receive(task_id: UUID, request: Request, response: Response,
                 apply_selection_result(session, task_id, device_id, context, terminal, digest)
             elif task.kind == 'store':
                 apply_store_result(session, task_id, device_id, context, terminal, digest)
-            elif task.kind == 'marketing':
-                apply_marketing_result(session, device_id, context, terminal)
-            elif task.kind == 'warehouse':
-                apply_warehouse_result(session, device_id, context, terminal)
+            elif task.kind in ('marketing', 'warehouse'):
+                # A late original receipt and its verification take the same
+                # locks in the same order. Never reopen a settled run.
+                previous = (session.get(RpaTask, recheck.recheck_id(task), with_for_update=True)
+                            if task.state == 'done' else None)
+                run = recheck.locked_run(session, task)
+                if not (task.state == 'done' and run and run.state == 'resolved'):
+                    started = run.updated_at if run else None
+                    apply = apply_marketing_result if task.kind == 'marketing' else apply_warehouse_result
+                    apply(session, device_id, context, terminal)
+                    if run and run.state == 'unknown':
+                        recheck.schedule(session, task, run, started, int(time.time()),
+                                         terminal=terminal, previous=previous)
+                    elif previous and previous.state == 'done':
+                        previous.lease_until = None
             else:
                 raise HTTPException(409, '任务类型无效')
             task.state, task.payload_sha256 = 'done', digest
