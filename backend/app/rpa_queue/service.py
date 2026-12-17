@@ -9,6 +9,7 @@ from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased
 
+from app.rpa_queue import recheck
 from app.rpa_queue.models import RpaTask
 
 
@@ -70,21 +71,15 @@ def _gap(previous: RpaTask, current: RpaTask) -> int:
     return lower + sample % (upper - lower + 1)
 
 
-def _write_run(session: Session, task: RpaTask):
-    if task.kind == 'warehouse':
-        from app.warehouse.models import WarehouseRun
-        model = WarehouseRun
-    else:
-        from app.marketing.models import MarketingRun
-        model = MarketingRun
-    return session.scalar(select(model).where(model.id == task.dispatch_id).with_for_update())
-
-
 def _expire_write(session: Session, task: RpaTask, now: int) -> None:
-    run = _write_run(session, task)
+    if task.pace_scope == recheck.RECHECK:
+        recheck.finish(task, now, retry=True)
+        return
+    run = recheck.locked_run(session, task)
     if task.kind == 'warehouse' or task.request.get('operation') in ('add', 'create', 'remove'):
         # The platform may have committed a write even when the device went offline.
         if run is not None and run.state in ('queued', 'running'):
+            recheck.schedule(session, task, run, run.updated_at, now)
             run.state, run.updated_at = 'unknown', now
             run.error_code = ('WAREHOUSE_RESULT_UNKNOWN' if task.kind == 'warehouse'
                               else 'MARKETING_RESULT_UNKNOWN')
@@ -112,7 +107,7 @@ expire_marketing_leases = expire_write_leases
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
           allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
-          allow_warehouse: bool = False) -> dict | None:
+          allow_warehouse: bool = False, workstation: bool = False) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
     if allow_single and not allow_gift:
@@ -160,6 +155,9 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         claimable(RpaTask),
         ~has_earlier).order_by(RpaTask.created_at, RpaTask.id)
         .with_for_update(of=RpaTask, skip_locked=True)).all()
+    # Live work has priority. A delayed verification never heads the write queue.
+    if workstation:
+        candidates.extend(recheck.due(session, device_id, now, marketing=allow_single, warehouse=allow_warehouse))
     for task in candidates:
         running = session.scalar(select(RpaTask.id).where(RpaTask.platform_shop_id == task.platform_shop_id,
                                                           RpaTask.state == 'running').limit(1))
@@ -170,13 +168,16 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             .order_by(RpaTask.finished_at.desc(), RpaTask.id.desc()).limit(1))
         if previous is not None and now < previous.finished_at + _gap(previous, task):
             continue
-        task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
-        task.lease_until, task.updated_at = now + LEASE_SECONDS, now
-        if task.kind in ('marketing', 'warehouse'):
-            run = _write_run(session, task)
+        if task.pace_scope == recheck.RECHECK:
+            if recheck.outstanding(session, task) is None:
+                continue
+        elif task.kind in ('marketing', 'warehouse'):
+            run = recheck.locked_run(session, task)
             if run is None or run.state not in ('queued', 'running'):
                 raise QueueConflict(f'{task.kind} run is no longer available')
             run.state, run.updated_at = 'running', now
+        task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
+        task.lease_until, task.updated_at = now + LEASE_SECONDS, now
         try:
             session.flush()
         except IntegrityError:
