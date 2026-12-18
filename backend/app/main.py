@@ -20,6 +20,8 @@ from app.sourcing.api import router as sourcing_router
 from app.sourcing.api import lookup_router as sourcing_lookup_router
 from app.sourcing.image_link_sync import run_forever as sync_library_images
 from app.sourcing.jobs import router as sourcing_jobs_router
+from app.sourcing.ledger import run_forever as monitor_ledger
+from app.sourcing.ledger_view import router as ledger_router
 from app.sourcing.presence import router as sourcing_presence_router
 from app.sourcing.releases import router as sourcing_releases_router
 from app.store_products.api import router as store_products_router
@@ -45,6 +47,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         app.state.settings = settings
         app.state.database = Database(settings)
+        app.state.ledger_checked_at = None
         if settings.local_schema:
             app.state.database.initialize_local_schema()
         dispatcher = None
@@ -86,9 +89,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if settings.capture_image_base and settings.product_library_origin and settings.product_library_token_file:
             image_links = asyncio.create_task(sync_library_images(app.state.database, settings),
                                               name='operations-library-image-links')
+        monitor = asyncio.create_task(monitor_ledger(app), name='operations-task-ledger') if settings.sourcing_ledger_groups else None
         try:
             yield
         finally:
+            if monitor is not None:
+                monitor.cancel()
+                with suppress(asyncio.CancelledError):
+                    await monitor
             if image_links is not None:
                 image_links.cancel()
                 with suppress(asyncio.CancelledError):
@@ -131,6 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sourcing_lookup_router)
     app.include_router(sourcing_jobs_router)
     app.include_router(sourcing_presence_router)
+    app.include_router(ledger_router)
     app.include_router(sourcing_releases_router)
     app.include_router(worker_delivery_router)
     app.include_router(store_products_router)

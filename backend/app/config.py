@@ -45,6 +45,7 @@ class Settings:
     product_library_token_file: Path | None = field(default=None, repr=False)
     product_library_write_token_file: Path | None = field(default=None, repr=False)
     guest_progress_file: Path | None = None
+    sourcing_ledger_groups: tuple[str, ...] = ()
 
 
 def settings_from_environment() -> Settings:
@@ -66,6 +67,8 @@ def settings_from_environment() -> Settings:
         database_url=os.environ.get("OPS_DATABASE_URL", default_database),
         state_dir=state,
         guest_progress_file=Path(os.environ['OPS_GUEST_PROGRESS_FILE']) if os.environ.get('OPS_GUEST_PROGRESS_FILE') else None,
+        sourcing_ledger_groups=tuple(dict.fromkeys(g.strip() for g in
+            os.environ.get('OPS_LEDGER_SOURCING_GROUPS', '').split(',') if g.strip())),
         admin_token=os.environ.get("OPS_ADMIN_TOKEN"),
         recovery_key=os.environ.get("OPS_TOKEN_RECOVERY_KEY"),
         local_schema=os.environ.get("OPS_LOCAL_INIT_SCHEMA") == "1",
