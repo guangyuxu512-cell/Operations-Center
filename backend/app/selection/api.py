@@ -8,7 +8,7 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
-from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, CollectionOptions, DirectRunSubmission, GroupCreate, GroupRename, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
+from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, CollectionOptions, DirectRunSubmission, GroupCreate, GroupRename, LedgerBinding, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
 from app.selection.execution import categories_result, create_categories, create_direct_run, create_run, recent_runs, run_read, run_result, selection_shops
 from app.selection.center_client import CenterClient, CenterError
@@ -49,13 +49,23 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
 @router.get("/groups")
 @router.get("/product-groups")
 def groups(svc: Service, principal: Annotated[Principal, Depends(require_permission("group.read"))]):
-    return {"groups": svc.groups(principal)}
+    result = {"groups": svc.groups(principal)}
+    if svc.session.info.get('shared_ledger') and principal.has("group.create"):
+        from app.ledger_rules import group_rules
+        result['ledgerRules'] = [dict(value=k, label=v[0]) for k,v in group_rules(svc.session).items()]
+    return result
 
 
 @router.post("/groups", status_code=201)
 def create_group(body: GroupCreate, svc: Service,
                  principal: Annotated[Principal, Depends(require_permission("group.create"))]):
-    return svc.create_group(principal, body.name, body.purpose)
+    return svc.create_group(principal, body.name, body.purpose, body.ledger_rule, body.ledger_window)
+
+
+@router.put("/groups/{group_id}/ledger-rule")
+def bind_group(group_id: UUID, body: LedgerBinding, svc: Service,
+               principal: Annotated[Principal, Depends(require_permission("group.update"))]):
+    return svc.bind_group(principal, str(group_id), body.ledger_rule, body.ledger_window)
 
 
 @router.patch("/groups/{group_id}")

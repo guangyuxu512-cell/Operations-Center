@@ -145,8 +145,14 @@ def report_status(body: GroupStatus, svc: Service,
         'group':{'id':group.id,'name':group.name}, 'actor':{'id':body.actor_id,'name':body.actor_name},
         'status':body.status, 'detail':{'stateSequence':sequence,
         'leaseUntil':(occurred+timedelta(seconds=body.ttl_seconds)).isoformat(), **progress}}
-    enqueue(svc.session, payload, request_sha256=request_hash,
-            ordering_key=group.id+':'+body.actor_id, state_sequence=sequence)
+    if not enqueue(svc.session, payload, request_sha256=request_hash,
+                   ordering_key=group.id+':'+body.actor_id, state_sequence=sequence):
+        # Another actor committed after our initial lookup, before enqueue's existence check.
+        svc.session.rollback()
+        prior = svc.session.get(ReportingOutbox, event_id)
+        if prior is None or prior.request_sha256 != request_hash:
+            raise DomainError(409, '事件编号已用于其他状态')
+        return _receipt(prior)
     state.state_sequence, state.event_id, state.receipt = sequence, event_id, payload
     try:
         svc.commit()

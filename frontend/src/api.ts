@@ -216,9 +216,9 @@ export async function requestBlob(path: string): Promise<Blob> { return (await r
 
 export const api = {
   permissions: () => request<{ items: unknown[] }>('/api/v1/tokens/permissions'),
-  groups: () => request<{ groups: Group[] }>('/api/v1/groups'),
-  createGroup: (name: string) => request<Group>('/api/v1/groups', {
-    method: 'POST', body: JSON.stringify({ name }),
+  groups: () => request<{ groups: Group[]; ledgerRules?: {value: string; label: string}[] }>('/api/v1/groups'),
+  createGroup: (name: string, ledgerRule?: string) => request<Group>('/api/v1/groups', {
+    method: 'POST', body: JSON.stringify({ name, ledgerRule }),
   }),
   renameGroup: (id: string, name: string) => request<Group>(`/api/v1/groups/${encodeURIComponent(id)}`, {
     method: 'PATCH', body: JSON.stringify({ name }),

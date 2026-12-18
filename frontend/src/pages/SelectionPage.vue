@@ -18,6 +18,7 @@ const message = useMessage()
 const tabs = [{ key: 'candidates', label: '候选池' }, { key: 'strategies', label: '选品策略' }, { key: 'runs', label: '获取记录' }]
 const activeTab = ref('candidates')
 const groups = ref<Group[]>([])
+const ledgerRules = ref<{value: string; label: string}[]>([])
 const groupId = ref<string | null>(null)
 const rankingDate = ref<string | null>(null)
 const candidates = ref<Candidate[]>([])
@@ -254,6 +255,7 @@ async function loadGroups() {
   const result = await api.groups()
   if (current !== groupsRequest) return
   groups.value = result.groups
+  ledgerRules.value = result.ledgerRules ?? []
   if (groupId.value && !result.groups.some(group => group.groupId === groupId.value)) {
     groupId.value = null
     selectedKeys.value = []
@@ -434,7 +436,11 @@ function selectCandidateDate(value: string | [string, string] | null) {
 
 const groupDialog = ref(false)
 function openGroupManager() { groupDialog.value = true; void refreshGroups(true) }
-async function createGroup(name: string) { await api.createGroup(name); await loadGroups() }
+async function createGroup(name: string, rule?: string) {
+  if (rule) await api.createGroup(name, rule)
+  else await api.createGroup(name)
+  await loadGroups()
+}
 async function renameGroup(id: string, name: string) { await api.renameGroup(id, name); await loadGroups() }
 async function deleteGroup(id: string) {
   await api.deleteGroup(id)
@@ -737,7 +743,7 @@ onBeforeUnmount(() => {
       <SourcingPage v-if="sourcingDialog && sourcingCandidateId" :candidate-id="sourcingCandidateId" embedded
         :initial-permissions="[...permissions]" :initial-capabilities="capabilities" @candidate-update="updateSourcingCandidate" />
     </NModal>
-    <GroupManagerDialog v-model:show="groupDialog" :groups="groups" :can-create="can('group.create')"
+    <GroupManagerDialog v-model:show="groupDialog" :ledger-rules="ledgerRules" :groups="groups" :can-create="can('group.create')"
       :can-rename="can('group.update')" :can-delete="can('group.delete')"
       :create="createGroup" :rename="renameGroup" :remove="deleteGroup" />
     <NModal v-model:show="moveDialog" preset="dialog" title="移动分组">

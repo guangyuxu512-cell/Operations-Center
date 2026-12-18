@@ -7,6 +7,7 @@ from sqlalchemy import JSON, CheckConstraint, Index, Integer, String, delete, se
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
+from app.ledger_rules import SOURCE
 from app.selection.models import Base
 
 log = logging.getLogger(__name__)
@@ -16,19 +17,29 @@ DAY = 86400
 class Task(Base):
     __tablename__ = 'ops_task_ledger'
     __table_args__ = (
-        CheckConstraint("state in ('pending','running','retry','review','completed')", name='ck_ops_task_state'),
-        Index('uq_ops_task_current', 'kind', 'object_type', 'object_id', unique=True,
-              sqlite_where=text('left_at IS NULL'), postgresql_where=text('left_at IS NULL')),
+        CheckConstraint("state in ('pending','running','retry','review','completed','failed')", name='ck_ops_task_state'),
+        Index('uq_ops_task_open_scope', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
+              unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
+        Index('ix_ops_task_kind_state', 'kind', 'state', 'created_at', 'id'),
         Index('ix_ops_task_owner_state', 'owner_window', 'state', 'created_at', 'id'),
         Index('ix_ops_task_group', 'kind', 'group_id', 'state', 'finished_at'),
-        Index('ix_ops_task_history', 'kind', 'object_type', 'object_id', 'created_at'),
-        Index('ix_ops_task_expiry', 'finished_at', sqlite_where=text('finished_at IS NOT NULL'),
-              postgresql_where=text('finished_at IS NOT NULL')),
+        Index('ix_ops_task_scope_history', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id', 'created_at'),
+        Index('ix_ops_task_rollup', 'closed_at', 'id', sqlite_where=text('closed_at IS NOT NULL AND summary_event_id IS NULL'),
+              postgresql_where=text('closed_at IS NOT NULL AND summary_event_id IS NULL')),
+        Index('ix_ops_task_closed', 'closed_at', sqlite_where=text('closed_at IS NOT NULL'),
+              postgresql_where=text('closed_at IS NOT NULL')),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     event_id: Mapped[str] = mapped_column(String(36), unique=True)
     kind: Mapped[str] = mapped_column(String(40))
-    owner_window: Mapped[int] = mapped_column(Integer)
+    owner_window: Mapped[int | None] = mapped_column(Integer)
+    source_scope: Mapped[str] = mapped_column(String(48), default=SOURCE, server_default=SOURCE)
+    shop_id: Mapped[str] = mapped_column(String(40), default='', server_default='')
+    rule_version: Mapped[int] = mapped_column(Integer, default=1, server_default='1')
+    attempt_id: Mapped[str | None] = mapped_column(String(36))
+    result_type: Mapped[str | None] = mapped_column(String(16))
+    closed_at: Mapped[int | None] = mapped_column(Integer)
+    summary_event_id: Mapped[str | None] = mapped_column(String(36))
     object_type: Mapped[str] = mapped_column(String(32))
     object_id: Mapped[str] = mapped_column(String(160))
     group_id: Mapped[str] = mapped_column(String(36))
@@ -54,14 +65,20 @@ def shadow_write(session):
         if connection.dialect.name == 'sqlite' and not connection.connection.driver_connection.in_transaction:
             connection.exec_driver_sql('BEGIN')
         with session.begin_nested():
+            if connection.dialect.name == 'postgresql':
+                prior = session.scalar(text('SHOW lock_timeout'))
+                session.execute(text("SET LOCAL lock_timeout = '350ms'"))
             yield
+            session.flush()
+            if connection.dialect.name == 'postgresql':
+                session.execute(text("SELECT set_config('lock_timeout', :prior, true)"), {'prior': prior})
     except Exception as exc:
         log.warning('Ledger observation deferred (%s)', type(exc).__name__)
 
 
-def current(session, kind, object_type, object_id):
+def current(session, kind, object_type, object_id, source=SOURCE, shop=''):
     return session.scalar(select(Task).where(Task.kind == kind, Task.object_type == object_type,
-        Task.object_id == object_id, Task.left_at.is_(None)).with_for_update())
+        Task.object_id == object_id, Task.source_scope == source, Task.shop_id == shop, Task.closed_at.is_(None)).with_for_update())
 
 
 def registration(*, kind, window, object_type, object_id, group, origin, now, step, event):
@@ -71,31 +88,49 @@ def registration(*, kind, window, object_type, object_id, group, origin, now, st
                 progress_at=now if origin == 'entry' else None, created_at=now, detail={}, sequence=1, retries=0)
 
 
-def advance(task, now, state, step, reason=None, *, evidence=None, retries=None, progress=True):
+def advance(task, now, state, step, reason=None, *, evidence=None, retries=None, progress=True, force=False):
     """Record a changed observation only. Polling cannot keep an idle task alive."""
-    if task.left_at is not None or now < (task.progress_at or task.created_at):
+    if task.closed_at is not None or now < (task.progress_at or task.created_at):
         return
     changed = (task.state, task.step, task.reason) != (state, step, reason)
-    if not changed and (evidence or {}) == task.detail.get('evidence', {}):
+    if not force and not changed and (evidence or {}) == task.detail.get('evidence', {}):
         return
     task.sequence += 1
     task.state, task.step, task.reason = state, step, reason
     if progress:
         task.progress_at = now
-    task.finished_at = now if state == 'completed' else None
+    task.finished_at = now if state in ('completed', 'failed') else None
+    if task.finished_at and task.origin != 'external':
+        task.result_type = 'business'
+        if task.left_at is not None:
+            task.closed_at = now
     if retries is not None:
         task.retries = max(task.retries, retries)
-    trail = [e for e in task.detail.get('trail', []) if e['at'] > now - 30 * DAY]
-    trail.append(dict(at=now, seq=task.sequence, state=state, step=step, reason=reason))
-    task.detail = {'evidence': evidence or {}, 'trail': trail[-32:]}
+    trail = [e for e in task.detail.get('trail', []) if e['at'] > now - 90 * DAY]
+    # Identical progress samples are acknowledged via the outbox, not appended as transitions.
+    if not trail or changed:
+        trail.append(dict(at=now, seq=task.sequence, state=state, step=step, reason=reason))
+    task.detail = {**task.detail, 'evidence': evidence or {}, 'trail': trail}
 
 
-def expire(session, now):
-    # Keep outstanding reviews and current membership (including completed items).
-    ids = select(Task.id).where(Task.left_at.is_not(None), Task.state == 'completed',
-        Task.finished_at < now - 90 * DAY, Task.left_at < now - 90 * DAY).limit(500)
-    session.execute(delete(Task).where(Task.id.in_(ids)).execution_options(synchronize_session=False))
-    stale = select(Task).where(Task.created_at <= now - 30 * DAY,
-        Task.detail['trail'][0]['at'].as_integer() <= now - 30 * DAY).limit(500).with_for_update(skip_locked=True)
+def expire(session, now, *, require_ack=False):
+    from app.reporting.models import ReportingOutbox
+    # Never retire a review, an unresolved request or an unacknowledged daily delta.
+    criteria = [Task.closed_at < now - 90 * DAY, Task.state.in_(('completed', 'failed'))]
+    acknowledged = Task.summary_event_id.in_(select(ReportingOutbox.event_id).where(ReportingOutbox.state=='sent'))
+    if require_ack:
+        criteria.append(acknowledged)
+    else:
+        criteria.append(acknowledged | ((Task.origin != 'external') & Task.summary_event_id.is_(None)))
+    ids = session.scalars(select(Task.id).where(*criteria).order_by(Task.closed_at)
+                          .limit(500).with_for_update(skip_locked=True)).all()
+    if ids:
+        # Keep the compact first ACK as a replay fence, even when task details have expired.
+        session.execute(delete(ReportingOutbox).where(ReportingOutbox.state=='recorded',
+                        ReportingOutbox.state_sequence>1,
+                        ReportingOutbox.ordering_key.in_(['ledger:'+i for i in ids])).execution_options(synchronize_session=False))
+        session.execute(delete(Task).where(Task.id.in_(ids)).execution_options(synchronize_session=False))
+    stale = select(Task).where(Task.created_at <= now - 90 * DAY,
+        Task.detail['trail'][0]['at'].as_integer() <= now - 90 * DAY).limit(500).with_for_update(skip_locked=True)
     for task in session.scalars(stale):
-        task.detail = {**task.detail, 'trail': [e for e in task.detail['trail'] if e['at'] > now - 30 * DAY]}
+        task.detail = {**task.detail, 'trail': [e for e in task.detail['trail'] if e['at'] > now - 90 * DAY]}

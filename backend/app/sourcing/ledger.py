@@ -1,4 +1,4 @@
-"""Window 13 pilot. Observe candidate facts only, never act on the business queue."""
+"""Observe candidate facts across configured groups. Never act on the business queue."""
 import asyncio
 from collections import defaultdict
 import logging
@@ -7,73 +7,108 @@ from uuid import uuid4
 
 from sqlalchemy import and_, or_, select, text
 
-from app.selection.models import Candidate, CapturedProduct, Group
+from app.ledger_rules import SOURCE, SOURCING as KIND, bindings
+from app.selection.models import Candidate, CandidateTerminal, CapturedProduct
 from app.sourcing.models import SourcingJob
 from app.sourcing.progress import AGENT_FRESH_SECONDS, GuestSnapshot, guest_snapshot
 from app.task_ledger import Task, advance, current, expire, registration, shadow_write
 
-KIND = 'sourcing'
-WINDOW = 13
-SCOPE = (Task.kind == KIND, Task.object_type == 'candidate', Task.owner_window == WINDOW)
+SCOPE = (Task.kind == KIND, Task.object_type == 'candidate', Task.source_scope == SOURCE, Task.shop_id == '')
 INTERVAL = 10
 log = logging.getLogger(__name__)
 
 
-def _new(candidate_id, group, origin, now):
-    return registration(kind=KIND, window=WINDOW, object_type='candidate', object_id=candidate_id,
-                        group=group, origin=origin, step='intake', now=now, event=uuid4())
+def _new(candidate_id, group, rule, origin, now):
+    return registration(kind=KIND, window=rule.window, object_type='candidate', object_id=candidate_id,
+                        group=group, origin=origin, step=rule.step, now=now, event=uuid4())
 
 
-def _leave(task, now, discarded=False):
-    if task.state != 'completed':
-        if discarded:
-            advance(task, now, 'completed', 'rejected')
-        else:
-            advance(task, now, 'review', 'moved', task.reason or 'no_decision', progress=False)
-    task.left_at = now
+def _transition(task, now, rule=None, *, discarded=False, decision=None, changed=True):
+    if task.state == 'completed':
+        task.closed_at = task.left_at
+        return
+    if decision in ('approved', 'ready', 'rejected'):
+        advance(task, now, 'completed', decision)
+    elif discarded or (rule and rule.mode == 'terminal'):
+        advance(task, now, 'completed', 'rejected')
+    elif decision:
+        advance(task, now, 'pending', 'judgment')
+    elif rule and rule.mode == 'continue':
+        if changed or task.step == 'moved':
+            advance(task, now, 'pending', rule.step, progress=False)
+    elif rule and rule.mode == 'review':
+        advance(task, now, 'review', rule.step, 'manual', progress=False)
+    elif task.left_at is not None and changed:
+        advance(task, now, 'review', 'moved', task.reason or 'no_decision', progress=False)
 
 
-def observe(session, candidate, *, previous=None, decision=None, deleted=False, discarded=False):
-    """Called under the existing candidate lock. An exit ends one cycle, even within one second."""
-    groups = session.info.get('sourcing_ledger_groups', ())
-    if candidate.group_id not in groups and previous not in groups:
+def observe(session, candidate, *, previous=None, decision=None, deleted=False):
+    if not (session.info.get('sourcing_ledger_groups') or session.info.get('shared_ledger')):
         return
     with shadow_write(session):
         now = int(time.time())
+        rules = bindings(session)
+        target = None if deleted else rules.get(candidate.group_id)
+        enter = target and target.mode == 'entry'
         task = current(session, KIND, 'candidate', candidate.id)
-        if task and (deleted or task.group_id != candidate.group_id):
-            _leave(task, now, discarded)
-            task = None
-        if deleted or candidate.group_id not in groups:
+        if task and (task.group_id not in rules or rules[task.group_id].mode != 'entry'):
+            return
+        if task and (deleted or task.group_id != candidate.group_id or task.left_at is not None):
+            task.left_at = task.left_at or now
+            if enter:
+                # An explicit re-entry supersedes this observation, never its unresolved outcome.
+                _transition(task, now)
+                task.closed_at = now
+                session.flush()
+                task = None
+            else:
+                terminal = session.get(CandidateTerminal, (candidate.platform, candidate.product_id)) if previous else None
+                rejected = terminal and terminal.reason in ('discarded', 'no_source', 'rejected')
+                _transition(task, now, target, discarded=rejected, decision=decision)
+                return
+        if not enter:
             return
         if task is None:
-            origin = 'entry' if decision is None else 'reconciled'
-            task = _new(candidate.id, candidate.group_id, origin, now)
+            task = _new(candidate.id, candidate.group_id, target, 'entry' if decision is None else 'reconciled', now)
             session.add(task)
-        if decision in ('ready', 'approved', 'rejected'):
-            advance(task, now, 'completed', decision)
-        elif decision:
-            advance(task, now, 'pending', 'judgment')
+        _transition(task, now, target, decision=decision)
 
 
-def reconcile(session, groups, now, baseline):
-    """A bounded anti-join recovers missed entries, never dates old inventory as work."""
-    member = and_(Task.kind == KIND, Task.object_type == 'candidate',
-                  Task.object_id == Candidate.id, Task.left_at.is_(None))
-    departed = session.scalars(select(Task).outerjoin(Candidate, Candidate.id == Task.object_id)
-        .where(*SCOPE, Task.group_id.in_(groups), Task.left_at.is_(None),
-               or_(Candidate.id.is_(None), Candidate.group_id != Task.group_id))
-        .limit(500).with_for_update(of=Task, skip_locked=True)).all()
-    for task in departed:
-        _leave(task, now)
-    missing = session.execute(select(Candidate.id, Candidate.group_id)
-        .join(Group, Group.id == Candidate.group_id).outerjoin(Task, member)
-        .where(Candidate.group_id.in_(groups), Group.purpose == 'sourcing', Task.id.is_(None))
+def reconcile(session, rules, now, baseline):
+    groups = {k: v for k,v in rules.items() if v.mode == 'entry'}
+    member = and_(*SCOPE, Task.object_id == Candidate.id, Task.closed_at.is_(None))
+    term = CandidateTerminal
+    # Read explicit decisions for exits, even if their current group isn't a pilot.
+    query = (select(Task, Candidate.group_id, term.reason, term.created_at)
+        .outerjoin(Candidate, Candidate.id == Task.object_id)
+        .outerjoin(term, and_(term.platform == Candidate.platform, term.product_id == Candidate.product_id))
+        .where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
+               or_(and_(Task.left_at.is_(None), or_(Candidate.id.is_(None), Candidate.group_id != Task.group_id)),
+                   and_(Task.left_at.is_not(None), or_(
+                       and_(term.reason.in_(('discarded','no_source','rejected')), term.created_at >= Task.left_at),
+                       Candidate.group_id.in_(groups),
+                       and_(Task.step=='moved', Candidate.group_id.in_([k for k,r in rules.items()
+                           if r.mode in ('continue','review','terminal')]))))))
+        .order_by(Task.id).limit(500).with_for_update(of=Task, skip_locked=True))
+    exits = session.execute(query).all()
+    for task, gid, reason, at in exits:
+        changed = task.left_at is None
+        task.left_at = task.left_at or now
+        if gid in groups:
+            _transition(task, now)
+            task.closed_at = now
+        elif reason in ('discarded','no_source','rejected') and at >= (task.created_at if changed else task.left_at):
+            _transition(task, at, discarded=True)
+        else:
+            _transition(task, now, rules.get(gid), changed=changed)
+    session.flush()
+    missing = session.execute(select(Candidate.id, Candidate.group_id).outerjoin(Task, member)
+        .where(Candidate.group_id.in_(groups), Task.id.is_(None))
         .limit(500).with_for_update(of=Candidate, skip_locked=True)).all()
     for cid, gid in missing:
-        session.add(_new(cid, gid, 'baseline' if baseline else 'reconciled', now))
+        session.add(_new(cid, gid, groups[gid], 'baseline' if baseline else 'reconciled', now))
     session.flush()
-    return len(missing)
+    return max(len(exits),len(missing))
 
 
 def _jobs(session, groups, since):
@@ -85,7 +120,8 @@ def _jobs(session, groups, since):
                     job.error_code, job.lease_until, job.worker_token_id.is_not(None).label('claimed'))
              .join(Task, Task.object_id == job.candidate_id)
              .join(CapturedProduct, CapturedProduct.candidate_id == job.candidate_id)
-             .where(*SCOPE, Task.group_id.in_(groups), Task.left_at.is_(None),
+             .where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
+                    or_(Task.left_at.is_(None), Task.step=='price', Task.detail['evidence']['job'].as_string().is_not(None)),
                     Task.state != 'completed', job.operation == 'detail',
                     job.capture_sha256 == CapturedProduct.payload_sha256, job.created_at >= Task.created_at,
                     or_(active, recent)))
@@ -141,9 +177,12 @@ def sample(session, groups, snapshot, now, since):
     if isinstance(snapshot, GuestSnapshot):
         for row in snapshot.rows:
             visitors[str(row.candidateId)][row.kind] = row
+    if not groups:
+        return
     jobs = _jobs(session, groups, since)
     wanted = visitors.keys() | jobs.keys()
-    query = select(Task).where(*SCOPE, Task.group_id.in_(groups), Task.left_at.is_(None),
+    query = select(Task).where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
+                    or_(Task.left_at.is_(None), Task.step=='price', Task.detail['evidence']['job'].as_string().is_not(None)),
         Task.state != 'completed', or_(Task.state == 'running', Task.object_id.in_(wanted)))
     for task in session.scalars(query.order_by(Task.id).with_for_update(skip_locked=True)):
         cid = task.object_id
@@ -157,16 +196,20 @@ def sample(session, groups, snapshot, now, since):
 
 
 def tick(database, settings, now, since, reconcile_due, initial=False):
-    groups = settings.sourcing_ledger_groups
     with database.sessions.begin() as session:
         if database.backend == 'postgresql':
             session.execute(text("SET LOCAL lock_timeout = '350ms'"))
             session.execute(text("SET LOCAL statement_timeout = '5s'"))
             if not session.scalar(select(text('pg_try_advisory_xact_lock(130038)'))):
                 return False
+        rules = bindings(session)
+        groups = tuple(k for k,r in rules.items() if r.mode == 'entry')
         if reconcile_due:
-            count = reconcile(session, groups, now, initial)
-            expire(session, now)
+            count = reconcile(session, rules, now, initial)
+            if settings.ledger_daily and settings.reporting_enabled:
+                from app.ledger_daily import rollup
+                rollup(session, now)
+            expire(session, now, require_ack=settings.shared_ledger or settings.ledger_daily)
         sample(session, groups, guest_snapshot(settings.guest_progress_file, now), now, since)
     return not reconcile_due or count < 500
 

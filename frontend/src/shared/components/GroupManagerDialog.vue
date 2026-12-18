@@ -1,24 +1,26 @@
 <script setup lang="ts">
 import { computed, h, ref, watch } from 'vue'
-import { NButton, NInput, NModal, NPopconfirm, NSpace, useMessage, type DataTableColumns } from 'naive-ui'
+import { NButton, NInput, NSelect, NModal, NPopconfirm, NSpace, useMessage, type DataTableColumns } from 'naive-ui'
 import DataTable from './DataTable.vue'
 
 type Group = { groupId: string; name: string; productCount: number }
 const props = defineProps<{
   show: boolean; groups: Group[]; canCreate: boolean; canRename: boolean; canDelete: boolean
-  create: (name: string) => Promise<void>; rename: (id: string, name: string) => Promise<void>
+  ledgerRules?: {value: string; label: string}[]
+  create: (name: string, rule?: string) => Promise<void>; rename: (id: string, name: string) => Promise<void>
   remove: (id: string) => Promise<void>
 }>()
 const emit = defineEmits<{ 'update:show': [value: boolean] }>()
 const message = useMessage()
 const name = ref('')
+const ledgerRule = ref<string | null>(null)
 const editing = ref<Group | null>(null)
 const busy = ref(false)
 const tableHeight = computed(() => {
   const height = props.groups.length ? Math.min(340, Math.max(150, 50 + props.groups.length * 54)) : 260
   return `min(${height}px, 48vh)`
 })
-watch(() => props.show, value => { if (!value) { name.value = ''; editing.value = null } })
+watch(() => props.show, value => { if (!value) { name.value = ''; editing.value = null; ledgerRule.value = null } })
 
 async function submit() {
   const value = name.value.trim()
@@ -27,7 +29,11 @@ async function submit() {
   busy.value = true
   try {
     if (editing.value) await props.rename(editing.value.groupId, value)
-    else await props.create(value)
+    else if (props.ledgerRules?.length) {
+      if (!ledgerRule.value) { message.warning('请选择任务模板或不登记'); return }
+      await props.create(value, ledgerRule.value)
+      ledgerRule.value = null
+    } else await props.create(value)
     name.value = ''; editing.value = null
     message.success('已保存')
   } catch (error) { message.error(error instanceof Error ? error.message : '保存失败') }
@@ -63,6 +69,8 @@ const columns = computed<DataTableColumns<Group>>(() => [
     @update:show="emit('update:show', $event)">
     <NSpace v-if="canCreate || editing" align="center" class="group-form">
       <NInput v-model:value="name" :maxlength="100" placeholder="分组名称" aria-label="分组名称" @keyup.enter="submit" />
+      <NSelect v-if="!editing && ledgerRules?.length" v-model:value="ledgerRule" :options="ledgerRules"
+        aria-label="任务登记" placeholder="选择任务模板或不登记" style="width: 207px" />
       <NButton type="primary" :loading="busy" @click="submit">{{ editing ? '保存' : '新增' }}</NButton>
       <NButton v-if="editing" @click="editing = null; name = ''">取消</NButton>
     </NSpace>
