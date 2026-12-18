@@ -16,6 +16,7 @@ from app.selection.candidate_context import contexts_for_items, legacy_contexts,
 from app.selection.repository import Repository
 from app.selection.schemas import CandidateCreate, SourceDecision, StrategyCreate, StrategyUpdate
 from app.sourcing.models import SourceMatch, SourceOffer
+from app.sourcing.ledger import observe
 
 
 class DomainError(Exception):
@@ -182,8 +183,10 @@ class SelectionService:
             raise DomainError(422, '该选品记录的筛选条件不可用')
         return context
 
-    def commit(self):
+    def commit(self, *, created=None):
         try:
+            if created is not None:
+                observe(self.session, created)
             self.session.commit()
         except IntegrityError:
             self.session.rollback()
@@ -304,7 +307,7 @@ class SelectionService:
         self.session.add(row)
         from app.reporting.events import item_result
         item_result(self.session, row, 'candidate.created', 'candidate:'+row.id)
-        self.commit()
+        self.commit(created=row)
         return self.candidate_view(row, principal)
 
     def set_candidate_selection(self, principal: Principal, candidate_id: str, run_id: str):
@@ -345,6 +348,7 @@ class SelectionService:
             # only this candidate's completed local handoff association.
             self.session.delete(submission)
             self.session.flush()
+        observe(self.session, row, deleted=True)
         self.session.delete(row)
         self.commit()
 
@@ -359,6 +363,7 @@ class SelectionService:
         row.source_reference = body.reference
         row.source_note = body.note
         row.updated_at = int(clock.time())
+        observe(self.session, row, decision=body.status)
         self.commit()
         return self.candidate_view(row, principal)
 
@@ -375,6 +380,8 @@ class SelectionService:
             clear_reversible_terminal(self.session, row.platform, row.product_id)
         row.group_id = target.id
         row.updated_at = int(clock.time())
+        if old is not None and old.id != target.id:
+            observe(self.session, row, previous=old.id, discarded=target.name in ('已淘汰', '无货源'))
         self.commit()
         return self.candidate_view(row, principal)
 

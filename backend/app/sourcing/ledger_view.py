@@ -1,0 +1,96 @@
+"""Administrator-only projections. Business counters still come from their original reports."""
+import logging
+import time
+from datetime import datetime
+from typing import Annotated, Literal
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+from fastapi import APIRouter, Depends, Query
+from sqlalchemy import case, func, or_, select
+from sqlalchemy.exc import SQLAlchemyError
+
+from app.security.access import require_api_access
+from app.security.scoped_tokens import Principal
+from app.selection.api import Service
+from app.selection.service import DomainError
+from app.sourcing.ledger import SCOPE, WINDOW
+from app.task_ledger import Task
+
+router = APIRouter(prefix='/api/v1', tags=['task-ledger'])
+STALE_AFTER = 45
+NO_PROGRESS = 1800
+
+
+def attach_summary(session, progress, checked_at, now):
+    groups = session.info.get('sourcing_ledger_groups')
+    if not groups:
+        return
+    # An optional, unavailable ledger must not break the account or guest overview.
+    if not checked_at or not 0 <= now - checked_at < STALE_AFTER:
+        for group in groups:
+            progress['groups'].setdefault(group, {})['ledger'] = {'window': WINDOW, 'available': False}
+        return
+    midnight = int(datetime.fromtimestamp(now, ZoneInfo('Asia/Shanghai')).replace(
+        hour=0, minute=0, second=0, microsecond=0).timestamp())
+    stalled = (Task.state == 'running') & (Task.progress_at <= now - NO_PROGRESS)
+    query = select(Task.group_id, Task.state, Task.reason, Task.step,
+        func.count(), func.max(Task.progress_at),
+        func.sum(case((Task.origin == 'baseline', 1), else_=0)),
+        func.sum(case(((Task.origin == 'entry') & (Task.created_at >= midnight), 1), else_=0)),
+        func.sum(case((stalled, 1), else_=0)),
+        func.sum(case((Task.retries > 0, 1), else_=0))
+    ).where(*SCOPE, Task.group_id.in_(groups),
+            or_(Task.state != 'completed', Task.finished_at >= midnight)
+    ).group_by(Task.group_id, Task.state, Task.reason, Task.step)
+    try:
+        with session.begin_nested():
+            rows = session.execute(query).all()
+    except SQLAlchemyError as exc:
+        logging.getLogger(__name__).warning('Ledger summary unavailable (%s)', type(exc).__name__)
+        return attach_summary(session, progress, None, now)
+    for group in groups:
+        data = dict(window=WINDOW, available=True, checkedAt=checked_at, lastProgressAt=None,
+                    pending=0, running=0, retry=0, review=0, completed=0, rejected=0,
+                    baseline=0, enteredToday=0, retried=0, reasons={}, steps={})
+        for gid, state, reason, step, count, last, baseline, entered, slow, retries in rows:
+            if gid != group:
+                continue
+            data[state] += count
+            data['baseline'] += baseline
+            data['enteredToday'] += entered
+            data['retried'] += retries
+            if last:
+                data['lastProgressAt'] = max(last, data['lastProgressAt'] or 0)
+            if step == 'rejected':
+                data['rejected'] += count
+            if state != 'completed':
+                data['steps'][step] = data['steps'].get(step, 0) + count
+            if reason:
+                data['reasons'][reason] = data['reasons'].get(reason, 0) + count
+            if slow:
+                data['reasons']['stalled'] = data['reasons'].get('stalled', 0) + slow
+        progress['groups'].setdefault(group, {})['ledger'] = data
+
+
+@router.get('/task-ledger')
+def tasks(svc: Service, principal: Annotated[Principal, Depends(require_api_access)],
+          window: int = Query(gt=0), state: Literal['pending', 'running', 'retry', 'review', 'completed'] | None = None,
+          groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
+          kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
+          limit: int = Query(50, ge=1, le=100)):
+    if not principal.master:
+        raise DomainError(403, '需要运营中心管理员权限')
+    query = select(Task).where(Task.owner_window == window)
+    for column, value in ((Task.state, state), (Task.group_id, groupId),
+                          (Task.object_id, objectId), (Task.kind, kind)):
+        if value is not None:
+            query = query.where(column == str(value))
+    rows = svc.session.scalars(query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit + 1)).all()
+    return {'hasMore': len(rows) > limit, 'items': [
+        dict(taskId=t.id, eventId=t.event_id, sequence=t.sequence, window=t.owner_window, kind=t.kind,
+             groupId=t.group_id, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
+             state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
+             lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
+             history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 30 * 86400])
+        for t in rows[:limit]]}

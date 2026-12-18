@@ -10,7 +10,7 @@ from uuid import uuid4
 from pydantic import Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select, update
 
-from app.selection.models import CapturedProduct
+from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.models import ProductPricingPlan, SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
@@ -263,6 +263,10 @@ def read(svc, principal, candidate_id):
 
 def report_ready(svc, principal, candidate_id):
     value = read(svc, principal, candidate_id)
+    if value and svc.session.info.get('sourcing_ledger_groups'):
+        from app.sourcing.ledger import observe
+        observe(svc.session, svc.session.get(Candidate, candidate_id),
+                decision='ready' if value.get('ready') and not value.get('stale') else 'partial')
     if value and value.get('ready') and not value.get('stale'):
         from app.reporting.events import item_result
         item_result(svc.session, svc.candidate(principal, candidate_id), 'sourcing.ready', 'sourcing:'+candidate_id)

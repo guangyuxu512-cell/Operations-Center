@@ -14,6 +14,7 @@ from app.selection.api import Service
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.jobs import _worker
+from app.sourcing.ledger_view import attach_summary
 from app.sourcing.models import SourcingAgentPresence
 from app.sourcing.progress import AGENT_FRESH_SECONDS, sourcing_progress
 
@@ -107,6 +108,7 @@ def overview(request: Request, svc: Service, principal: Annotated[Principal, Dep
     rows = svc.session.scalars(select(SourcingAgentPresence).order_by(SourcingAgentPresence.device_name,
                                                                     SourcingAgentPresence.installation_id)).all()
     progress = sourcing_progress(svc.session, request.app.state.settings.guest_progress_file, rows, now)
+    attach_summary(svc.session, progress, request.app.state.ledger_checked_at, now)
     return {'progress': progress, 'items': [{'reporterId': hashlib.sha256((row.worker_token_id + ':' + row.installation_id).encode()).hexdigest()[:32],
                        'installationId': row.installation_id, 'deviceName': row.device_name,
                        'appVersion': row.app_version, 'lastSeenAt': row.last_seen_at,

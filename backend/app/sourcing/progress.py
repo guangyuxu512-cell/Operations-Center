@@ -31,7 +31,7 @@ class GuestSnapshot(BaseModel):
     rows: list[GuestRow] = Field(max_length=10000)
 
 
-def _guest(session, file: Path | None, now: int, groups):
+def guest_snapshot(file: Path | None, now: int):
     if file is None:
         return None
     try:
@@ -47,8 +47,15 @@ def _guest(session, file: Path | None, now: int, groups):
     unique = {(r.candidateId, r.kind) for r in snap.rows}
     if len(unique) != len(snap.rows) or any(not r.failed <= r.done <= r.total for r in snap.rows):
         return 'unknown'
+    return snap
+
+
+def _guest(session, file: Path | None, now: int, groups):
+    snap = guest_snapshot(file, now)
+    if not isinstance(snap, GuestSnapshot):
+        return snap
     memberships = dict(session.execute(select(Candidate.id, Candidate.group_id).where(
-        Candidate.id.in_({str(uid) for uid, _ in unique}))).all())
+        Candidate.id.in_({str(r.candidateId) for r in snap.rows}))).all())
     for row in snap.rows:
         group = memberships.get(str(row.candidateId))
         if group is None:
