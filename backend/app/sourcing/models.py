@@ -4,7 +4,7 @@ from sqlalchemy import (JSON, BigInteger, Boolean, CheckConstraint, ForeignKey, 
                         Integer, Numeric, String, UniqueConstraint, text)
 from sqlalchemy.orm import Mapped, mapped_column
 
-from app.selection.models import Base
+from app.selection.models import Base, partial_index
 
 
 class SourceOffer(Base):
@@ -76,8 +76,13 @@ class SkuDeletionReceipt(Base):
 class SourcingJob(Base):
     """One image search or one supplier detail read by a local account worker."""
     __tablename__ = 'ops_sourcing_jobs'
-    __table_args__ = (Index('uq_ops_sourcing_worker_slot', 'worker_token_id', 'worker_slot', unique=True,
-        sqlite_where=text("state = 'running'"), postgresql_where=text("state = 'running'")),)
+    __table_args__ = (
+        Index('uq_ops_sourcing_worker_slot', 'worker_token_id', 'worker_slot', unique=True,
+              sqlite_where=text("state = 'running'"), postgresql_where=text("state = 'running'")),
+        partial_index('ix_ops_sourcing_poll', 'created_at', 'id', where="state IN ('queued','waiting','running')"),
+        partial_index('ix_ops_sourcing_detail_time', 'updated_at',
+                      where="operation = 'detail' AND worker_token_id IS NOT NULL"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='CASCADE'), nullable=False, index=True)
     capture_sha256: Mapped[str] = mapped_column(String(64), nullable=False)

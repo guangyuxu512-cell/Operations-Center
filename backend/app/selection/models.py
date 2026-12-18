@@ -12,6 +12,11 @@ class Base(DeclarativeBase):
     pass
 
 
+def partial_index(name, *columns, where):
+    predicate = text(where)
+    return Index(name, *columns, postgresql_where=predicate, sqlite_where=predicate)
+
+
 class Group(Base):
     __tablename__ = "ops_groups"
     __table_args__ = (
@@ -106,7 +111,12 @@ class SelectionScheduleRun(Base):
 
 class SelectionRun(Base):
     __tablename__ = "ops_selection_runs"
-    __table_args__ = (UniqueConstraint("submission_key", name="uq_selection_submission"),)
+    __table_args__ = (
+        UniqueConstraint("submission_key", name="uq_selection_submission"),
+        partial_index('ix_ops_selection_poll', 'created_at', 'id', where="state IN ('queued','running')"),
+        partial_index('ix_ops_selection_writeback_poll', 'writeback_state',
+                      where="state IN ('succeeded','partial') AND writeback_state IN ('pending','running')"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     submission_key: Mapped[str] = mapped_column(String(36), nullable=False)
     strategy_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_strategies.id", ondelete="RESTRICT"))
@@ -167,6 +177,8 @@ class SelectionDispatch(Base):
         Index("uq_ops_selection_active_platform_shop", "platform_shop_id", unique=True,
               sqlite_where=text("state IN ('creating','pending','running')"),
               postgresql_where=text("state IN ('creating','pending','running')")),
+        partial_index('ix_ops_dispatch_shop_latest', 'platform_shop_id', text('updated_at DESC'), text('id DESC'),
+                      where='center_task_id IS NOT NULL'),
     )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     run_id: Mapped[str | None] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), index=True)
@@ -257,6 +269,10 @@ class CollectionWorker(Base):
 
 class NativeCollectionJob(Base):
     __tablename__ = 'ops_native_collection_jobs'
+    __table_args__ = (
+        partial_index('ix_ops_native_poll', 'state', 'created_at', 'id',
+                      where="state IN ('queued','running','processing_images')"),
+    )
     id: Mapped[str] = mapped_column(String(36), primary_key=True)
     candidate_id: Mapped[str] = mapped_column(String(36), ForeignKey('ops_candidates.id', ondelete='RESTRICT'),
                                                nullable=False, unique=True)
