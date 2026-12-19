@@ -123,9 +123,14 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     session = svc.session
     gid, shop = str(body.groupId), body.shopId or ''
     rule, window = _authority(request.app.state.settings, principal, body.kind, body.source, gid, shop)
+    def observed(reply):
+        request.state.log_context = dict(ledger_task_id=reply["taskId"], attempt_id=body.attemptId,
+                                         shop_id=shop or None, group_id=gid)
+        return reply
+
     key, sha, prior = _receipt(session, body)
     if prior:
-        return prior
+        return observed(prior)
     now = int(time.time())
     if body.goal not in rule.outcomes or not now - 90*DAY <= body.observedAt <= now + 60:
         raise DomainError(422, '任务目标或时间无效')
@@ -139,12 +144,12 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
             or_(Task.attempt_id==str(body.attemptId), Task.detail['initialAttempt'].as_string()==str(body.attemptId)))):
         prior = _receipt(session, body)[2]
         if prior:
-            return prior
+            return observed(prior)
         raise DomainError(409, '执行尝试已登记，请先回读')
     if current(session, body.kind, rule.objectType, body.objectId, body.source, shop):
         prior = _receipt(session, body)[2]
         if prior:
-            return prior
+            return observed(prior)
         raise DomainError(409, '上轮任务未结束，请先核实')
     task = registration(kind=body.kind, window=window, object_type=rule.objectType, object_id=body.objectId,
                         group=gid, origin='external', now=body.observedAt, step=rule.steps[0], event=key)
@@ -152,7 +157,7 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     task.attempt_id, task.rule_version = str(body.attemptId), rule.version
     task.detail = {'goal':body.goal, 'steps':list(rule.steps), 'initialAttempt':str(body.attemptId)}
     session.add(task)
-    return _save(session, body, task, key, sha)
+    return observed(_save(session, body, task, key, sha))
 
 
 @router.post('/events')
@@ -162,6 +167,8 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     if not task or task.origin != 'external':
         raise DomainError(404, '未找到外部登记任务')
     _authority(request.app.state.settings, principal, task.kind, task.source_scope, task.group_id, task.shop_id)
+    request.state.log_context = dict(ledger_task_id=task.id, attempt_id=body.attemptId,
+                                     shop_id=task.shop_id or None, group_id=task.group_id)
     key, sha, prior = _receipt(session, body)
     if prior:
         return prior

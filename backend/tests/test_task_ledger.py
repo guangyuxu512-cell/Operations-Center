@@ -193,3 +193,29 @@ def test_postgres_concurrent_entry_and_savepoint(tmp_path, sourcing_database_url
     with db.session() as session:
         assert session.get(Candidate, cid).source_status == 'rejected'
     db.engine.dispose()
+
+
+def test_move_exposes_only_committed_ledger_reference_to_local_log(tmp_path):
+    app, admin, _ = setup_app(tmp_path)
+    observed = []
+
+    @app.middleware("http")
+    async def inspect(request, next_handler):
+        response = await next_handler(request)
+        if request.url.path.endswith("/group"):
+            observed.append((getattr(request.state, "log_actor", None),
+                             getattr(request.state, "log_context", {})))
+        return response
+
+    with TestClient(app) as client:
+        enable(app)
+        cid, group = candidate(client, admin, legacy=False)
+        url = f"/api/v1/candidates/{cid}/group"
+        assert client.patch(url, headers=admin, json={"groupId": group}).status_code == 200
+        row, = client.get(LIST + "&objectId=" + cid, headers=admin).json()["items"]
+        assert client.patch(url, headers=admin, json={"groupId": READY_GROUP_ID}).status_code == 200
+        actor, context = observed[-1]
+        assert actor == "master"
+        assert context == dict(previous_group_id=group, group_id=READY_GROUP_ID, ledger_task_id=row["taskId"])
+        assert client.patch(url, json={"groupId": group}).status_code == 401
+        assert observed[-1] == (None, {})
