@@ -10,6 +10,7 @@ from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
+from sqlalchemy.exc import IntegrityError
 
 from app.ledger_daily import rollup, ZONE
 from app.reporting.dispatcher import finish, reserve
@@ -125,6 +126,62 @@ def test_follow_later_exit_and_recover_old_pilot(tmp_path):
             assert tick(app.state.database,app.state.settings,stamp+1,0,True)
         final=read('&taskId='+second['taskId'])
         assert final['step']=='rejected' and final['finishedAt']==stamp and final['sequence']==second['sequence']+1
+
+
+@pytest.mark.parametrize('rule,step,stale', [
+    ('sourcing.price', 'price', False),
+    ('sourcing.review', 'judgment', False),
+    ('sourcing.price', 'price', True),
+])
+def test_repair_missed_custom_rejection_after_exit(tmp_path, rule, step, stale):
+    app, admin, _ = setup_app(tmp_path)
+    with TestClient(app) as client:
+        configure(app, tmp_path)
+        db = app.state.database
+        assert client.put('/api/v1/groups/'+SOURCE_GROUP_ID+'/ledger-rule', headers=admin,
+                          json={'ledgerRule':'sourcing'}).is_success
+        cid, _ = candidate(client, admin, legacy=False)
+
+        def move_to(template):
+            group = client.post('/api/v1/groups', headers=admin,
+                                json={'name':uuid4().hex, 'ledgerRule':template}).json()['groupId']
+            assert client.patch('/api/v1/candidates/'+cid+'/group', headers=admin, json={'groupId':group}).is_success
+            with db.sessions() as session:
+                assert session.get(Candidate, cid).group_id == group
+
+        move_to(rule)
+        with db.sessions.begin() as session:
+            task = session.scalars(select(Task)).one()
+            task_id, sequence = task.id, task.sequence
+            assert task.step == step and task.left_at and not task.closed_at
+            if stale:
+                row = session.get(Candidate, cid)
+                session.add(CandidateTerminal(platform=row.platform, product_id=row.product_id,
+                                              reason='discarded', created_at=task.left_at))
+                task.progress_at = task.left_at + 1
+        now = int(time.time()) + 2
+        assert tick(db, app.state.settings, now, 0, True)
+        with db.sessions.begin() as session:
+            assert session.get(Task, task_id).sequence == sequence
+            session.execute(text("""CREATE TRIGGER ledger_down BEFORE UPDATE ON ops_task_ledger
+                BEGIN SELECT RAISE(ABORT, 'ledger unavailable'); END"""))
+        move_to('sourcing.reject')
+        for delay in (0, 10):
+            with pytest.raises(IntegrityError, match='ledger unavailable'):
+                tick(db, app.state.settings, now+delay, 0, True)
+        with db.sessions.begin() as session:
+            task = session.get(Task, task_id)
+            assert task.step == step and task.sequence == sequence and not task.closed_at
+            session.execute(text('DROP TRIGGER ledger_down'))
+        for delay in (20, 320, 620):
+            assert tick(db, app.state.settings, now+delay, 0, True)
+            with db.sessions() as session:
+                task = session.scalars(select(Task)).one()
+                assert task.id == task_id and task.sequence == sequence+1
+                assert (task.state, task.step, task.closed_at) == ('completed', 'rejected', now+20)
+        with db.sessions.begin() as session:
+            assert rollup(session, now+DAY+620) == 1
+            assert rollup(session, now+DAY+620) == 0
 
 
 def exercise(engine,cfg):

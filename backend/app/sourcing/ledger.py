@@ -5,7 +5,7 @@ import logging
 import time
 from uuid import uuid4
 
-from sqlalchemy import and_, or_, select, text
+from sqlalchemy import and_, func, or_, select, text
 
 from app.ledger_rules import SOURCE, SOURCING as KIND, bindings
 from app.selection.models import Candidate, CandidateTerminal, CapturedProduct
@@ -76,28 +76,35 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
 
 def reconcile(session, rules, now, baseline):
     groups = {k: v for k,v in rules.items() if v.mode == 'entry'}
+    # A configured terminal group is conclusive even after a recorded price or review step.
+    terminal = [gid for gid, rule in rules.items() if rule.mode == 'terminal']
+    followup = [gid for gid, rule in rules.items() if rule.mode in ('continue', 'review')]
     member = and_(*SCOPE, Task.object_id == Candidate.id, Task.closed_at.is_(None))
     term = CandidateTerminal
-    # Read explicit decisions for exits, even if their current group isn't a pilot.
-    query = (select(Task, Candidate.group_id, term.reason, term.created_at)
+    # Older decisions must not hide a later move into a configured terminal group.
+    rejection = and_(term.platform == Candidate.platform, term.product_id == Candidate.product_id,
+                     term.reason.in_(('discarded', 'no_source', 'rejected')),
+                     term.created_at >= func.coalesce(Task.left_at, Task.created_at),
+                     term.created_at >= func.coalesce(Task.progress_at, Task.created_at))
+    query = (select(Task, Candidate.group_id, term.created_at)
         .outerjoin(Candidate, Candidate.id == Task.object_id)
-        .outerjoin(term, and_(term.platform == Candidate.platform, term.product_id == Candidate.product_id))
+        .outerjoin(term, rejection)
         .where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
                or_(and_(Task.left_at.is_(None), or_(Candidate.id.is_(None), Candidate.group_id != Task.group_id)),
                    and_(Task.left_at.is_not(None), or_(
-                       and_(term.reason.in_(('discarded','no_source','rejected')), term.created_at >= Task.left_at),
+                       term.created_at.is_not(None),
                        Candidate.group_id.in_(groups),
-                       and_(Task.step=='moved', Candidate.group_id.in_([k for k,r in rules.items()
-                           if r.mode in ('continue','review','terminal')]))))))
+                       Candidate.group_id.in_(terminal),
+                       and_(Task.step == 'moved', Candidate.group_id.in_(followup))))))
         .order_by(Task.id).limit(500).with_for_update(of=Task, skip_locked=True))
     exits = session.execute(query).all()
-    for task, gid, reason, at in exits:
+    for task, gid, at in exits:
         changed = task.left_at is None
         task.left_at = task.left_at or now
         if gid in groups:
             _transition(task, now)
             task.closed_at = now
-        elif reason in ('discarded','no_source','rejected') and at >= (task.created_at if changed else task.left_at):
+        elif at is not None:
             _transition(task, at, discarded=True)
         else:
             _transition(task, now, rules.get(gid), changed=changed)
