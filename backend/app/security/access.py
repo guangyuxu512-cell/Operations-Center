@@ -21,9 +21,12 @@ def require_api_access(
     if credentials is None or credentials.scheme.lower() != "bearer":
         raise HTTPException(401, "访问未授权", headers={"WWW-Authenticate": "Bearer"})
     if compare_digest(credentials.credentials.encode(), expected.encode()):
+        request.state.log_actor = "master"
         return MASTER
     try:
-        return TokenStore(settings.state_dir / "api-tokens.sqlite3").authenticate(credentials.credentials)
+        principal = TokenStore(settings.state_dir / "api-tokens.sqlite3").authenticate(credentials.credentials)
+        request.state.log_actor = principal.token_id
+        return principal
     except TokenInvalid:
         raise HTTPException(401, "访问未授权", headers={"WWW-Authenticate": "Bearer"}) from None
     except TokenStoreUnavailable:

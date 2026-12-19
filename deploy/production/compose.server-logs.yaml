@@ -1,0 +1,27 @@
+# Optional override. Enable only after the reporting migration and the local directory preflight.
+services:
+  operations:
+    environment:
+      SIYU_LOG_ENABLED: "${SIYU_LOG_ENABLED:-0}"
+      SIYU_LOG_ORIGIN: "${SIYU_LOG_ORIGIN:?absolute HTTPS origin required}"
+      SIYU_LOG_TOKEN_FILE: /run/siyu-logs/key
+      SIYU_LOG_VERSION: "${SIYU_LOG_VERSION:?release version required}"
+      SIYU_LOG_BUFFER_DIR: /var/lib/siyu-logs
+    volumes:
+      - type: bind
+        source: "${SIYU_LOG_HOST_DIR:?local persistent directory required}"
+        target: /var/lib/siyu-logs
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SIYU_LOG_AGENT_FILE:?verified reporting module required}"
+        target: /app/app/siyu_log_agent.py
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: "${SIYU_LOG_KEY_FILE:?dedicated write credential file required}"
+        target: /run/siyu-logs/key
+        read_only: true
+        bind:
+          create_host_path: false

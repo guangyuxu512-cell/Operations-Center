@@ -396,7 +396,7 @@ class SelectionService:
         self.commit()
         return self.candidate_view(row, principal)
 
-    def move_candidate(self, principal: Principal, candidate_id: str, group_id: str):
+    def move_candidate(self, principal: Principal, candidate_id: str, group_id: str, *, audit=None):
         row = self.candidate(principal, candidate_id, lock=True)
         target = self.group(principal, group_id)
         # Serialize changes in scope with an attribute-only worker's report.
@@ -409,9 +409,13 @@ class SelectionService:
             clear_reversible_terminal(self.session, row.platform, row.product_id)
         row.group_id = target.id
         row.updated_at = int(clock.time())
-        if old is not None and old.id != target.id:
-            observe(self.session, row, previous=old.id)
+        previous = old.id if old is not None else None
+        ledger_id = None
+        if previous and previous != target.id:
+            ledger_id = observe(self.session, row, previous=previous)
         self.commit()
+        if audit is not None:
+            audit.update(previous_group_id=previous, group_id=group_id, ledger_task_id=ledger_id)
         return self.candidate_view(row, principal)
 
     @staticmethod

@@ -65,13 +65,14 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
                 terminal = session.get(CandidateTerminal, (candidate.platform, candidate.product_id)) if previous else None
                 rejected = terminal and terminal.reason in ('discarded', 'no_source', 'rejected')
                 _transition(task, now, target, discarded=rejected, decision=decision)
-                return
+                return task.id
         if not enter:
             return
         if task is None:
             task = _new(candidate.id, candidate.group_id, target, 'entry' if decision is None else 'reconciled', now)
             session.add(task)
         _transition(task, now, target, decision=decision)
+        return task.id
 
 
 def reconcile(session, rules, now, baseline):

@@ -125,9 +125,10 @@ def decide_source(candidate_id: UUID, body: SourceDecision, svc: Service,
 
 
 @router.patch("/candidates/{candidate_id}/group")
-def move_candidate(candidate_id: UUID, body: CandidateMove, svc: Service,
+def move_candidate(candidate_id: UUID, body: CandidateMove, svc: Service, request: Request,
                    principal: Annotated[Principal, Depends(require_permission("candidate.move"))]):
-    return svc.move_candidate(principal, str(candidate_id), str(body.group_id))
+    request.state.log_context = {}
+    return svc.move_candidate(principal, str(candidate_id), str(body.group_id), audit=request.state.log_context)
 
 
 @router.post('/candidates/{candidate_id}/collection', status_code=202)

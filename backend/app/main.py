@@ -1,3 +1,5 @@
+import logging
+import os
 from contextlib import asynccontextmanager
 from contextlib import suppress
 import asyncio
@@ -134,6 +136,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="运营中心", lifespan=lifespan)
     app.include_router(token_router)
+    if os.getenv("SIYU_LOG_ENABLED") == "1":
+        try:
+            from app.siyu_log_agent import install
+            install(app, "operations-center")
+        except Exception:
+            logging.getLogger(__name__).error("Shared server log module unavailable")
+
     app.include_router(selection_router)
     app.include_router(capture_image_router)
     app.include_router(sourcing_router)
