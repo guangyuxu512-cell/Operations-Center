@@ -24,7 +24,9 @@ class Database:
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.close()
         self.sessions = sessionmaker(self.engine, expire_on_commit=False,
-                                     info={'sourcing_ledger_groups': settings.sourcing_ledger_groups})
+                                     info={'sourcing_ledger_groups': settings.sourcing_ledger_groups,
+                                           'shared_ledger': settings.shared_ledger,
+                                           'ledger_policy_file': settings.ledger_policy_file})
         self.backend = backend
 
     def initialize_local_schema(self) -> None:

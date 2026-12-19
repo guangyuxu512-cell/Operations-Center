@@ -1,0 +1,128 @@
+"""Versioned shadow rules. No dispatch or platform operations."""
+from dataclasses import dataclass
+import re
+from typing import Annotated, Literal
+from uuid import UUID
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+from sqlalchemy import select
+
+from app.selection.models import Group
+
+# Only names on installation of the old pilot; no matching on group display text.
+LEGACY_WINDOW = 13
+SOURCE = 'operations'
+SOURCING = 'sourcing'
+GROUP_RULES = {
+    'off': ('不登记', None, None),
+    'sourcing': ('找货源 · 图搜至判定', 'intake', 'entry'),
+    'sourcing.price': ('找货源 · 继续补价', 'price', 'continue'),
+    'sourcing.review': ('找货源 · 待人工', 'judgment', 'review'),
+    'sourcing.reject': ('找货源 · 淘汰', 'rejected', 'terminal'),
+    'collection': ('采集 · 校验后保存', 'capture', 'external'),
+    'attributes': ('完善属性 · 回读确认', 'check', 'external'),
+}
+
+
+@dataclass(frozen=True)
+class GroupRule:
+    key: str
+    window: int | None
+
+    @property
+    def mode(self):
+        return GROUP_RULES[self.key][2]
+
+    @property
+    def step(self):
+        return GROUP_RULES[self.key][1]
+
+
+def bindings(session):
+    legacy = session.info.get('sourcing_ledger_groups', ())
+    rules = {gid: GroupRule(SOURCING, LEGACY_WINDOW) for gid in legacy}
+    if session.info.get('shared_ledger'):
+        for gid, key, window in session.execute(select(Group.id, Group.ledger_rule, Group.ledger_window)
+                                               .where(Group.ledger_rule.is_not(None))):
+            # Custom templates are externally driven, never sourcing entries.
+            rules[gid] = GroupRule(key if key in GROUP_RULES else 'off', window)
+    return rules
+
+
+def entries(session):
+    return {gid: r for gid, r in bindings(session).items() if r.mode == 'entry'}
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(extra='forbid', frozen=True)
+
+
+class Template(Strict):
+    label: str | None = Field(default=None, min_length=1, max_length=64)
+    version: int = Field(default=1, ge=1)
+    objectType: Literal['product','candidate']
+    perShop: bool = False
+    steps: tuple[str, ...] = Field(min_length=1)
+    outcomes: tuple[str, ...] = Field(min_length=1)
+
+    @model_validator(mode='after')
+    def valid(self):
+        if any(not re.fullmatch('[a-z][a-z_]{0,30}', key) for key in (*self.steps, *self.outcomes)):
+            raise ValueError('invalid step or outcome')
+        if len(set(self.steps)) != len(self.steps):
+            raise ValueError('duplicate step')
+        return self
+
+
+TEMPLATES = {
+    'listing': Template(objectType='product', perShop=True,
+                        steps=('prepare','submit','verify'), outcomes=('warehouse_saved','published','draft_saved')),
+    'collection': Template(objectType='candidate', steps=('capture','validate','save'), outcomes=('saved',)),
+    'attributes': Template(objectType='candidate', steps=('check','fill','verify'), outcomes=('verified',)),
+    'promotion': Template(objectType='product', perShop=True, steps=('prepare','apply','verify'), outcomes=('verified',)),
+}
+
+
+class Grant(Strict):
+    principal: str = Field(min_length=1, max_length=64)
+    source: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,47}$')
+    kind: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
+    groups: tuple[UUID, ...] = Field(min_length=1)
+    shops: tuple[Annotated[str, Field(pattern=r"^[1-9][0-9]{0,31}$")], ...] = ()
+    window: int | None = Field(default=None, ge=1, le=2147483647)
+
+
+class Policy(Strict):
+    grants: tuple[Grant, ...] = ()
+    templates: dict[str, Template] = Field(default_factory=dict)
+
+    @model_validator(mode='after')
+    def validate_templates(self):
+        if (self.templates.keys() & (TEMPLATES.keys() | GROUP_RULES.keys())
+                or any(not re.fullmatch('[a-z][a-z0-9_-]{0,39}', k) for k in self.templates)):
+            raise ValueError('reserved template')
+        for grant in self.grants:
+            if grant.kind == SOURCING and grant.source == SOURCE and not grant.shops:
+                # Sourcing belongs to the internal observer. Other actors may only read it.
+                continue
+            rule = self.template(grant.kind)
+            if (not rule or rule.perShop != bool(grant.shops)
+                    or (rule.objectType == 'candidate') != (grant.source == SOURCE)):
+                raise ValueError('invalid grant')
+        return self
+
+    def template(self, kind):
+        return TEMPLATES.get(kind) or self.templates.get(kind)
+
+
+def group_rules(session):
+    path = session.info.get('ledger_policy_file')
+    if not path:
+        return GROUP_RULES
+    try:
+        policy = Policy.model_validate_json(path.read_bytes())
+    except (ValueError, OSError):
+        # A broken optional grant file cannot block the existing group list.
+        return GROUP_RULES
+    return {**GROUP_RULES, **{name: (rule.label or name, rule.steps[0], 'external')
+            for name, rule in policy.templates.items() if rule.objectType == 'candidate'}}

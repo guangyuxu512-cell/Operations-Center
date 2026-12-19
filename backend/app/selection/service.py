@@ -210,13 +210,42 @@ class SelectionService:
         return row
 
     def groups(self, principal: Principal):
-        return [{"groupId": row.id, "name": row.name, "purpose": row.purpose, "productCount": count}
-                for row, count in self.repo.groups(principal.groups)]
+        result = []
+        for row, count in self.repo.groups(principal.groups):
+            item = dict(groupId=row.id, name=row.name, purpose=row.purpose, productCount=count)
+            if self.session.info.get('shared_ledger'):
+                item.update(ledgerRule=row.ledger_rule, ledgerWindow=row.ledger_window)
+            result.append(item)
+        return result
 
-    def create_group(self, principal: Principal, name: str, purpose: str):
+    def _binding(self, rule, window):
+        from app.ledger_rules import group_rules
+        if not self.session.info.get('shared_ledger'):
+            if rule is not None or window is not None:
+                raise DomainError(409, '任务模板尚未启用')
+            return None
+        rules = group_rules(self.session)
+        if rule not in rules or window is not None and rules[rule][2] != 'entry':
+            raise DomainError(422, '请明确选择任务模板或不登记，窗口只配置在入口组')
+        return rule
+
+    def bind_group(self, principal, group_id, rule, window):
+        if not principal.master or not self.session.info.get('shared_ledger'):
+            raise DomainError(403, '需要管理员配置任务登记')
+        row = self.session.get(Group, group_id, with_for_update=True)
+        if not row:
+            raise DomainError(404, '分组不存在')
+        row.ledger_rule, row.ledger_window = self._binding(rule, window), window
+        self.commit()
+        self.session.refresh(row)
+        return dict(groupId=row.id, ledgerRule=row.ledger_rule, ledgerWindow=row.ledger_window)
+
+    def create_group(self, principal: Principal, name: str, purpose: str, rule=None, window=None):
         if principal.groups is not None:
             raise DomainError(403, "限定分组的 Token 不能创建分组")
         row = Group(id=str(uuid4()), name=name, name_key=name_key(name), purpose=purpose,
+                    ledger_rule=self._binding(rule or ('off' if self.session.info.get('shared_ledger') else None), window),
+                    ledger_window=window,
                     created_at=int(clock.time()))
         self.session.add(row)
         self.commit()
@@ -381,7 +410,7 @@ class SelectionService:
         row.group_id = target.id
         row.updated_at = int(clock.time())
         if old is not None and old.id != target.id:
-            observe(self.session, row, previous=old.id, discarded=target.name in ('已淘汰', '无货源'))
+            observe(self.session, row, previous=old.id)
         self.commit()
         return self.candidate_view(row, principal)
 

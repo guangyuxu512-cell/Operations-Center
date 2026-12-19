@@ -27,6 +27,8 @@ class Group(Base):
     name: Mapped[str] = mapped_column(String(100), nullable=False)
     name_key: Mapped[str] = mapped_column(String(200), nullable=False)
     purpose: Mapped[str] = mapped_column(String(16), nullable=False)
+    ledger_rule: Mapped[str | None] = mapped_column(String(48))
+    ledger_window: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 

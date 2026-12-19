@@ -24,6 +24,8 @@ PERMISSIONS = {
     "candidate.source": "记录货源判断",
     "group.read": "查看分组",
     "ai.group_status.write": "上报 AI 分组状态",
+    "ledger.read": "查看授权任务账本",
+    "ledger.report": "登记及上报授权任务",
     "group.create": "创建分组",
     "group.update": "修改分组",
     "group.delete": "删除空分组",

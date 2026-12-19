@@ -10,7 +10,12 @@ class Input(BaseModel):
     model_config = ConfigDict(extra="forbid", populate_by_name=True, str_strip_whitespace=True)
 
 
-class GroupCreate(Input):
+class LedgerBinding(Input):
+    ledger_rule: str | None = Field(None, alias='ledgerRule', max_length=48)
+    ledger_window: int | None = Field(None, alias='ledgerWindow', strict=True, ge=1, le=2147483647)
+
+
+class GroupCreate(LedgerBinding):
     name: str = Field(min_length=1, max_length=100)
     purpose: Literal["sourcing", "ready", "custom"] = "custom"
 

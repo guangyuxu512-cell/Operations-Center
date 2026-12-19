@@ -351,7 +351,8 @@ it('定时刷新会发现外部新建的分组', async () => {
   visible.mockRestore()
 })
 
-it('分组管理弹窗新增后保持打开便于继续管理', async () => {
+it.each([false, true])('分组管理新增后保持打开，任务模板启用为 %s', async enabled => {
+  if (enabled) calls.groups.mockResolvedValue({ groups: [], ledgerRules: [{ value: 'sourcing', label: '找货源' }] })
   const App = defineComponent({ render: () => h(NConfigProvider, null, {
     default: () => h(NMessageProvider, null, { default: () => h(SelectionPage) }),
   }) })
@@ -366,10 +367,19 @@ it('分组管理弹窗新增后保持打开便于继续管理', async () => {
   input.dispatchEvent(new Event('input', { bubbles: true }))
   await flushPromises()
   const save = Array.from(document.querySelectorAll('button')).find(button => button.textContent?.trim() === '新增')!
+  if (enabled) {
+    save.click()
+    await flushPromises()
+    expect(calls.createGroup).not.toHaveBeenCalled()
+    const rule = wrapper.findAllComponents(NSelect).find(menu => menu.props('placeholder') === '选择任务模板或不登记')
+    rule!.vm.$emit('update:value', 'sourcing')
+    await flushPromises()
+  }
   save.click()
   await flushPromises()
   expect(calls.createGroup).toHaveBeenCalledOnce()
-  expect(calls.createGroup).toHaveBeenCalledWith('厨房好物')
+  if (enabled) expect(calls.createGroup).toHaveBeenCalledWith('厨房好物', 'sourcing')
+  else expect(calls.createGroup).toHaveBeenCalledWith('厨房好物')
   expect(wrapper.findAllComponents(NModal).find(modal => modal.props('title') === '分组管理')?.props('show')).toBe(true)
   wrapper.unmount()
 })

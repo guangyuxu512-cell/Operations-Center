@@ -6,7 +6,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Request
 from sqlalchemy import case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -14,7 +14,8 @@ from app.security.access import require_api_access
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
 from app.selection.service import DomainError
-from app.sourcing.ledger import SCOPE, WINDOW
+from app.sourcing.ledger import SCOPE
+from app.ledger_rules import entries
 from app.task_ledger import Task
 
 router = APIRouter(prefix='/api/v1', tags=['task-ledger'])
@@ -23,13 +24,17 @@ NO_PROGRESS = 1800
 
 
 def attach_summary(session, progress, checked_at, now):
-    groups = session.info.get('sourcing_ledger_groups')
+    try:
+        with session.begin_nested():
+            groups = entries(session)
+    except SQLAlchemyError:
+        return
     if not groups:
         return
     # An optional, unavailable ledger must not break the account or guest overview.
     if not checked_at or not 0 <= now - checked_at < STALE_AFTER:
         for group in groups:
-            progress['groups'].setdefault(group, {})['ledger'] = {'window': WINDOW, 'available': False}
+            progress['groups'].setdefault(group, {})['ledger'] = {'window': groups[group].window, 'available': False}
         return
     midnight = int(datetime.fromtimestamp(now, ZoneInfo('Asia/Shanghai')).replace(
         hour=0, minute=0, second=0, microsecond=0).timestamp())
@@ -50,7 +55,7 @@ def attach_summary(session, progress, checked_at, now):
         logging.getLogger(__name__).warning('Ledger summary unavailable (%s)', type(exc).__name__)
         return attach_summary(session, progress, None, now)
     for group in groups:
-        data = dict(window=WINDOW, available=True, checkedAt=checked_at, lastProgressAt=None,
+        data = dict(window=groups[group].window, available=True, checkedAt=checked_at, lastProgressAt=None,
                     pending=0, running=0, retry=0, review=0, completed=0, rejected=0,
                     baseline=0, enteredToday=0, retried=0, reasons={}, steps={})
         for gid, state, reason, step, count, last, baseline, entered, slow, retries in rows:
@@ -74,23 +79,29 @@ def attach_summary(session, progress, checked_at, now):
 
 
 @router.get('/task-ledger')
-def tasks(svc: Service, principal: Annotated[Principal, Depends(require_api_access)],
-          window: int = Query(gt=0), state: Literal['pending', 'running', 'retry', 'review', 'completed'] | None = None,
-          groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
+def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_api_access)],
+          window: int | None = Query(None, gt=0), state: Literal['pending', 'running', 'retry', 'review', 'completed', 'failed'] | None = None,
+          shopId: str | None = Query(None, max_length=40), source: str | None = Query(None, max_length=48),
+          openOnly: bool = False, taskId: UUID | None = None, groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
           kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
           limit: int = Query(50, ge=1, le=100)):
-    if not principal.master:
-        raise DomainError(403, '需要运营中心管理员权限')
-    query = select(Task).where(Task.owner_window == window)
-    for column, value in ((Task.state, state), (Task.group_id, groupId),
+    from app.ledger_api import visible
+    query = select(Task).where(visible(request.app.state.settings, principal))
+    if openOnly:
+        query = query.where(Task.closed_at.is_(None))
+    if window is not None:
+        query = query.where(Task.owner_window == window)
+    for column, value in ((Task.id, taskId), (Task.shop_id, shopId), (Task.source_scope, source), (Task.state, state), (Task.group_id, groupId),
                           (Task.object_id, objectId), (Task.kind, kind)):
         if value is not None:
             query = query.where(column == str(value))
     rows = svc.session.scalars(query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit + 1)).all()
     return {'hasMore': len(rows) > limit, 'items': [
-        dict(taskId=t.id, eventId=t.event_id, sequence=t.sequence, window=t.owner_window, kind=t.kind,
+        dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
+             ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
+             outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
              groupId=t.group_id, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
-             history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 30 * 86400])
+             history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 90 * 86400])
         for t in rows[:limit]]}

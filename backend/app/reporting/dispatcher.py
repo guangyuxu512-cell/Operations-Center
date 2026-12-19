@@ -90,7 +90,8 @@ def _credentials(settings):
 async def send(client, settings, entry):
     try:
         base, token = _credentials(settings)
-        async with client.stream('POST', base+'/api/v1/reporting/events', json=entry['payload'],
+        path = '/api/v1/reporting/ledger-days' if entry['payload'].get('action') == 'ledger.daily' else '/api/v1/reporting/events'
+        async with client.stream('POST', base+path, json=entry['payload'],
                                  headers={'Authorization':'Bearer '+token}) as response:
             if response.status_code not in (200, 201):
                 return 'conflict' if response.status_code == 409 else 'receiver_unavailable'
