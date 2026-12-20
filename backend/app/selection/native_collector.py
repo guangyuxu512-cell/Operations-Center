@@ -160,6 +160,7 @@ def windows(service: SelectionService, principal: Principal):
     return {'items':[{'browserId':row.browser_id, 'name':row.name,
         'online':0 <= now-row.last_seen < TTL_SECONDS,
         'hasActiveTask':row.browser_id in active,
+        **_extension_view(row, now, row.browser_id in active),
         'state':('busy' if row.state == 'ready' and row.browser_id in active else row.state)
                 if 0 <= now-row.last_seen < TTL_SECONDS else 'offline',
         'groupId':row.group_id or '', 'groupName':groups.get(row.group_id, ''),
@@ -382,7 +383,19 @@ def _bound_worker(session, principal: Principal, body: NativeWorkerSync, now: in
     return worker
 
 
-def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync, *, process_images=False):
+def _extension_view(row: CollectionWorker, now: int, active: bool) -> dict:
+    observation = row.extension_status
+    if (not observation or not 0 <= now-row.last_seen < TTL_SECONDS
+            or observation.get('at') != row.last_seen or observation.get('instance') != row.instance_id):
+        return {}
+    view = {'extensionVersion': observation['version']}
+    if row.state == 'paused' and not active and observation.get('ticket'):
+        view['updateTicket'] = observation['ticket']
+    return view
+
+
+def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync, *, process_images=False,
+         extension_version=None, update_ticket=None):
     _worker_allowed(principal)
     session, now = service.session, int(time.time())
     group_id = str(body.group_id) if body.group_id else None
@@ -403,6 +416,14 @@ def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync
         worker.instance_id, worker.name = body.instance_id, body.name or worker.name
         worker.state, worker.group_id, worker.last_seen = body.state, group_id, now
     worker.reason = _message(body.reason)[:200]
+    # Optional headers keep the strict old report body intact. Never reject a task
+    # result because of invalid or missing software-management metadata.
+    worker.extension_status = None
+    if re.fullmatch(r'[0-9]{1,5}\.[0-9]{1,5}\.[0-9]{1,5}', extension_version or ''):
+        observation = {'version': extension_version, 'at': now, 'instance': worker.instance_id}
+        if body.state == 'paused' and not body.reports and re.fullmatch('[a-f0-9]{32}', update_ticket or ''):
+            observation['ticket'] = update_ticket
+        worker.extension_status = observation
     for report in body.reports:
         _apply_report(service, principal, worker, report, now, process_images=process_images)
     session.flush()
