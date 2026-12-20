@@ -267,6 +267,7 @@ class CollectionWorker(Base):
     reason: Mapped[str] = mapped_column(String(200), nullable=False, default='')
     group_id: Mapped[str | None] = mapped_column(String(36), ForeignKey('ops_groups.id', ondelete='SET NULL'))
     last_seen: Mapped[int] = mapped_column(Integer, nullable=False)
+    extension_status: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
 
 
 class NativeCollectionJob(Base):

@@ -41,6 +41,39 @@ def sample_capture(product_id):
                  'specs':[{'valueId':'01', 'name':'颜色', 'value':'蓝色', 'image':None}]}]}
 
 
+def test_extension_observation_requires_fresh_idle_same_window(tmp_path):
+    app, admin = make_app(tmp_path)
+    with TestClient(app) as client:
+        reader = issue(client, admin, '守护', ['collection.read'])
+        worker = issue(client, admin, '窗口', ['collection.worker'])
+        payload = worker_payload(state='paused')
+        ticket = uuid4().hex
+        headers = {**worker, 'X-Collector-Version': '0.4.6', 'X-Collector-Update': ticket}
+
+        def post(values):
+            response = client.post('/api/v1/collection/worker/sync', headers=values, json=payload)
+            assert response.status_code == 200 and response.json()['task'] is None
+
+        def read():
+            return client.get('/api/v1/collection/windows', headers=reader).json()['items'][0]
+
+        post(headers)
+        assert read()['extensionVersion'] == '0.4.6' and read()['updateTicket'] == ticket
+        assert 'instance' not in read()
+        payload['state'] = 'ready'
+        post(headers)
+        assert 'updateTicket' not in read() and read()['extensionVersion'] == '0.4.6'
+        post(worker)
+        assert 'extensionVersion' not in read()
+        post({**headers, 'X-Collector-Version': 'wrong'})
+        assert 'extensionVersion' not in read()
+        payload['state'] = 'paused'
+        post(headers)
+        with app.state.database.sessions.begin() as session:
+            session.get(CollectionWorker, payload['browserId']).last_seen -= 100
+        assert not read()['online'] and 'updateTicket' not in read() and 'extensionVersion' not in read()
+
+
 def test_native_capture_writes_operations_and_preserves_legacy(tmp_path):
     app, admin = make_app(tmp_path)
     with TestClient(app) as client:
