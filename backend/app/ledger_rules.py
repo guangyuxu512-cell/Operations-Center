@@ -14,7 +14,7 @@ LEGACY_WINDOW = 13
 SOURCE = 'operations'
 SOURCING = 'sourcing'
 GROUP_RULES = {
-    'off': ('不登记', None, None),
+    'off': ('不自动登记', None, None),
     'sourcing': ('找货源 · 图搜至判定', 'intake', 'entry'),
     'sourcing.price': ('找货源 · 继续补价', 'price', 'continue'),
     'sourcing.review': ('找货源 · 待人工', 'judgment', 'review'),
@@ -80,6 +80,16 @@ TEMPLATES = {
     'collection': Template(objectType='candidate', steps=('capture','validate','save'), outcomes=('saved',)),
     'attributes': Template(objectType='candidate', steps=('check','fill','verify'), outcomes=('verified',)),
     'promotion': Template(objectType='product', perShop=True, steps=('prepare','apply','verify'), outcomes=('verified',)),
+}
+
+# These choices do not grant access to a product library or change a group's observer.
+CANDIDATE_TASKS = {
+    'collection': ('采集', TEMPLATES['collection']),
+    SOURCING: ('找货源', Template(objectType='candidate', steps=('search', 'price', 'judgment'),
+                               outcomes=('approved', 'ready', 'rejected'))),
+    'attributes': ('完善属性', TEMPLATES['attributes']),
+    'pricing': ('定价', Template(objectType='candidate', steps=('calculate', 'verify'), outcomes=('verified',))),
+    'transfer': ('转入商品库', Template(objectType='candidate', steps=('prepare', 'verify'), outcomes=('transferred',))),
 }
 
 

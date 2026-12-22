@@ -13,7 +13,8 @@ from app.sourcing.models import SourcingJob
 from app.sourcing.progress import AGENT_FRESH_SECONDS, GuestSnapshot, guest_snapshot
 from app.task_ledger import Task, advance, current, expire, registration, shadow_write
 
-SCOPE = (Task.kind == KIND, Task.object_type == 'candidate', Task.source_scope == SOURCE, Task.shop_id == '')
+IDENTITY = (Task.kind == KIND, Task.object_type == 'candidate', Task.source_scope == SOURCE, Task.shop_id == '')
+SCOPE = (*IDENTITY, Task.origin != 'external')
 INTERVAL = 10
 log = logging.getLogger(__name__)
 
@@ -23,6 +24,15 @@ def _new(candidate_id, group, rule, origin, now):
                         group=group, origin=origin, step=rule.step, now=now, event=uuid4())
 
 
+def _adopt(task, gid, rule, now):
+    """An open AI round entering automatic tracking keeps its ID and receipts."""
+    task.group_id, task.owner_window, task.origin = gid, rule.window, 'reconciled'
+    at = max(now, task.progress_at or task.created_at)
+    advance(task, at, 'review' if task.state == 'review' else 'pending', rule.step,
+            task.reason if task.state == 'review' else None, evidence=task.detail.get('evidence'),
+            progress=False, force=True)
+
+
 def task_for_new_job(session, candidate, now):
     """The candidate lock serializes this with a move or the first reconciliation."""
     rules = bindings(session)
@@ -30,6 +40,8 @@ def task_for_new_job(session, candidate, now):
     if not target or target.mode not in ('entry', 'continue'):
         return
     task = current(session, KIND, 'candidate', candidate.id)
+    if task and task.origin == 'external' and target.mode == 'entry':
+        _adopt(task, candidate.group_id, target, now)
     if not task and target.mode == 'entry':
         # The group may just have been enabled. Never count an existing member as a new arrival.
         task = _new(candidate.id, candidate.group_id, target, 'baseline', now)
@@ -74,6 +86,10 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
         target = None if deleted else rules.get(candidate.group_id)
         enter = target and target.mode == 'entry'
         task = current(session, KIND, 'candidate', candidate.id)
+        if task and task.origin == 'external':
+            if not enter:
+                return
+            _adopt(task, candidate.group_id, target, now)
         if task and (task.group_id not in rules or rules[task.group_id].mode != 'entry'):
             return
         if task and (deleted or task.group_id != candidate.group_id or task.left_at is not None):
@@ -103,7 +119,7 @@ def reconcile(session, rules, now, baseline):
     # A configured terminal group is conclusive even after a recorded price or review step.
     terminal = [gid for gid, rule in rules.items() if rule.mode == 'terminal']
     followup = [gid for gid, rule in rules.items() if rule.mode in ('continue', 'review')]
-    member = and_(*SCOPE, Task.object_id == Candidate.id, Task.closed_at.is_(None))
+    member = and_(*IDENTITY, Task.object_id == Candidate.id, Task.closed_at.is_(None))
     term = CandidateTerminal
     # Older decisions must not hide a later move into a configured terminal group.
     rejection = and_(term.platform == Candidate.platform, term.product_id == Candidate.product_id,
@@ -133,11 +149,15 @@ def reconcile(session, rules, now, baseline):
         else:
             _transition(task, now, rules.get(gid), changed=changed)
     session.flush()
-    missing = session.execute(select(Candidate.id, Candidate.group_id).outerjoin(Task, member)
-        .where(Candidate.group_id.in_(groups), Task.id.is_(None))
+    missing = session.execute(select(Candidate.id, Candidate.group_id, Task.id).outerjoin(Task, member)
+        .where(Candidate.group_id.in_(groups), or_(Task.id.is_(None), Task.origin == 'external'))
         .limit(500).with_for_update(of=Candidate, skip_locked=True)).all()
-    for cid, gid in missing:
-        session.add(_new(cid, gid, groups[gid], 'baseline' if baseline else 'reconciled', now))
+    for cid, gid, existing in missing:
+        task = current(session, KIND, 'candidate', cid) if existing else None
+        if task is None:
+            session.add(_new(cid, gid, groups[gid], 'baseline' if baseline else 'reconciled', now))
+        elif task.origin == 'external':
+            _adopt(task, gid, groups[gid], now)
     session.flush()
     return max(len(exits),len(missing))
 

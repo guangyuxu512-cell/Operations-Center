@@ -29,8 +29,7 @@ async function submit() {
   busy.value = true
   try {
     if (editing.value) await props.rename(editing.value.groupId, value)
-    else if (props.ledgerRules?.length) {
-      if (!ledgerRule.value) { message.warning('请选择任务模板或不登记'); return }
+    else if (props.ledgerRules?.length && ledgerRule.value) {
       await props.create(value, ledgerRule.value)
       ledgerRule.value = null
     } else await props.create(value)
@@ -70,7 +69,7 @@ const columns = computed<DataTableColumns<Group>>(() => [
     <NSpace v-if="canCreate || editing" align="center" class="group-form">
       <NInput v-model:value="name" :maxlength="100" placeholder="分组名称" aria-label="分组名称" @keyup.enter="submit" />
       <NSelect v-if="!editing && ledgerRules?.length" v-model:value="ledgerRule" :options="ledgerRules"
-        aria-label="任务登记" placeholder="选择任务模板或不登记" style="width: 207px" />
+        clearable aria-label="分组规则" placeholder="分组规则（可选）" style="width: 207px" />
       <NButton type="primary" :loading="busy" @click="submit">{{ editing ? '保存' : '新增' }}</NButton>
       <NButton v-if="editing" @click="editing = null; name = ''">取消</NButton>
     </NSpace>

@@ -1,4 +1,4 @@
-"""Administrator-only projections. Business counters still come from their original reports."""
+"""Scoped projections. Business counters still come from their original reports."""
 import logging
 import time
 from datetime import datetime
@@ -7,15 +7,16 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.security.access import require_api_access
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
+from app.selection.models import Group
 from app.selection.service import DomainError
 from app.sourcing.ledger import SCOPE
-from app.ledger_rules import entries
+from app.ledger_rules import SOURCE, entries
 from app.task_ledger import Task
 
 router = APIRouter(prefix='/api/v1', tags=['task-ledger'])
@@ -86,7 +87,8 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
           kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
           limit: int = Query(50, ge=1, le=100)):
     from app.ledger_api import visible
-    query = select(Task).where(visible(request.app.state.settings, principal))
+    query = select(Task, Group.name).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
+        principal.has('group.read'))).where(visible(request.app.state.settings, principal))
     if openOnly:
         query = query.where(Task.closed_at.is_(None))
     if window is not None:
@@ -95,14 +97,14 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
                           (Task.object_id, objectId), (Task.kind, kind)):
         if value is not None:
             query = query.where(column == str(value))
-    rows = svc.session.scalars(query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit + 1)).all()
+    rows = svc.session.execute(query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit + 1)).all()
     return {'hasMore': len(rows) > limit, 'items': [
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
-             groupId=t.group_id, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
+             groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
              history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 90 * 86400])
-        for t in rows[:limit]]}
+        for t, name in rows[:limit]]}

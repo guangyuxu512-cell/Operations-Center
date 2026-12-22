@@ -4,11 +4,29 @@
 
 ## 分组管理
 
-- 配置 `OPS_SHARED_LEDGER=1` 后，分组管理在新建时要求选模板或“不登记”。旧客户端未提供选项的建组请求按不登记处理。已有分组仅管理员可以通过 `PUT /api/v1/groups/{groupId}/ledger-rule` 配置 ledgerRule 和可选 ledgerWindow。规则以分组 UUID 为准。改名不改变规则。
+- 配置 `OPS_SHARED_LEDGER=1` 后，建组只需填名称。分组规则可选，留空与旧客户端省略字段一样，不自动建任务。现有自动规则和已授权的外部模板继续有效。已有分组仅管理员可以通过 `PUT /api/v1/groups/{groupId}/ledger-rule` 配置 ledgerRule 和可选 ledgerWindow。改名不改变分组 UUID 和规则。
 - 原有 `OPS_LEDGER_SOURCING_GROUPS` 和 13 号默认值兼容。明确设置的组规则优先。模板 sourcing 在进入时记账，sourcing.price 接着补价，sourcing.review 等人工，sourcing.reject 确认淘汰。移入普通组但没有判定时保留待核实。后续明确判定、已落库的淘汰证据在同一轮更新。重新进入产生新一轮，旧轮没结论不计成功。停用入口前先对账尚未完结的任务。
 - 原有访客进度、已认领的补价任务、实际判定、移组事实各自保留。10 秒观察、5 分钟补账。影子写入使用独立保存点，失败有记录，不改变业务提交结果。观察时间与最后真实进展分开。无回执不能推定业务已完成。
 - 补价或待人工以后移入自定义淘汰组，若写账失败，启动时及每 5 分钟对账时按当前组的 sourcing.reject 规则补齐未关闭的原任务。对账报错后约 10 秒重试。已有本轮有效淘汰记录时沿用其时间，只有当前组可核实时用对账确认时间。重复扫描不再结算。同一轮需保留入口与终局规则到对账完成。
-- 采集、属性支持对应的外部登记模板。商品库用外部来源和原商品库分组 UUID，上架与优惠精确到店。内置步骤和目标集中在 `app/ledger_rules.py`。新增相同语义的部门通过策略文件添加模板，新的业务事实仍要有可靠来源。
+- 商品库用外部来源和原商品库分组 UUID，上架与优惠精确到店。内置步骤和目标集中在 `app/ledger_rules.py`。自定义模板沿用已有策略文件，私有模板与内置候选类型重名时保留原有授权边界。
+
+## Muse 按分组自主登记
+
+1. 运营中心管理员一次性给需要自主记账的账号授权。查看分组、查看候选商品、查看授权任务账本、登记及上报授权任务、在授权分组内自选候选任务类型分别对应 `group.read`、`candidate.read`、`ledger.read`、`ledger.report`、`ledger.candidate`。子账号仍受上级权限限制。原有分组状态上报权限不含任务写入权限。
+2. 每次开始前调用 `GET /api/v1/task-ledger/options`。按返回的 `groups` 选择最新分组编号，按 `taskTypes` 选择来源、类型、允许的组、步骤和目标。全部分组范围包含新组，指定范围只含获准的组。重命名后沿用编号，删除的组从新选项消失，历史账本仍保留原编号。建组、改名、列选项均不发任务、不补写历史。
+3. 运营中心用 `source=operations` 和候选记录的 `candidateId` 作为 `objectId`。普通组可分别做采集、找货源、完善属性、定价、转入商品库。开工先按 source、kind、objectId 和 `openOnly=true` 查本轮，已有任务沿用原 taskId。只有真正开始新一轮才登记，分组改名、换人、重连、丢回执均不另开一轮。
+4. 分组的 `automaticRule` 标明已有找货源流程。自动组沿用系统的判断、补价、淘汰记录。登记返回 `automatic=true` 或回读发现 `origin` 已变为非 `external` 时，只跟踪返回的任务编号，停止主动写状态。普通组已登记的找货源任务移入自动入口时，由后台沿用同一编号继续跟踪。补价、待人工、淘汰等后续组缺少原任务时先核实，不能另建一轮替代原结果。
+5. 主动上报仅调用以下登记和事件接口。先保存请求原文，超时原样重发，冲突按编号回读，终态必须有证据。商品库的上架与优惠需独立来源、分组及店铺授权，禁止按同名运营中心分组再记一遍。现有商品库自动上报继续使用原接口。
+
+例如，AI 为普通组的一件候选商品登记定价工作，原始 `observedAt` 取实际发生时间。依次使用 `POST /api/v1/task-ledger/register` 和 `POST /api/v1/task-ledger/events`，下列占位符由调用方替换。
+
+```json
+{"source":"operations","groupId":"<分组 UUID>","objectId":"<候选 UUID>","kind":"pricing","goal":"verified","eventId":"<登记事件号>","attemptId":"<本轮 UUID>","observedAt":1797900000}
+```
+
+```json
+{"taskId":"<登记返回的 UUID>","attemptId":"<本轮 UUID>","eventId":"<进度事件号>","sequence":2,"state":"running","step":"calculate","observedAt":1797900001}
+```
 
 ## 授权和外部登记
 
@@ -26,7 +44,7 @@
 }
 ```
 
-- 读取需要 ledger.read，写入需要 ledger.report，同时受原有分组范围和上述清单限制。找货源事实由本地观察，只开放查询。外部候选必须与分组和模板一致。商品库对象按来源、商品库分组和店铺授权，不要求存在运营中心候选。只授权已完成对账的来源。
+- 显式授权的旧客户端仍需 ledger.read 读取、ledger.report 写入，受原有分组范围和上述清单限制。旧找货源清单只读，指定模板的候选按原分组规则登记。商品库对象按来源、商品库分组和店铺授权，不要求存在运营中心候选。只授权已完成对账的来源。
 - `POST /api/v1/task-ledger/register` 提交 eventId、attemptId（UUID）、observedAt（Unix 秒）、kind、source、groupId、objectId、goal。逐店模板还要 shopId。上架目标分 warehouse_saved、draft_saved、published。返回 taskId、sequence、state、step。每次执行尝试复用原事件号及原内容，收到冲突先回读，禁止为绕过冲突换编号。
 - `POST /api/v1/task-ledger/events` 提交 eventId、taskId、attemptId、observedAt、sequence、state、step。序号从登记后的 2 开始逐次递增，步骤不倒退。相同事件重发原样确认，同号异载荷拒绝。步骤顺序、目标和规则版本在创建时固定。
 - 处理中 running，异常 retry、review、failed 需要 reason。失败分类限 expired、verify、network、missing_data、rule、rejected、unconfirmed、conflict、system。失败或允许重试须带 verified 和 evidenceSha256。重试事实由原业务确认后上报，下一次 running 带新 attemptId 和 previousAttemptId。未确认或冲突只进 review，仅凭新证据确认终局，不重新发起平台操作。
@@ -42,6 +60,10 @@
 已结束并收到统计确认的任务保留 90 天，之后分批清除明细。首次登记的精简确认用于防止重复建账。未完成、待核实和未签收的数据留存。原有非共用试点关闭日报时延续旧规则。平台商品与 SKU 证据留在商品库，独立于任务保留期。
 
 ## 升级和回退
+
+自主登记复用现有表、未关闭任务唯一索引和事件回执，无需迁库。停用时先停止 AI 新登记，核对并处理已有未关闭的自主任务，撤销对应账号的 `ledger.candidate`，不动普通自动记账或商品库授权。旧程序不能识别普通组尚未转交的自主找货源任务，未核清前保留兼容读取版本，不强行降级或删除记录。
+
+以下仅适用于首次部署共用账本。
 
 1. 备份并在隔离库恢复，逐行核对主键、登记号、对象、状态和步骤。原程序停写后应用 0039 和 0040。按发布脚本检查没有旧写入进程。0040 在 PostgreSQL 并发建索引并核对定义、有效状态。索引冲突或失效时停下检查，不绕过。
 2. 核对每个来源、对象和店铺至多一条未关闭记录。0041 再移除旧唯一约束。先不开外部登记，核对 13 号在组、离组、补价和待核实，再开单店影子登记。检查跨店不串、同事件重试、回执乱序、签收与回读。
