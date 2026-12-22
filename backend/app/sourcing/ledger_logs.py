@@ -6,17 +6,46 @@ from app.sourcing.ledger import SCOPE, task_for_new_job
 from app.task_ledger import Task, shadow_write
 
 
-def _stage(session, ledger_id, candidate_id, group_id, action, task_id=None, area='sourcing', **extra):
+def _stage(session, ledger_id, candidate_id, group_id, action, task_id=None, area='sourcing', object_type='candidate', **extra):
     transaction = session.get_nested_transaction() or session.get_transaction()
     logs = session.info.setdefault('ledger_logs', {}).setdefault(transaction, {})
     logs[ledger_id, action, task_id if action == 'ledger.observe' else None] = dict(
         area=area, ledger_task_id=ledger_id, task_id=task_id,
-        object_type='candidate', object_id=candidate_id, group_id=group_id, **extra)
+        object_type=object_type, object_id=candidate_id, group_id=group_id, **extra)
 
 
-def link_selection(session, candidate, ledger_id, run_id):
+def link_promotion(session, task, execution_id):
+    if session.info.get('log_ledger') and execution_id:
+        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id,
+               'products', 'product', shop_id=task.shop_id, attempt_id=task.attempt_id,
+               level='warning' if task.state in ('failed', 'review') else 'info')
+
+
+def selection_executions(session, run_id, items):
+    from app.selection.models import SelectionDispatch
+    from app.rpa_queue.models import RpaTask
+    pages = {i.rank_dispatch_id for i in items if i.rank_dispatch_id}
+    links = {}
+    if pages and session.info.get('log_ledger'):
+        with shadow_write(session):
+            # One page may contribute several products. Never use the latest dispatch of a run.
+            rows = session.execute(select(SelectionDispatch.id, RpaTask.id, RpaTask.platform_shop_id)
+                .join(RpaTask, RpaTask.id == SelectionDispatch.center_task_id).where(
+                    SelectionDispatch.run_id == run_id, SelectionDispatch.id.in_(pages),
+                    SelectionDispatch.execution_owner == 'direct', SelectionDispatch.operation == 'rank',
+                    RpaTask.kind == 'selection', RpaTask.dispatch_id == SelectionDispatch.id,
+                    RpaTask.platform_shop_id == SelectionDispatch.platform_shop_id,
+                    RpaTask.device_id == SelectionDispatch.device_id))
+            links = {page:(job, shop) for page,job,shop in rows}
+    return links
+
+
+def link_selection(session, candidate, ledger_id, run_id, execution=None):
     if ledger_id and session.info.get('log_ledger'):
         _stage(session, ledger_id, candidate.id, candidate.group_id, 'ledger.register', run_id, 'selection')
+        if execution:
+            job, shop = execution
+            _stage(session, ledger_id, candidate.id, candidate.group_id, 'ledger.observe', job, 'selection', shop_id=shop)
 
 
 def link_job(session, candidate, job):

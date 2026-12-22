@@ -194,6 +194,7 @@ def _advance(session, settings, run_id, shops):
                             or prepared.first_listed_only and info.get('newly_on_ranking') is not True or product_id in existing):
                         continue
                     pending_items.append(SelectionItem(id=str(uuid4()), run_id=run.id, product_id=product_id, rank=rank,
+                        rank_dispatch_id=step.id if step.execution_owner == 'direct' else None,
                         rank_data=record, category_path=category_names.get(info.get('leaf_category_id')),
                         basic_state='not_requested', created_at=int(time.time())))
                     existing.add(product_id)

@@ -86,6 +86,8 @@ def visible(settings, principal):
 
 def _authority(settings, principal, kind, source, gid, shop):
     policy, grants, choices = _policy(settings, principal)
+    if policy.observes(kind, source, shop):
+        raise DomainError(409, '该店铺由优惠回执自动登记，请只读查询')
     if not accessible(principal, gid):
         raise DomainError(403, '任务范围未授权')
     matches = [g for g in grants if (g.kind,g.source)==(kind,source) and UUID(gid) in g.groups
@@ -124,7 +126,9 @@ def options(request: Request, response: Response, svc: Service, principal: Repor
             continue
         ids = [str(g) for g in grant.groups if accessible(principal, str(g))
                and (grant.source != SOURCE or str(g) in groups and groups[str(g)][1] == grant.kind)]
-        add(grant.kind, grant.source, rule.label or grant.kind, rule, ids, grant.shops)
+        shops = tuple(s for s in grant.shops if not policy.observes(grant.kind, grant.source, s))
+        if not grant.shops or shops:
+            add(grant.kind, grant.source, rule.label or grant.kind, rule, ids, shops)
     allowed = {gid for item in types if item['source'] == SOURCE for gid in item['groupIds']}
     return {'groups': [dict(groupId=gid, name=name, automaticRule=rules[gid].key
                             if gid in rules and rules[gid].mode in ('entry','continue','review','terminal') else None)

@@ -102,7 +102,18 @@ class Grant(Strict):
     window: int | None = Field(default=None, ge=1, le=2147483647)
 
 
+PROMOTION_SOURCE = 'douyin-marketing'
+
+
+class MarketingScope(Strict):
+    shopId: str = Field(pattern=r"^[1-9][0-9]{0,31}$")
+    groupId: UUID
+    since: int = Field(strict=True, gt=0)
+    window: int | None = Field(default=None, ge=1, le=2147483647)
+
+
 class Policy(Strict):
+    marketing: tuple[MarketingScope, ...] = ()
     grants: tuple[Grant, ...] = ()
     templates: dict[str, Template] = Field(default_factory=dict)
 
@@ -111,6 +122,8 @@ class Policy(Strict):
         if (self.templates.keys() & (TEMPLATES.keys() | GROUP_RULES.keys())
                 or any(not re.fullmatch('[a-z][a-z0-9_-]{0,39}', k) for k in self.templates)):
             raise ValueError('reserved template')
+        if len({s.shopId for s in self.marketing}) != len(self.marketing):
+            raise ValueError('duplicate marketing scope')
         for grant in self.grants:
             if grant.kind == SOURCING and grant.source == SOURCE and not grant.shops:
                 # Sourcing belongs to the internal observer. Other actors may only read it.
@@ -120,6 +133,10 @@ class Policy(Strict):
                     or (rule.objectType == 'candidate') != (grant.source == SOURCE)):
                 raise ValueError('invalid grant')
         return self
+
+    def observes(self, kind, source, shop):
+        return (kind == 'promotion' and source == PROMOTION_SOURCE
+                and any(s.shopId == shop for s in self.marketing))
 
     def template(self, kind):
         return TEMPLATES.get(kind) or self.templates.get(kind)

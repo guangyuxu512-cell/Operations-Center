@@ -7,7 +7,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.security.access import require_api_access
@@ -89,6 +89,9 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
     from app.ledger_api import visible
     query = select(Task, Group.name).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
         principal.has('group.read'))).where(visible(request.app.state.settings, principal))
+    if shopId:
+        # Also bind the predicate when PostgreSQL reuses a generic prepared plan.
+        query = query.where(text("ops_task_ledger.shop_id <> ''"))
     if openOnly:
         query = query.where(Task.closed_at.is_(None))
     if window is not None:
