@@ -10,7 +10,7 @@ import time
 from sqlalchemy import and_, case, exists, func, literal, or_, select, union_all
 
 from app.reporting.events import SOURCE, enqueue, event_id
-from app.reporting.models import ReportingOutbox
+from app.reporting.models import ACTIVITY_PREFIX as ORDER_PREFIX, ReportingOutbox
 from app.rpa_queue.models import RpaTask
 from app.selection.models import (Candidate, CollectionSubmission, CollectionWorker, NativeAttributeBackfill,
                                   CapturedProduct, NativeCaptureImages, NativeCollectionJob,
@@ -19,7 +19,6 @@ from app.sourcing.models import SourcingJob
 
 
 ACTION = 'system.activity'
-ORDER_PREFIX = 'system-activity:'
 TASK_PREFIX = 'operations-activity:'
 LEASE_SECONDS = 120
 OBSERVATION_SECONDS = 90
@@ -157,8 +156,10 @@ def sample(session, now=None):
     if session.get_bind().dialect.name == 'postgresql':
         session.execute(select(func.pg_advisory_xact_lock(_LOCK)))
     groups = collect(session, now)
+    # A bound LIKE pattern cannot prove a partial-index predicate in a generic plan.
+    pattern = literal(ORDER_PREFIX + '%', literal_execute=True)
     latest = select(ReportingOutbox.ordering_key, func.max(ReportingOutbox.state_sequence).label('seq')).where(
-        ReportingOutbox.ordering_key.like(ORDER_PREFIX + '%')).group_by(ReportingOutbox.ordering_key).subquery()
+        ReportingOutbox.ordering_key.like(pattern)).group_by(ReportingOutbox.ordering_key).subquery()
     previous = {row.ordering_key: row for row in session.scalars(select(ReportingOutbox).join(
         latest, and_(ReportingOutbox.ordering_key == latest.c.ordering_key,
                      ReportingOutbox.state_sequence == latest.c.seq))).all()}
