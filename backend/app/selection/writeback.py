@@ -74,7 +74,8 @@ def process_writeback(session, run_id):
                     item_result(session, candidate, 'candidate.created', 'candidate:'+candidate.id,
                                 detail={'selectionRunId':run.id})
                     from app.sourcing.ledger import observe
-                    observe(session, candidate)
+                    from app.sourcing.ledger_logs import link_selection
+                    link_selection(session, candidate, observe(session, candidate), run.id)
                     outcome = 'written'
         except IntegrityError:
             # A manual candidate insert does not use the advisory lock. Confirm

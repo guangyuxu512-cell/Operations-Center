@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Request
 from pydantic import Field, StrictStr, ValidationError, field_validator, model_validator
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +22,7 @@ from app.selection.native_schemas import image_url as validate_image_url
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import search_image
+from app.sourcing.ledger_logs import link_job, log_result, result_context
 from app.sourcing.models import SourcingAgentPresence, SourcingJob
 
 router = APIRouter(prefix='/api/v1', tags=['sourcing-worker'])
@@ -236,6 +237,7 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
         operation=body.operation, offer_id=body.offer_id, source_sku_id=body.sku_id,
         source_image_url=source_image_url,
         state='queued', attempts=0, created_at=now, updated_at=now)
+    link_job(svc.session, candidate, job)
     svc.session.add(job)
     svc.commit()
     return _view(job, svc.session)
@@ -343,7 +345,8 @@ def claim(body: ClaimInput, svc: Service, principal: Annotated[Principal, Depend
 
 
 @router.post('/sourcing/worker/jobs/{job_id}/result')
-def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[Principal, Depends(require_api_access)]):
+def report(job_id: UUID, body: ResultInput, request: Request, svc: Service,
+           principal: Annotated[Principal, Depends(require_api_access)]):
     _worker(principal)
     job = svc.session.scalar(select(SourcingJob).where(SourcingJob.id == str(job_id)).with_for_update())
     now = int(time.time())
@@ -351,6 +354,7 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
             or job.lease_id != str(body.lease_id)):
         raise DomainError(404, '货源任务不存在或不属于该 Worker')
     candidate = svc.candidate(principal, job.candidate_id)
+    request.state.log_context = result_context(svc.session, job)
     try:
         result = (_search_result(body.result) if job.operation == 'search' else
                   _detail_result(body.result)) if body.status == 'success' else None
@@ -376,5 +380,6 @@ def report(job_id: UUID, body: ResultInput, svc: Service, principal: Annotated[P
         # The worker never reached the platform, so do not consume a platform attempt.
         job.attempts = max(0, job.attempts - 1)
     job.state, job.result, job.error_code, job.result_sha256, job.updated_at = state, result, body.error_code, digest, now
+    log_result(svc.session, request.state.log_context, job)
     svc.commit()
     return {'acknowledged':True}

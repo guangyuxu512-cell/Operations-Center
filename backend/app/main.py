@@ -50,6 +50,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         settings.state_dir.mkdir(parents=True, exist_ok=True)
         app.state.settings = settings
         app.state.database = Database(settings)
+        if getattr(app.state, 'log_agent', None) is not None:
+            from app.sourcing import ledger_logs
+            ledger_logs.install(app.state.database.sessions, app.state.log_agent)
         app.state.ledger_checked_at = None
         if settings.local_schema:
             app.state.database.initialize_local_schema()

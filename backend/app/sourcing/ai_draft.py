@@ -263,7 +263,7 @@ def read(svc, principal, candidate_id):
 
 def report_ready(svc, principal, candidate_id):
     value = read(svc, principal, candidate_id)
-    if value and svc.session.info.get('sourcing_ledger_groups'):
+    if value:
         from app.sourcing.ledger import observe
         observe(svc.session, svc.session.get(Candidate, candidate_id),
                 decision='ready' if value.get('ready') and not value.get('stale') else 'partial')
