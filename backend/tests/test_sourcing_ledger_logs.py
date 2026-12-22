@@ -2,6 +2,7 @@
 import time
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import event, select
 
@@ -38,7 +39,8 @@ def configure(app, admin, client):
     return sessions
 
 
-def test_activation_never_links_an_existing_job_or_emits_baseline_registration(tmp_path):
+@pytest.mark.parametrize('before_first_scan', [True, False])
+def test_activation_never_links_an_existing_job_or_emits_baseline_registration(tmp_path, before_first_scan):
     app, admin, _ = setup_app(tmp_path)
     app.state.log_agent = agent = Recorder()
     with TestClient(app) as client:
@@ -48,11 +50,14 @@ def test_activation_never_links_an_existing_job_or_emits_baseline_registration(t
         old = dict(operation='detail', offerId='111111111')
         previous = client.post(url, headers=admin, json=old).json()['jobId']
         sessions = configure(app, admin, client)
-        with sessions.begin() as session:
-            reconcile(session, bindings(session), int(time.time()), baseline=True)
+        if not before_first_scan:
+            with sessions.begin() as session:
+                reconcile(session, bindings(session), int(time.time()), baseline=True)
         assert client.post(url, headers=admin, json=old).json()['jobId'] == previous
         assert not agent.rows
         new = client.post(url, headers=admin, json={**old, 'offerId':'222222222'}).json()['jobId']
+        with sessions.begin() as session:
+            reconcile(session, bindings(session), int(time.time()), baseline=True)
         item, = client.get('/api/v1/task-ledger', headers=admin).json()['items']
         assert item['origin'] == 'baseline' and item['sourceJobIds'] == [new]
         (_, action, row), = agent.rows

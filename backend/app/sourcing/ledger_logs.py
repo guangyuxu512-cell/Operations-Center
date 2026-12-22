@@ -1,9 +1,9 @@
 """Carry exact sourcing identifiers to the existing log agent after commit."""
 from sqlalchemy import event, inspect, select
 
-from app.ledger_rules import SOURCE, SOURCING, bindings
-from app.sourcing.ledger import SCOPE
-from app.task_ledger import Task, current, shadow_write
+from app.ledger_rules import SOURCE, SOURCING
+from app.sourcing.ledger import SCOPE, task_for_new_job
+from app.task_ledger import Task, shadow_write
 
 
 def _stage(session, ledger_id, candidate_id, group_id, action, task_id=None, area='sourcing', **extra):
@@ -24,19 +24,8 @@ def link_job(session, candidate, job):
     if not (session.info.get('shared_ledger') or session.info.get('sourcing_ledger_groups')):
         return
     with shadow_write(session):
-        rules = bindings(session)
-        target = rules.get(candidate.group_id)
-        if not target or target.mode not in ('entry', 'continue'):
-            return
-        task = current(session, SOURCING, 'candidate', candidate.id)
-        if not task or task.state in ('completed', 'failed') or task.origin == 'external':
-            return
-        if task.group_id not in rules or rules[task.group_id].mode != 'entry':
-            return
-        if target.mode == 'entry':
-            if task.group_id != candidate.group_id or task.left_at is not None:
-                return
-        elif task.left_at is None or task.step != target.step:
+        task = task_for_new_job(session, candidate, job.created_at)
+        if task is None:
             return
         # Write the original job reference while this round is locked. No status,
         # progress clock or attempt counter advances merely because a job exists.

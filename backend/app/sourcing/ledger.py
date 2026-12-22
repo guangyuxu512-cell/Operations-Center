@@ -23,6 +23,29 @@ def _new(candidate_id, group, rule, origin, now):
                         group=group, origin=origin, step=rule.step, now=now, event=uuid4())
 
 
+def task_for_new_job(session, candidate, now):
+    """The candidate lock serializes this with a move or the first reconciliation."""
+    rules = bindings(session)
+    target = rules.get(candidate.group_id)
+    if not target or target.mode not in ('entry', 'continue'):
+        return
+    task = current(session, KIND, 'candidate', candidate.id)
+    if not task and target.mode == 'entry':
+        # The group may just have been enabled. Never count an existing member as a new arrival.
+        task = _new(candidate.id, candidate.group_id, target, 'baseline', now)
+        session.add(task)
+        return task
+    if not task or task.state in ('completed', 'failed') or task.origin == 'external':
+        return
+    if task.group_id not in rules or rules[task.group_id].mode != 'entry':
+        return
+    if target.mode == 'entry':
+        if task.group_id == candidate.group_id and task.left_at is None:
+            return task
+    elif task.left_at is not None and task.step == target.step:
+        return task
+
+
 def _transition(task, now, rule=None, *, discarded=False, decision=None, changed=True):
     if task.state == 'completed':
         task.closed_at = task.left_at
