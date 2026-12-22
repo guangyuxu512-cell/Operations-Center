@@ -3,19 +3,20 @@ import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field, ValidationError
 from sqlalchemy import and_, false, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 
-from app.ledger_rules import Policy, Strict
+from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Policy, Strict, bindings, entries
 from app.reporting.events import digest, event_id
 from app.reporting.models import ReportingOutbox
 from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
-from app.selection.models import Candidate, Group
-from app.selection.service import DomainError
+from app.selection.models import Group
+from app.selection.service import DomainError, accessible
+from app.sourcing.ledger import task_for_new_job
 from app.task_ledger import DAY, Task, advance, current, registration
 
 router = APIRouter(prefix='/api/v1/task-ledger', tags=['task-ledger'])
@@ -54,14 +55,20 @@ class Change(Observation):
 
 
 def _policy(settings, principal):
-    if not settings.shared_ledger or not settings.ledger_policy_file:
+    if not settings.shared_ledger:
         raise DomainError(403, '未开放此来源的账本访问')
     try:
-        policy = Policy.model_validate_json(settings.ledger_policy_file.read_bytes())
+        path = settings.ledger_policy_file
+        policy = Policy.model_validate_json(path.read_bytes()) if path else Policy()
     except (OSError, ValidationError):
         raise DomainError(503, '账本授权配置不可用') from None
     identity = 'master' if principal.master else principal.token_id
-    return policy, [g for g in policy.grants if g.principal == identity]
+    # Existing reporters keep their explicit grants. Opting into self-service only
+    # authorizes built-in candidate types, never a shop or a private custom template.
+    choices = {}
+    if all(principal.has(p) for p in ('ledger.candidate', 'group.read', 'candidate.read', 'ledger.read')):
+        choices = {k: v for k, v in CANDIDATE_TASKS.items() if k not in policy.templates}
+    return policy, [g for g in policy.grants if g.principal == identity], choices
 
 
 def visible(settings, principal):
@@ -69,19 +76,59 @@ def visible(settings, principal):
         return true()
     if not principal.has('ledger.read'):
         raise DomainError(403, '没有账本读取权限')
-    _, grants = _policy(settings, principal)
-    scope = or_(false(), *(and_(Task.kind == g.kind, Task.source_scope == g.source,
+    _, grants, choices = _policy(settings, principal)
+    dynamic = and_(Task.source_scope == SOURCE, Task.object_type == 'candidate', Task.shop_id == '',
+                   Task.kind.in_(list(choices))) if choices else false()
+    scope = or_(dynamic, *(and_(Task.kind == g.kind, Task.source_scope == g.source,
             Task.group_id.in_([str(i) for i in g.groups]), Task.shop_id.in_(g.shops or ('',))) for g in grants))
     return scope if principal.groups is None else and_(scope, Task.group_id.in_(principal.groups))
 
 
 def _authority(settings, principal, kind, source, gid, shop):
-    policy, grants = _policy(settings, principal)
+    policy, grants, choices = _policy(settings, principal)
+    if not accessible(principal, gid):
+        raise DomainError(403, '任务范围未授权')
     matches = [g for g in grants if (g.kind,g.source)==(kind,source) and UUID(gid) in g.groups
                and shop in (g.shops or ('',))]
-    if not policy.template(kind) or len(matches)!=1 or principal.groups is not None and gid not in principal.groups:
+    if source == SOURCE and not shop and kind in choices and len(matches) <= 1:
+        return choices[kind][1], matches[0].window if matches else None, True
+    if not policy.template(kind) or len(matches)!=1:
         raise DomainError(403, '任务范围未授权')
-    return policy.template(kind), matches[0].window
+    return policy.template(kind), matches[0].window, False
+
+
+@router.get('/options')
+def options(request: Request, response: Response, svc: Service, principal: Reporter):
+    """Resolve live groups and scopes together so clients never guess a group by name."""
+    policy, grants, choices = _policy(request.app.state.settings, principal)
+    if not principal.has('group.read'):
+        raise DomainError(403, '没有分组读取权限')
+    response.headers['Cache-Control'] = 'no-store'
+    rules = bindings(svc.session)
+    query = select(Group.id, Group.name, Group.ledger_rule).order_by(Group.name, Group.id)
+    if principal.groups is not None:
+        query = query.where(Group.id.in_(principal.groups))
+    groups = {gid: (name, rule) for gid, name, rule in svc.session.execute(query)}
+    types = []
+
+    def add(kind, source, label, template, ids, shops=()):
+        if ids:
+            types.append(dict(kind=kind, source=source, label=label, objectType=template.objectType,
+                              steps=template.steps, outcomes=template.outcomes, groupIds=ids, shopIds=shops))
+
+    for kind, (label, rule) in choices.items():
+        add(kind, SOURCE, label, rule, list(groups))
+    for grant in grants:
+        rule = policy.template(grant.kind)
+        if not rule or (grant.source == SOURCE and grant.kind in choices):
+            continue
+        ids = [str(g) for g in grant.groups if accessible(principal, str(g))
+               and (grant.source != SOURCE or str(g) in groups and groups[str(g)][1] == grant.kind)]
+        add(grant.kind, grant.source, rule.label or grant.kind, rule, ids, grant.shops)
+    allowed = {gid for item in types if item['source'] == SOURCE for gid in item['groupIds']}
+    return {'groups': [dict(groupId=gid, name=name, automaticRule=rules[gid].key
+                            if gid in rules and rules[gid].mode in ('entry','continue','review','terminal') else None)
+                       for gid, (name, _) in groups.items() if gid in allowed], 'taskTypes': types}
 
 
 def _receipt(session, body):
@@ -97,6 +144,8 @@ def _receipt(session, body):
 def _save(session, body, task, key, sha):
     # Retain only a compact ACK and hash. The existing sender leases pending rows only.
     reply = dict(taskId=task.id, sequence=task.sequence, state=task.state, step=task.step)
+    if task.origin != 'external':
+        reply['automatic'] = True
     now = int(time.time())
     session.add(ReportingOutbox(event_id=key, payload=reply, request_sha256=sha, state='recorded',
                                 ordering_key='ledger:'+task.id, state_sequence=task.sequence,
@@ -122,7 +171,7 @@ def _save(session, body, task, key, sha):
 def register(body: Register, request: Request, svc: Service, principal: Reporter):
     session = svc.session
     gid, shop = str(body.groupId), body.shopId or ''
-    rule, window = _authority(request.app.state.settings, principal, body.kind, body.source, gid, shop)
+    rule, window, self_service = _authority(request.app.state.settings, principal, body.kind, body.source, gid, shop)
     def observed(reply):
         request.state.log_context = dict(ledger_task_id=reply["taskId"], attempt_id=body.attemptId,
                                          shop_id=shop or None, group_id=gid)
@@ -135,10 +184,28 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     if body.goal not in rule.outcomes or not now - 90*DAY <= body.observedAt <= now + 60:
         raise DomainError(422, '任务目标或时间无效')
     if rule.objectType == 'candidate':
-        candidate = session.get(Candidate, body.objectId)
+        # Same lock order as a move or job creation. Do not trust cached group options.
+        candidate = svc.candidate(principal, body.objectId, lock=True)
         group = session.get(Group, gid)
-        if not candidate or candidate.group_id != gid or not group or group.ledger_rule != body.kind:
-            raise DomainError(409, '候选商品与登记组或规则不一致')
+        if candidate.group_id != gid or not group:
+            raise DomainError(409, '候选商品已不在该分组，请刷新')
+        if not self_service and group.ledger_rule != body.kind:
+            raise DomainError(409, '候选分组与指定模板不一致')
+        if body.kind == SOURCING:
+            # Never start a parallel sourcing round. A just-enabled group may not
+            # have been swept by the observer yet.
+            target = bindings(session).get(gid)
+            task = current(session, SOURCING, 'candidate', candidate.id)
+            if target and target.mode == 'entry' and (not task or task.origin == 'external'):
+                task = task_for_new_job(session, candidate, now)
+            if task and task.origin != 'external':
+                if not accessible(principal, task.group_id):
+                    raise DomainError(403, '原任务分组未授权')
+                if target and target.mode == 'entry' and (task.group_id != gid or task.left_at is not None):
+                    raise DomainError(409, '正在核对重新入组的任务，请稍后回读')
+                return observed(_save(session, body, task, key, sha))
+            if target and target.mode in ('entry', 'continue', 'review', 'terminal'):
+                raise DomainError(409, '此组由系统跟踪找货源，请回读原任务')
     if session.scalar(select(Task.id).where(Task.kind==body.kind, Task.source_scope==body.source,
             Task.object_type==rule.objectType, Task.object_id==body.objectId, Task.shop_id==shop,
             or_(Task.attempt_id==str(body.attemptId), Task.detail['initialAttempt'].as_string()==str(body.attemptId)))):
@@ -163,8 +230,8 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
 @router.post('/events')
 def change(body: Change, request: Request, svc: Service, principal: Reporter):
     session = svc.session
-    task = session.get(Task, str(body.taskId), with_for_update=True)
-    if not task or task.origin != 'external':
+    task = session.get(Task, str(body.taskId))
+    if not task:
         raise DomainError(404, '未找到外部登记任务')
     _authority(request.app.state.settings, principal, task.kind, task.source_scope, task.group_id, task.shop_id)
     request.state.log_context = dict(ledger_task_id=task.id, attempt_id=body.attemptId,
@@ -172,6 +239,20 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     key, sha, prior = _receipt(session, body)
     if prior:
         return prior
+    # Lock in business order for sourcing, including a missed move awaiting reconciliation.
+    if task.kind == SOURCING and task.origin == 'external':
+        candidate = svc.candidate(principal, task.object_id, lock=True)
+        if candidate.group_id in entries(session):
+            raise DomainError(409, '任务已由系统自动记账，请回读原任务')
+    task = session.get(Task, str(body.taskId), with_for_update=True, populate_existing=True)
+    if not task:
+        raise DomainError(404, '未找到外部登记任务')
+    if task.origin != 'external':
+        raise DomainError(409, '任务已由系统自动记账，请回读原任务')
+    if task.sequence >= body.sequence:
+        prior = _receipt(session, body)[2]
+        if prior:
+            return prior
     if task.closed_at is not None or task.sequence+1 != body.sequence:
         raise DomainError(409, '任务已结束或序号不连续，请回读')
     steps = task.detail['steps']

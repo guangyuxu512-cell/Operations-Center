@@ -26,6 +26,7 @@ PERMISSIONS = {
     "ai.group_status.write": "上报 AI 分组状态",
     "ledger.read": "查看授权任务账本",
     "ledger.report": "登记及上报授权任务",
+    "ledger.candidate": "在授权分组内自选候选任务类型",
     "group.create": "创建分组",
     "group.update": "修改分组",
     "group.delete": "删除空分组",
