@@ -20,6 +20,9 @@ class Task(Base):
         CheckConstraint("state in ('pending','running','retry','review','completed','failed')", name='ck_ops_task_state'),
         Index('uq_ops_task_open_scope', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
               unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
+        Index('ix_ops_task_created', 'created_at', 'id'),
+        Index('ix_ops_task_shop_time', 'shop_id', 'created_at', 'id',
+              sqlite_where=text("shop_id <> ''"), postgresql_where=text("shop_id <> ''")),
         Index('ix_ops_task_kind_state', 'kind', 'state', 'created_at', 'id'),
         Index('ix_ops_task_owner_state', 'owner_window', 'state', 'created_at', 'id'),
         Index('ix_ops_task_group', 'kind', 'group_id', 'state', 'finished_at'),
@@ -106,7 +109,7 @@ def advance(task, now, state, step, reason=None, *, evidence=None, retries=None,
             task.closed_at = now
     if retries is not None:
         task.retries = max(task.retries, retries)
-    trail = [e for e in task.detail.get('trail', []) if e['at'] > now - 90 * DAY]
+    trail = list(task.detail.get('trail', []))
     # Identical progress samples are acknowledged via the outbox, not appended as transitions.
     if not trail or changed:
         trail.append(dict(at=now, seq=task.sequence, state=state, step=step, reason=reason))
@@ -130,7 +133,3 @@ def expire(session, now, *, require_ack=False):
                         ReportingOutbox.state_sequence>1,
                         ReportingOutbox.ordering_key.in_(['ledger:'+i for i in ids])).execution_options(synchronize_session=False))
         session.execute(delete(Task).where(Task.id.in_(ids)).execution_options(synchronize_session=False))
-    stale = select(Task).where(Task.created_at <= now - 90 * DAY,
-        Task.detail['trail'][0]['at'].as_integer() <= now - 90 * DAY).limit(500).with_for_update(skip_locked=True)
-    for task in session.scalars(stale):
-        task.detail = {**task.detail, 'trail': [e for e in task.detail['trail'] if e['at'] > now - 90 * DAY]}

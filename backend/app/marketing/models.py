@@ -5,6 +5,9 @@ from sqlalchemy.orm import Mapped, mapped_column
 from app.selection.models import Base
 
 
+LEDGER_PENDING = "operation <> 'list' AND (ledger_state IS NULL OR ledger_state <> state)"
+
+
 class MarketingRun(Base):
     __tablename__ = 'ops_marketing_runs'
     __table_args__ = (
@@ -14,6 +17,8 @@ class MarketingRun(Base):
                         name='ck_ops_marketing_state'),
         CheckConstraint("operation NOT IN ('add', 'remove') OR activity_id IS NOT NULL",
                         name='ck_ops_marketing_activity'),
+        Index('ix_ops_marketing_ledger_pending', 'platform_shop_id', 'created_at', 'id',
+              postgresql_where=text(LEDGER_PENDING), sqlite_where=text(LEDGER_PENDING)),
         Index('ix_ops_marketing_shop_created', 'platform_shop_id', 'created_at'),
         Index('uq_ops_marketing_active_activity', 'platform_shop_id', 'activity_id', unique=True,
               sqlite_where=text("operation IN ('add', 'remove') AND state IN ('queued', 'running', 'unknown')"),
@@ -32,6 +37,7 @@ class MarketingRun(Base):
     activity_id: Mapped[str | None] = mapped_column(String(64))
     request: Mapped[dict] = mapped_column(JSON, nullable=False)
     state: Mapped[str] = mapped_column(String(16), nullable=False)
+    ledger_state: Mapped[str | None] = mapped_column(String(16), deferred=True)
     result: Mapped[dict | None] = mapped_column(JSON)
     error_code: Mapped[str | None] = mapped_column(String(64))
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)

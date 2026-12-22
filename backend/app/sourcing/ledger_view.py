@@ -1,13 +1,12 @@
 """Scoped projections. Business counters still come from their original reports."""
 import logging
-import time
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import and_, case, func, or_, select
+from sqlalchemy import and_, case, func, or_, select, text
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.security.access import require_api_access
@@ -89,6 +88,9 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
     from app.ledger_api import visible
     query = select(Task, Group.name).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
         principal.has('group.read'))).where(visible(request.app.state.settings, principal))
+    if shopId:
+        # Also bind the predicate when PostgreSQL reuses a generic prepared plan.
+        query = query.where(text("ops_task_ledger.shop_id <> ''"))
     if openOnly:
         query = query.where(Task.closed_at.is_(None))
     if window is not None:
@@ -106,5 +108,5 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
              groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
-             history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 90 * 86400])
+             history=t.detail.get('trail', []))
         for t, name in rows[:limit]]}

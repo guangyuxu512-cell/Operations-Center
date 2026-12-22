@@ -41,7 +41,9 @@ def process_writeback(session, run_id):
     run.writeback_state = 'running'
     items = session.scalars(select(SelectionItem).where(SelectionItem.run_id == run_id)
                             .order_by(SelectionItem.product_id)).all()
+    from app.sourcing.ledger_logs import link_selection, selection_executions
     contexts = contexts_for_items(session, items, source='selected')
+    executions = selection_executions(session, run.id, items)
     existing = {r.product_id:r for r in session.scalars(select(SelectionWriteback).where(
         SelectionWriteback.run_id == run_id)).all()}
     target = session.get(Group, run.target_group_id) if run.target_group_id else None
@@ -74,8 +76,8 @@ def process_writeback(session, run_id):
                     item_result(session, candidate, 'candidate.created', 'candidate:'+candidate.id,
                                 detail={'selectionRunId':run.id})
                     from app.sourcing.ledger import observe
-                    from app.sourcing.ledger_logs import link_selection
-                    link_selection(session, candidate, observe(session, candidate), run.id)
+                    link_selection(session, candidate, observe(session, candidate), run.id,
+                                   executions.get(item.rank_dispatch_id))
                     outcome = 'written'
         except IntegrityError:
             # A manual candidate insert does not use the advisory lock. Confirm

@@ -266,6 +266,8 @@ def tick(database, settings, now, since, reconcile_due, initial=False):
 
 
 async def run_forever(app):
+    from app.marketing.ledger import reconcile as observe_marketing
+    cursors = {}
     db, settings = app.state.database, app.state.settings
     last_check = 0
     while True:
@@ -282,4 +284,8 @@ async def run_forever(app):
                 continue
         except Exception as exc:
             log.warning('Ledger reconciliation deferred (%s)', type(exc).__name__)
+        try:
+            await asyncio.to_thread(observe_marketing, db, settings, cursors)
+        except Exception as exc:
+            log.warning('Marketing ledger unavailable (%s)', type(exc).__name__)
         await asyncio.sleep(INTERVAL)

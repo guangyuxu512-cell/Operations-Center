@@ -264,3 +264,37 @@ def test_selection_writeback_links_only_goods_really_added(state):
         assert len(expected) == 2
     actual = [(d['ledger_task_id'],d['object_id']) for _,_,d in agent.rows if d['task_id']==run_id]
     assert sorted(actual) == sorted(expected.items())
+
+
+
+def test_selection_uses_only_each_items_actual_page(state):
+    from app.selection.models import SelectionDispatch, SelectionItem
+    from app.rpa_queue.service import enqueue
+    db, _, shop, run_id = state
+    db.sessions.configure(info={'sourcing_ledger_groups': (READY_GROUP_ID,)})
+    agent = Recorder()
+    install(db.sessions, agent)
+    with db.sessions.begin() as session:
+        run = session.get(SelectionRun,run_id)
+        run.state, run.writeback_state, run.target_group_id = 'succeeded', 'pending', READY_GROUP_ID
+        _rank_rows(session,run_id,['1001','1002','1003'])
+        session.flush()
+        pages = {}
+        for pid in ['1001','1002']:
+            record = session.scalar(select(SelectionItem).where(SelectionItem.product_id==pid))
+            dispatch = str(uuid4())
+            job=enqueue(session, kind='selection', dispatch_id=dispatch, device_id=shop.device_id,
+                        local_shop_id=shop.local_shop_id,platform_shop_id=shop.platform_shop_id,
+                        request={'operation':'rank'})
+            session.add(SelectionDispatch(id=dispatch,run_id=run_id,device_id=shop.device_id,
+                local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='rank',
+                request={}, state='processed', center_task_id=job.id, execution_owner='direct',
+                created_at=1,updated_at=1))
+            record.rank_dispatch_id = dispatch
+            pages[pid] = job.id
+    with db.sessions() as session:
+        assert process_writeback(session,run_id)
+        candidates={i.id:i.product_id for i in session.scalars(select(Candidate))}
+    linked = {candidates[d['object_id']]:d['task_id'] for _,name,d in agent.rows
+              if d['area']=='selection' and name=='ledger.observe'}
+    assert linked == pages

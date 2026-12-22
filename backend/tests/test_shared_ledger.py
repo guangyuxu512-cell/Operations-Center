@@ -212,6 +212,9 @@ def exercise(engine,cfg):
                 VALUES (:id,:event,'sourcing',13,'candidate',:obj,:g,'baseline','pending','intake',1,0,1,'{}')"""),
                 dict(id=str(uuid4()),event=str(uuid4()),obj=active,g=SOURCE_GROUP_ID))
         if engine.dialect.name=='postgresql':
+            assert db.scalar(text("SELECT indisvalid AND indisready FROM pg_index "
+                                  "WHERE indexrelid='ix_ops_reporting_activity'::regclass "
+                                  "AND indrelid='ops_reporting_outbox'::regclass AND indpred IS NOT NULL"))
             db.execute(text('ANALYZE ops_task_ledger'))
             for sql, idx in [
                 ("kind='sourcing' AND source_scope='operations' AND object_type='candidate' AND object_id=:obj AND shop_id='' AND closed_at IS NULL",'uq_ops_task_open_scope'),

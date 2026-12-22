@@ -210,6 +210,7 @@ class SelectionItem(Base):
     run_id: Mapped[str] = mapped_column(String(36), ForeignKey("ops_selection_runs.id", ondelete="RESTRICT"), nullable=False, index=True)
     product_id: Mapped[str] = mapped_column(String(32), nullable=False)
     rank: Mapped[int | None] = mapped_column(Integer)
+    rank_dispatch_id: Mapped[str | None] = mapped_column(String(36))
     rank_data: Mapped[dict] = mapped_column(JSON, nullable=False)
     category_path: Mapped[list[str] | None] = mapped_column(JSON)
     basic_data: Mapped[dict | None] = mapped_column(JSON)
