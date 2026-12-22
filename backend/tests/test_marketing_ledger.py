@@ -74,7 +74,9 @@ def test_original_api_receipt_restart_loss_and_no_manual_duplicates(context, tmp
     poll()
     with db.sessions() as session:
         rows = session.scalars(select(Task)).all()
-        assert len(rows) == 2 and len(logs) == 4
+        assert len(rows) == 2 and len(logs) == 6
+        assert {m['ledger_task_id'] for _, action, m in logs if action == 'task.change'
+                and m['area'] == 'ledger' and m['operation'] == 'ledger.observe'} == {t.id for t in rows}
         assert all(t.id == old[t.object_id] and t.state == 'completed' and t.closed_at for t in rows)
         assert {t.object_id:t.result_type for t in rows} == {'10000001':'executed','10000002':'reused'}
     assert client.post('/api/v1/task-ledger/register', headers=admin, json=dict(

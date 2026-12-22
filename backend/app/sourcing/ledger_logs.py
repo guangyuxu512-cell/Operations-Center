@@ -90,8 +90,14 @@ def install(sessions, agent):
     @event.listens_for(sessions, 'after_flush')
     def collect(session, _):
         for task in session.new.union(session.dirty):
-            if (not isinstance(task, Task) or task.kind != SOURCING or task.source_scope != SOURCE
-                    or task.origin == 'external'):
+            if not isinstance(task, Task):
+                continue
+            # Only this committed task.change/ledger/ledger.observe releases log retention.
+            if (task.closed_at is not None and task.state in ('completed', 'failed')
+                    and inspect(task).attrs.closed_at.history.has_changes()):
+                _stage(session, task.id, task.object_id, task.group_id, 'task.change',
+                       area='ledger', object_type=task.object_type, operation='ledger.observe')
+            if task.kind != SOURCING or task.source_scope != SOURCE or task.origin == 'external':
                 continue
             if task in session.new:
                 if task.origin != 'baseline':

@@ -11,7 +11,7 @@ from sqlalchemy import select, text
 from app.selection.models import Candidate, CapturedProduct, NativeCollectionJob, READY_GROUP_ID, SOURCE_GROUP_ID
 from app.sourcing.ledger import tick, observe
 from app.sourcing.models import SourcingJob
-from app.task_ledger import DAY, Task, expire
+from app.task_ledger import DAY, Task, advance, expire
 from test_sourcing import candidate, setup_app
 from test_sourcing_postgres import sourcing_database_url
 
@@ -68,6 +68,19 @@ def test_moves_same_second_rollback_and_permissions(tmp_path):
         with app.state.database.sessions.begin() as db:
             expire(db, int(time.time()) + 92*DAY)
         assert {r['state'] for r in items()} == {'pending', 'review'}
+        # The transition history, including a previous review, must survive every read and write.
+        cutoff = int(time.time()) - 100 * DAY
+        with app.state.database.sessions.begin() as db:
+            for task in db.scalars(select(Task)):
+                task.created_at = cutoff
+                task.detail = {**task.detail, 'trail': [dict(at=cutoff, seq=1, state='pending',
+                    step=task.step, reason=None)]}
+            db.flush()
+            expire(db, int(time.time()))
+            for task in db.scalars(select(Task)):
+                advance(task, int(time.time()) + 1, task.state, task.step, task.reason, force=True)
+        assert len(items()) == 2
+        assert all(r['history'][0]['at'] == cutoff for r in items())
 
 
 def test_off_by_default_baseline_outages_and_recovery(tmp_path):

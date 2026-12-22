@@ -1,6 +1,5 @@
 """Scoped projections. Business counters still come from their original reports."""
 import logging
-import time
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -109,5 +108,5 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
              groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
-             history=[e for e in t.detail.get('trail', []) if e['at'] > time.time() - 90 * 86400])
+             history=t.detail.get('trail', []))
         for t, name in rows[:limit]]}

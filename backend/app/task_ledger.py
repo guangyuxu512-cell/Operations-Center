@@ -109,7 +109,7 @@ def advance(task, now, state, step, reason=None, *, evidence=None, retries=None,
             task.closed_at = now
     if retries is not None:
         task.retries = max(task.retries, retries)
-    trail = [e for e in task.detail.get('trail', []) if e['at'] > now - 90 * DAY]
+    trail = list(task.detail.get('trail', []))
     # Identical progress samples are acknowledged via the outbox, not appended as transitions.
     if not trail or changed:
         trail.append(dict(at=now, seq=task.sequence, state=state, step=step, reason=reason))
@@ -133,7 +133,3 @@ def expire(session, now, *, require_ack=False):
                         ReportingOutbox.state_sequence>1,
                         ReportingOutbox.ordering_key.in_(['ledger:'+i for i in ids])).execution_options(synchronize_session=False))
         session.execute(delete(Task).where(Task.id.in_(ids)).execution_options(synchronize_session=False))
-    stale = select(Task).where(Task.created_at <= now - 90 * DAY,
-        Task.detail['trail'][0]['at'].as_integer() <= now - 90 * DAY).limit(500).with_for_update(skip_locked=True)
-    for task in session.scalars(stale):
-        task.detail = {**task.detail, 'trail': [e for e in task.detail['trail'] if e['at'] > now - 90 * DAY]}
