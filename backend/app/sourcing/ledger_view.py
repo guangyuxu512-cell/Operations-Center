@@ -99,6 +99,7 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
     return {'hasMore': len(rows) > limit, 'items': [
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
+             **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
              groupId=t.group_id, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
