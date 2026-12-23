@@ -48,7 +48,7 @@ def attach_summary(session, progress, checked_at, now):
         func.sum(case((stalled, 1), else_=0)),
         func.sum(case((Task.retries > 0, 1), else_=0))
     ).where(*SCOPE, Task.group_id.in_(groups),
-            or_(Task.state != 'completed', Task.finished_at >= midnight)
+            or_(Task.state.not_in(('completed', 'failed')), Task.finished_at >= midnight)
     ).group_by(Task.group_id, Task.state, Task.reason, Task.step)
     try:
         with session.begin_nested():
@@ -58,7 +58,7 @@ def attach_summary(session, progress, checked_at, now):
         return attach_summary(session, progress, None, now)
     for group in groups:
         data = dict(window=groups[group].window, available=True, checkedAt=checked_at, lastProgressAt=None,
-                    pending=0, running=0, retry=0, review=0, completed=0, rejected=0,
+                    pending=0, running=0, retry=0, review=0, completed=0, failed=0, rejected=0,
                     baseline=0, enteredToday=0, retried=0, reasons={}, steps={})
         for gid, state, reason, step, count, last, baseline, entered, slow, retries in rows:
             if gid != group:
@@ -71,7 +71,7 @@ def attach_summary(session, progress, checked_at, now):
                 data['lastProgressAt'] = max(last, data['lastProgressAt'] or 0)
             if step == 'rejected':
                 data['rejected'] += count
-            if state != 'completed':
+            if state not in ('completed', 'failed'):
                 data['steps'][step] = data['steps'].get(step, 0) + count
             if reason:
                 data['reasons'][reason] = data['reasons'].get(reason, 0) + count
@@ -151,6 +151,7 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
                 if k in t.detail},
              **(dict(steps=t.detail['steps'], goal=t.detail.get('goal')) if 'completion' in t.detail else {}),
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
+             **({'errorCode': t.detail['evidence']['errorCode']} if t.detail.get('evidence', {}).get('errorCode') else {}),
              **promotions.fields(t.detail),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
              groupId=t.group_id or None, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,

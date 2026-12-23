@@ -190,8 +190,13 @@ def reconcile(session, rules, now, baseline):
         else:
             _transition(task, now, rules.get(gid), changed=changed)
     session.flush()
+    # A closed price attempt does not become a new intake on every tick.
+    prior = aliased(Task)
+    failed_here = select(prior.id).where(prior.kind == KIND, prior.source_scope == SOURCE,
+        prior.object_type == 'candidate', prior.object_id == Candidate.id, prior.shop_id == '',
+        prior.group_id == Candidate.group_id, prior.state == 'failed', prior.step == 'price').exists()
     missing = session.execute(select(Candidate.id, Candidate.group_id, Task.id).outerjoin(Task, member)
-        .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id)),
+        .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id), ~failed_here),
             and_(Task.origin == 'external', Task.batch_id.is_(None))))
         .limit(500).with_for_update(of=Candidate, skip_locked=True)).all()
     for cid, gid, existing in missing:
