@@ -65,6 +65,9 @@ class Template(Strict):
     steps: tuple[str, ...] = Field(min_length=1)
     outcomes: tuple[str, ...] = Field(min_length=1)
 
+    def snapshot(self):
+        return {'steps': list(self.steps)}
+
     @model_validator(mode='after')
     def valid(self):
         if any(not re.fullmatch('[a-z][a-z_]{0,30}', key) for key in (*self.steps, *self.outcomes)):
@@ -100,6 +103,8 @@ class Grant(Strict):
     groups: tuple[UUID, ...] = Field(min_length=1)
     shops: tuple[Annotated[str, Field(pattern=r"^[1-9][0-9]{0,31}$")], ...] = ()
     window: int | None = Field(default=None, ge=1, le=2147483647)
+    windowId: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
+    partnerId: UUID | None = None
 
 
 PROMOTION_SOURCE = 'douyin-marketing'
@@ -125,6 +130,8 @@ class Policy(Strict):
         if len({s.shopId for s in self.marketing}) != len(self.marketing):
             raise ValueError('duplicate marketing scope')
         for grant in self.grants:
+            if grant.windowId and grant.kind != 'listing':
+                raise ValueError('only listing has a worker window')
             if grant.kind == SOURCING and grant.source == SOURCE and not grant.shops:
                 # Sourcing belongs to the internal observer. Other actors may only read it.
                 continue
@@ -140,6 +147,22 @@ class Policy(Strict):
 
     def template(self, kind):
         return TEMPLATES.get(kind) or self.templates.get(kind)
+
+
+def load_policy(settings):
+    path = settings.ledger_policy_file
+    return Policy.model_validate_json(path.read_bytes()) if path else Policy()
+
+
+def promotion_shops(policy, principal):
+    """A grant never gives marketing permissions. Parent scopes can only narrow a child's."""
+    def allowed(identity):
+        return {shop for g in policy.grants if g.principal == identity and g.kind == 'promotion'
+                and g.source == PROMOTION_SOURCE for shop in g.shops}
+    shops = allowed(principal.token_id)
+    for parent in principal.ancestors:
+        shops.intersection_update(allowed(parent))
+    return shops
 
 
 def group_rules(session):

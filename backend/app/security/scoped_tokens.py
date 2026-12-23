@@ -27,6 +27,7 @@ PERMISSIONS = {
     "ledger.read": "查看授权任务账本",
     "ledger.report": "登记及上报授权任务",
     "ledger.candidate": "在授权分组内自选候选任务类型",
+    "ledger.types": "创建及维护自己的候选任务类型",
     "group.create": "创建分组",
     "group.update": "修改分组",
     "group.delete": "删除空分组",
@@ -95,6 +96,7 @@ class Principal:
     groups: frozenset[str] | None = None
     expires_at: int | None = None
     master: bool = False
+    ancestors: frozenset[str] = frozenset()
 
     def has(self, permission: str) -> bool:
         return self.master or permission in self.permissions
@@ -222,7 +224,8 @@ class TokenStore:
             if row["expires_at"] is not None:
                 expiry = row["expires_at"] if expiry is None else min(expiry, row["expires_at"])
             current = row["parent_id"]
-        return Principal(token_id, frozenset(effective or ()), groups, expiry)
+        return Principal(token_id, frozenset(effective or ()), groups, expiry,
+                         ancestors=frozenset(visited - {token_id}))
 
     @staticmethod
     def _actor(db, actor: Principal, permission: str) -> Principal:

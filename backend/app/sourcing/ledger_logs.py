@@ -103,17 +103,23 @@ def install(sessions, agent):
     @event.listens_for(sessions, 'after_flush')
     def collect(session, _):
         for task in session.new.union(session.dirty):
-            if (not isinstance(task, Task) or task.kind != SOURCING or task.source_scope != SOURCE
-                    or task.object_type != 'candidate' or (task.origin == 'external' and not task.batch_id)):
+            if not isinstance(task, Task) or task.source_scope != SOURCE or task.object_type != 'candidate':
                 continue
+            # Custom work uses the same committed-task log path. Never send user-defined text.
+            if task.origin == 'external':
+                if not task.batch_id and 'completion' not in task.detail:
+                    continue
+            elif task.kind != SOURCING:
+                continue
+            area = 'sourcing' if task.kind == SOURCING else 'products'
             if task in session.new:
                 if task.origin != 'baseline':
-                    _stage(session, task.id, task.object_id, task.group_id, 'ledger.register')
+                    _stage(session, task.id, task.object_id, task.group_id, 'ledger.register', area=area)
                 continue
             attrs = inspect(task).attrs
             # Renewing a lease, pruning history or acknowledging a daily report is not progress.
             if any(attrs[key].history.has_changes() for key in ('state', 'step', 'reason', 'retries', 'closed_at')):
-                _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe')
+                _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', area=area)
 
     @event.listens_for(sessions, 'after_commit')
     def publish(session):

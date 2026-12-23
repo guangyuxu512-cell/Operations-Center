@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.ledger_rules import load_policy, promotion_shops
 from app.marketing.models import MarketingRun
 from app.marketing.schemas import ReconcileInput, RunInput
 from app.rpa_queue.service import enqueue
@@ -47,9 +48,25 @@ def _gift_create_available(shop):
     return _gift_available(shop) and _supported_worker(shop.skill_version, (3, 1, 0))
 
 
-def _unscoped(principal: Principal):
+def _shops(request, principal: Principal):
     if principal.groups is not None:
         raise DomainError(403, '限定候选分组的 Token 不能访问店铺营销')
+    settings = request.app.state.settings
+    if principal.master or not settings.marketing_shop_scope:
+        return None
+    try:
+        allowed = promotion_shops(load_policy(settings), principal)
+    except (OSError, ValueError):
+        raise DomainError(503, '营销店铺授权暂不可用') from None
+    if not allowed:
+        raise DomainError(403, '未授权营销店铺')
+    return allowed
+
+
+def _run_access(request, principal, shop):
+    allowed = _shops(request, principal)
+    if allowed is not None and shop not in allowed:
+        raise DomainError(403, '未授权此店铺')
 
 
 def _view(run: MarketingRun):
@@ -73,7 +90,7 @@ def _existing(session: Session, body: RunInput):
 
 @router.get('/shops')
 async def shops(request: Request, principal: Reader):
-    _unscoped(principal)
+    allowed = _shops(request, principal)
     settings = request.app.state.settings
     if not settings.center_origin or not settings.center_token:
         raise DomainError(503, '中控连接尚未配置')
@@ -88,12 +105,13 @@ async def shops(request: Request, principal: Reader):
                        'newcomerGiftAvailable': row.available and _gift_available(row),
                        'newcomerGiftCreateAvailable': row.available and _gift_create_available(row),
                        'singleDiscountAvailable': row.available and _single_available(row)}
-                      for row in rows if row.executor_kind == 'workstation']}
+                      for row in rows if row.executor_kind == 'workstation'
+                      and (allowed is None or row.platform_shop_id in allowed)]}
 
 
 @router.post('/runs', status_code=202)
 async def create_run(body: RunInput, request: Request, session: Database, principal: Writer):
-    _unscoped(principal)
+    _run_access(request, principal, body.platform_shop_id)
     previous = _existing(session, body)
     if previous is not None:
         return _view(previous)
@@ -171,6 +189,8 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
                        product_ids=body.product_ids)
     else:
         payload.update(page=body.page, page_size=body.page_size)
+    # The shop mapping above is a remote call. Re-read the grant before local enqueue.
+    _run_access(request, principal, run.platform_shop_id)
     session.add(run)
     try:
         session.flush()
@@ -187,21 +207,21 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
 
 
 @router.get('/runs/{run_id}')
-def get_run(run_id: UUID, session: Database, principal: Reader):
-    _unscoped(principal)
+def get_run(run_id: UUID, request: Request, session: Database, principal: Reader):
     run = session.get(MarketingRun, str(run_id))
     if run is None:
         raise DomainError(404, '营销任务不存在')
+    _run_access(request, principal, run.platform_shop_id)
     return _view(run)
 
 
 @router.post('/runs/{run_id}/acknowledge')
-def acknowledge(run_id: UUID, body: ReconcileInput, session: Database, principal: Reconciler):
+def acknowledge(run_id: UUID, body: ReconcileInput, request: Request, session: Database, principal: Reconciler):
     """Record an explicit review without asserting that an unknown write succeeded."""
-    _unscoped(principal)
     run = session.scalar(select(MarketingRun).where(MarketingRun.id == str(run_id)).with_for_update())
     if run is None:
         raise DomainError(404, '营销任务不存在')
+    _run_access(request, principal, run.platform_shop_id)
     if run.operation not in ('add', 'create', 'remove') or run.state != 'unknown':
         raise DomainError(409, '该任务无需人工核对')
     now = int(time.time())

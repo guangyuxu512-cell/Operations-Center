@@ -56,7 +56,7 @@ def create(session, body, rule, window, key, now):
     outcomes = list(rule.outcomes)
     if body.kind == SOURCING and 'rejected' in outcomes and 'no_source' not in outcomes:
         outcomes.append('no_source')  # A specific business decision, not a technical failure.
-    parent.detail = dict(size=len(ids), steps=list(rule.steps), outcomes=outcomes)
+    parent.detail = dict(size=len(ids), outcomes=outcomes, **rule.snapshot())
     session.add(parent)
     for cid in ids:
         child = existing.get(cid)
@@ -76,7 +76,7 @@ def create(session, body, rule, window, key, now):
                 raise DomainError(409, '清单与已有批次、规则或执行冲突，整批未创建')
             child.origin, child.step = 'external', rule.steps[0]
         child.batch_id = parent.id
-        child.detail = {**child.detail, 'steps': list(rule.steps)}
+        child.detail = {**child.detail, **rule.snapshot()}
     session.flush()
     saved = session.scalars(select(Task.object_id).where(Task.batch_id == parent.id)).all()
     if sorted(saved) != sorted(ids):
@@ -102,7 +102,8 @@ def summary(session, parent):
     return dict(taskId=parent.id, kind=parent.kind, groupId=parent.group_id, total=total,
                 ruleVersion=parent.rule_version, steps=parent.detail['steps'],
                 allowedOutcomes=parent.detail['outcomes'], states=states, outcomes=outcomes,
-                finished=finished, remaining=total-finished, progressPercent=finished*100//total, state=phase)
+                finished=finished, remaining=total-finished, progressPercent=finished*100//total, state=phase,
+                **{k: parent.detail[k] for k in ('typeName', 'completion') if k in parent.detail})
 
 
 def finish(session, task, now):
