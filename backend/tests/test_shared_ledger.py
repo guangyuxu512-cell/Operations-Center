@@ -184,6 +184,66 @@ def test_repair_missed_custom_rejection_after_exit(tmp_path, rule, step, stale):
             assert rollup(session, now+DAY+620) == 0
 
 
+def check_postgres_counts(engine):
+    """Use two independent writers and compare the endpoint to the original rows."""
+    from types import SimpleNamespace
+    from sqlalchemy.orm import Session
+    from app.ledger_api import summary
+
+    def task(**changes):
+        obj = str(uuid4())
+        values = dict(id=obj, event_id=str(uuid4()), kind='listing', source_scope='library',
+                      object_type='product', object_id=obj, group_id=SOURCE_GROUP_ID,
+                      shop_id='101', origin='listing', state='completed', step='verify',
+                      created_at=1, closed_at=2)
+        return Task(**(values | changes))
+
+    def check(session, *, enabled=True):
+        session.flush()
+        request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(
+            settings=SimpleNamespace(ledger_batches=enabled))))
+        rows = summary(request, SimpleNamespace(session=session), SimpleNamespace(master=True),
+                       kind='listing', shopId='101')['items']
+        expected = session.execute(text("""
+            SELECT CASE WHEN :enabled AND state='running' AND lease_until=1 THEN 'pending'
+                        ELSE state END, step, result_type, reason, count(*)
+            FROM ops_task_ledger
+            WHERE object_type <> 'batch' AND kind='listing' AND shop_id='101'
+            GROUP BY 1, 2, 3, 4
+        """), {'enabled':enabled}).all()
+        actual = [(r['state'],r['step'],r['resultType'],r['reason'],r['count']) for r in rows]
+        assert len(actual) == len(expected) and set(actual) == set(expected)
+
+    with Session(engine) as a, Session(engine) as b:
+        first = task()
+        a.add(first)
+        a.commit()
+        first.state = 'failed'
+        first.reason = 'platform'
+        a.flush()
+        # B must not block behind A's uncommitted update to the same subtotal.
+        b.execute(text("SET LOCAL lock_timeout='350ms'"))
+        second = task()
+        b.add(second)
+        b.commit()
+        check(b)
+        a.rollback()
+        check(a)
+        a.add_all([task(state='running', lease_until=1, closed_at=None), task(object_type='batch'),
+                   task(shop_id='102'), task(state='review', closed_at=None)])
+        first.state = 'failed'
+        first.reason = 'platform'
+        check(a)
+        check(a, enabled=False)
+        first.shop_id = '103'
+        check(a)
+        a.rollback()
+        a.delete(first)
+        a.delete(a.get(Task, second.id))
+        check(a)
+        a.commit()
+
+
 def exercise(engine,cfg):
     command.upgrade(cfg,'0038_task_ledger')
     n=4812
@@ -198,7 +258,14 @@ def exercise(engine,cfg):
         original=db.execute(text('SELECT id,event_id,state,step,object_id FROM ops_task_ledger ORDER BY id')).all()
     command.upgrade(cfg,'0040_task_indexes')
     command.upgrade(cfg,'head')
+    if engine.dialect.name == 'postgresql':
+        with engine.connect() as db:
+            assert db.scalar(text('SELECT sum(total) FROM ops_ledger_counts')) == 44
+        check_postgres_counts(engine)
     command.downgrade(cfg,'0048_listing_trace')
+    if engine.dialect.name == 'postgresql':
+        with engine.connect() as db:
+            assert db.scalar(text("SELECT to_regclass('ops_ledger_counts')")) is None
     command.upgrade(cfg,'head')
     command.upgrade(cfg,'head')
     with engine.begin() as db:

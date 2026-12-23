@@ -5,7 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Request, Response
 from pydantic import Field, ValidationError
-from sqlalchemy import and_, false, func, or_, select, true
+from sqlalchemy import and_, column, false, func, literal_column, or_, select, table, text, true
 from sqlalchemy.exc import IntegrityError
 
 from app import ledger_actions as actions
@@ -607,10 +607,34 @@ def summary(request: Request, svc: Service, principal: Reader, kind: str | None 
             groupId: UUID | None = None, shopId: str | None = None, window: int | None = None):
     state = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
     dims = (Task.kind, state, Task.step, Task.result_type, Task.reason)
-    query = select(*dims, func.count()).where(Task.object_type != 'batch', visible(request.app.state.settings, principal))
+    # Keep the partial index usable even for PostgreSQL generic plans.
+    query = select(*dims, func.count()).where(Task.object_type != literal_column("'batch'"),
+                                               visible(request.app.state.settings, principal))
     for col, val in ((Task.kind, kind),(Task.group_id,str(groupId) if groupId else None),
                      (Task.shop_id,shopId),(Task.owner_window,window)):
         if val is not None:
             query = query.where(col==val)
-    return {'items':[dict(kind=k,state=s,step=p,resultType=r,reason=e,count=n)
-                     for k,s,p,r,e,n in svc.session.execute(query.group_by(*dims))]}
+    session = svc.session
+    # Group and window restrictions still require the original, per-task
+    # permission checks. Use the read model only for unrestricted totals.
+    totals = (principal.master and groupId is None and window is None
+              and session.get_bind().dialect.name == 'postgresql'
+              and session.scalar(text("SELECT to_regclass('ops_ledger_counts')")))
+    if totals:
+        # A task can change state or reach its lease deadline between calls.
+        # Read the settled and live parts in the same statement and snapshot.
+        live = query.where(or_(Task.closed_at.is_(None), Task.state == literal_column("'running'")))
+        counts = table('ops_ledger_counts', *(column(c) for c in
+                       ('kind', 'state', 'step', 'result_type', 'reason', 'shop_id', 'total')))
+        fields = counts.c
+        closed = select(fields.kind, fields.state, fields.step, fields.result_type, fields.reason, fields.total)
+        if shopId is not None:
+            closed = closed.where(fields.shop_id == shopId)
+        if kind is not None:
+            closed = closed.where(fields.kind == kind)
+        parts = live.group_by(*dims).union_all(closed).subquery()
+        k, state, step, result, reason, n = parts.c
+        dims = (k, state, step, result, reason)
+        query = select(*dims, func.sum(n)).having(func.sum(n) > 0)
+    return {'items': [dict(kind=k, state=s, step=p, resultType=r, reason=e, count=int(n))
+                      for k, s, p, r, e, n in session.execute(query.group_by(*dims))]}

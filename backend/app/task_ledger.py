@@ -3,7 +3,7 @@ import logging
 from contextlib import contextmanager
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import JSON, CheckConstraint, Index, Integer, String, and_, case, delete, func, select, text
+from sqlalchemy import JSON, CheckConstraint, Index, Integer, String, and_, case, delete, func, literal_column, select, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, aliased, mapped_column
 
@@ -43,6 +43,14 @@ class Task(Base):
               postgresql_where=text("kind='listing' AND detail ->> 'platformShopId' IS NOT NULL")),
         Index('uq_ops_task_batch_object', 'batch_id', 'object_id', unique=True,
               sqlite_where=text('batch_id IS NOT NULL'), postgresql_where=text('batch_id IS NOT NULL')),
+        Index('ix_ops_task_live_summary', 'kind', 'state', 'step', 'result_type', 'reason', 'lease_until', 'shop_id',
+              sqlite_where=text("object_type <> 'batch' AND (closed_at IS NULL OR state='running')"),
+              postgresql_where=text("object_type <> 'batch' AND (closed_at IS NULL OR state='running')")),
+        Index('ix_ops_task_summary', 'kind', 'source_scope', 'shop_id', 'state', 'step', 'result_type', 'reason', 'lease_until',
+              sqlite_where=text("object_type <> 'batch'"), postgresql_where=text("object_type <> 'batch'")),
+        Index('ix_ops_task_retire_parent', 'closed_at', 'id',
+              sqlite_where=text("origin='batch' AND batch_id IS NULL AND summary_event_id IS NULL AND closed_at IS NOT NULL"),
+              postgresql_where=text("origin='batch' AND batch_id IS NULL AND summary_event_id IS NULL AND closed_at IS NOT NULL")),
         Index('ix_ops_task_retire', 'closed_at', 'id',
               sqlite_where=text('batch_id IS NULL AND closed_at IS NOT NULL'),
               postgresql_where=text('batch_id IS NULL AND closed_at IS NOT NULL')),
@@ -167,7 +175,8 @@ def expire(session, now, *, require_ack=False):
     # Missing receipts retain only their own batch, never block later batches.
     parent = aliased(Task)
     received = select(func.count()).where(Task.batch_id == parent.id, *settled, acknowledged).correlate(parent)
-    group = session.scalar(select(parent).where(parent.batch_id.is_(None), parent.origin == 'batch',
+    # The constant keeps the partial-index predicate visible in prepared plans.
+    group = session.scalar(select(parent).where(parent.batch_id.is_(None), parent.origin == literal_column("'batch'"),
         parent.summary_event_id.is_(None), parent.closed_at < now - 90 * DAY,
         received.scalar_subquery() == parent.detail['size'].as_integer())
         .order_by(parent.closed_at, parent.id).limit(1).with_for_update(skip_locked=True))
