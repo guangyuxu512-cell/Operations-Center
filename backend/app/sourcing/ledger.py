@@ -6,6 +6,7 @@ import time
 from uuid import uuid4
 
 from sqlalchemy import and_, func, or_, select, text
+from sqlalchemy.orm import aliased
 
 from app.ledger_rules import SOURCE, SOURCING as KIND, bindings
 from app.selection.models import Candidate, CandidateTerminal, CapturedProduct
@@ -17,6 +18,13 @@ IDENTITY = (Task.kind == KIND, Task.object_type == 'candidate', Task.source_scop
 SCOPE = (*IDENTITY, Task.origin != 'external')
 INTERVAL = 10
 log = logging.getLogger(__name__)
+
+
+def _batched(candidate_id):
+    prior = aliased(Task)
+    return select(prior.id).where(prior.kind == KIND, prior.source_scope == SOURCE,
+        prior.object_type == 'candidate', prior.shop_id == '', prior.object_id == candidate_id,
+        prior.batch_id.is_not(None)).exists()
 
 
 def _new(candidate_id, group, rule, origin, now):
@@ -49,10 +57,11 @@ def task_for_new_job(session, candidate, now, *, original_group=None):
         if task.state in ('completed', 'failed'):
             return
         if task.origin == 'external':
-            if entry:
+            if entry and not task.batch_id:
                 _adopt(task, group, target, now)
             else:
                 task.origin = 'execution'
+                task.lease_until = None
         return task
     if target and target.mode == 'terminal':
         return
@@ -87,12 +96,23 @@ def _transition(task, now, rule=None, *, discarded=False, decision=None, changed
 def observe(session, candidate, *, previous=None, decision=None, deleted=False):
     if not (session.info.get('sourcing_ledger_groups') or session.info.get('shared_ledger')):
         return
-    with shadow_write(session):
+    retry = {}
+    with shadow_write(session, retry=retry):
         now = int(time.time())
         rules = bindings(session)
         target = None if deleted else rules.get(candidate.group_id)
         enter = target and target.mode == 'entry'
         task = current(session, KIND, 'candidate', candidate.id)
+        if task and task.batch_id:
+            # Preserve original membership and authority on a move, including re-entry.
+            from app.ledger_batches import record_decision
+            if decision in ('approved', 'ready', 'rejected'):
+                retry.update(kind=KIND, candidate=candidate.id, ledger=task.id, at=now, start=True,
+                             execution='decision:' + str(uuid4()), decision=decision)
+            record_decision(session, task, decision, now, deleted)
+            return task.id
+        if not task and enter and (previous or decision) and session.scalar(select(_batched(candidate.id))):
+            return
         if task and task.origin in ('external', 'execution') and enter:
             _adopt(task, candidate.group_id, target, now)
             task.left_at = None
@@ -145,7 +165,7 @@ def reconcile(session, rules, now, baseline):
     query = (select(Task, Candidate.group_id, term.created_at)
         .outerjoin(Candidate, Candidate.id == Task.object_id)
         .outerjoin(term, rejection)
-        .where(*SCOPE, Task.closed_at.is_(None),
+        .where(*SCOPE, Task.closed_at.is_(None), Task.batch_id.is_(None),
                or_(and_(Task.left_at.is_(None), or_(Candidate.id.is_(None), Candidate.group_id != Task.group_id)),
                    and_(Task.left_at.is_not(None), or_(
                        term.created_at.is_not(None),
@@ -171,13 +191,14 @@ def reconcile(session, rules, now, baseline):
             _transition(task, now, rules.get(gid), changed=changed)
     session.flush()
     missing = session.execute(select(Candidate.id, Candidate.group_id, Task.id).outerjoin(Task, member)
-        .where(Candidate.group_id.in_(groups), or_(Task.id.is_(None), Task.origin == 'external'))
+        .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id)),
+            and_(Task.origin == 'external', Task.batch_id.is_(None))))
         .limit(500).with_for_update(of=Candidate, skip_locked=True)).all()
     for cid, gid, existing in missing:
         task = current(session, KIND, 'candidate', cid) if existing else None
         if task is None:
             session.add(_new(cid, gid, groups[gid], 'baseline' if baseline else 'reconciled', now))
-        elif task.origin == 'external':
+        elif task.origin == 'external' and not task.batch_id:
             _adopt(task, gid, groups[gid], now)
     session.flush()
     return max(len(exits),len(missing))
@@ -298,6 +319,7 @@ def _guest_entries(session, visitors, observed):
         for task in session.scalars(select(Task).where(Task.id.in_(manual), Task.origin == 'external',
                 Task.closed_at.is_(None)).with_for_update(skip_locked=True)):
             task.origin = 'execution'
+            task.lease_until = None
     session.flush()
     return len(rows) == 500
 

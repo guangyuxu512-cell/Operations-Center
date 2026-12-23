@@ -14,12 +14,17 @@ from app.task_ledger import Task, current, shadow_write
 RETRY = 'ledger_retry'
 
 
+def pending_links(kind):
+    payload = ReportingOutbox.payload
+    return select(payload['candidate'].as_string()).where(
+        ReportingOutbox.state == RETRY, payload['kind'].as_string() == kind,
+        payload['start'].as_boolean().is_(True), payload['candidate'].as_string().is_not(None))
+
+
 def registration_pending(session, kind, candidate_id):
     """Do not let a second reporter close a round while its automatic link awaits repair."""
-    payload = ReportingOutbox.payload
-    return session.scalar(select(ReportingOutbox.event_id).where(ReportingOutbox.state == RETRY,
-        payload['kind'].as_string() == kind, payload['candidate'].as_string() == candidate_id,
-        payload['start'].as_boolean().is_(True)).limit(1))
+    return session.scalar(pending_links(kind).where(
+        ReportingOutbox.payload['candidate'].as_string() == candidate_id).limit(1))
 
 
 def defer(session, reference):
@@ -31,6 +36,12 @@ def defer(session, reference):
 
 def _restore(session, ref):
     candidate = session.get(Candidate, ref['candidate'], with_for_update=True)
+    if ref.get('decision'):
+        from app.ledger_batches import record_decision
+        task = session.get(Task, ref['ledger'], with_for_update=True)
+        if task and task.batch_id and task.object_id == ref['candidate'] and task.closed_at is None:
+            record_decision(session, task, ref['decision'], max(ref['at'], task.progress_at or task.created_at))
+        return
     if candidate is None:
         return
     if ref['kind'] == 'collection':
@@ -60,6 +71,7 @@ def _restore(session, ref):
         raise ValueError('Original sourcing round unavailable')
     if task.origin == 'external' and task.closed_at is None:
         task.origin = 'execution'
+        task.lease_until = None
     if job.id not in task.detail.get('sourceJobs', {}):
         bind_job(session, task, job)
     if task.state != 'completed' and job.state in ('success','failed','waiting'):

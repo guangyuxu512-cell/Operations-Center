@@ -1,5 +1,6 @@
 """Scoped projections. Business counters still come from their original reports."""
 import logging
+import time
 from datetime import datetime
 from typing import Annotated, Literal
 from uuid import UUID
@@ -16,7 +17,7 @@ from app.selection.models import Group
 from app.selection.service import DomainError
 from app.sourcing.ledger import SCOPE
 from app.ledger_rules import SOURCE, entries
-from app.task_ledger import Task
+from app.task_ledger import Task, visible_state
 
 router = APIRouter(prefix='/api/v1', tags=['task-ledger'])
 STALE_AFTER = 45
@@ -82,12 +83,16 @@ def attach_summary(session, progress, checked_at, now):
 def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_api_access)],
           window: int | None = Query(None, gt=0), state: Literal['pending', 'running', 'retry', 'review', 'completed', 'failed'] | None = None,
           shopId: str | None = Query(None, max_length=40), source: str | None = Query(None, max_length=48),
-          openOnly: bool = False, taskId: UUID | None = None, groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
+          openOnly: bool = False, taskId: UUID | None = None, batchId: UUID | None = None,
+          groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
           kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
           limit: int = Query(50, ge=1, le=100)):
     from app.ledger_api import visible
-    query = select(Task, Group.name).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
-        principal.has('group.read'))).where(visible(request.app.state.settings, principal))
+    status = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
+    query = select(Task, Group.name, status).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
+        principal.has('group.read'))).where(Task.object_type != 'batch', visible(request.app.state.settings, principal))
+    if batchId:
+        query = query.where(Task.batch_id == str(batchId))
     if shopId:
         # Also bind the predicate when PostgreSQL reuses a generic prepared plan.
         query = query.where(text("ops_task_ledger.shop_id <> ''"))
@@ -95,18 +100,25 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         query = query.where(Task.closed_at.is_(None))
     if window is not None:
         query = query.where(Task.owner_window == window)
-    for column, value in ((Task.id, taskId), (Task.shop_id, shopId), (Task.source_scope, source), (Task.state, state), (Task.group_id, groupId),
+    if state is not None:
+        if state in ('pending', 'running'):
+            query = query.where(Task.state.in_(('pending', 'running')), status == state)
+        else:
+            query = query.where(Task.state == state)
+    for column, value in ((Task.id, taskId), (Task.shop_id, shopId), (Task.source_scope, source), (Task.group_id, groupId),
                           (Task.object_id, objectId), (Task.kind, kind)):
         if value is not None:
             query = query.where(column == str(value))
-    rows = svc.session.execute(query.order_by(Task.created_at.desc(), Task.id.desc()).offset(offset).limit(limit + 1)).all()
+    order = (Task.object_id,) if batchId else (Task.created_at.desc(), Task.id.desc())
+    rows = svc.session.execute(query.order_by(*order).offset(offset).limit(limit + 1)).all()
     return {'hasMore': len(rows) > limit, 'items': [
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
+             **({'batchId': t.batch_id, 'leaseUntil': t.lease_until} if t.batch_id else {}),
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
              groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
-             state=t.state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
+             state=current_state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
              history=t.detail.get('trail', []))
-        for t, name in rows[:limit]]}
+        for t, name, current_state in rows[:limit]]}

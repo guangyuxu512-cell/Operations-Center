@@ -8,6 +8,7 @@ from pydantic import Field, ValidationError
 from sqlalchemy import and_, false, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 
+from app import ledger_batches as batches
 from app.ledger_recovery import registration_pending
 from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Policy, Strict, bindings, entries
 from app.reporting.events import digest, event_id
@@ -19,7 +20,7 @@ from app.selection.collection_ledger import automatic_collection
 from app.selection.models import Group
 from app.selection.service import DomainError, accessible
 from app.sourcing.ledger import task_for_new_job
-from app.task_ledger import DAY, Task, advance, current, registration
+from app.task_ledger import DAY, Task, advance, current, registration, visible_state
 
 router = APIRouter(prefix='/api/v1/task-ledger', tags=['task-ledger'])
 Reporter = Annotated[Principal, Depends(require_permission('ledger.report'))]
@@ -137,21 +138,24 @@ def options(request: Request, response: Response, svc: Service, principal: Repor
                        for gid, (name, _) in groups.items() if gid in allowed], 'taskTypes': types}
 
 
-def _receipt(session, body):
+def _receipt(session, body, *, context=None):
     # Incoming IDs can be 64-byte hashes. Namespace once, retaining the original in the digest.
-    key = event_id('ledger-observation:' + body.eventId)
-    sha = digest(body.model_dump(mode='json'))
+    key = event_id((context[0] if context else 'ledger-observation') + ':' + body.eventId)
+    content = body.model_dump(mode='json')
+    sha = digest([context, content] if context else content)
     prior = session.get(ReportingOutbox, key)
     if prior and (prior.state != 'recorded' or prior.request_sha256 != sha):
         raise DomainError(409, '重复事件内容冲突')
     return key, sha, prior.payload if prior else None
 
 
-def _save(session, body, task, key, sha):
+def _save(session, body, task, key, sha, **extra):
     # Retain only a compact ACK and hash. The existing sender leases pending rows only.
-    reply = dict(taskId=task.id, sequence=task.sequence, state=task.state, step=task.step)
-    if task.origin != 'external':
+    reply = dict(taskId=task.id, sequence=task.sequence, state=task.state, step=task.step, **extra)
+    if task.origin != 'external' and task.object_type != 'batch':
         reply['automatic'] = True
+    if task.batch_id:
+        reply.update(batchId=task.batch_id, leaseUntil=task.lease_until)
     now = int(time.time())
     session.add(ReportingOutbox(event_id=key, payload=reply, request_sha256=sha, state='recorded',
                                 ordering_key='ledger:'+task.id, state_sequence=task.sequence,
@@ -160,17 +164,87 @@ def _save(session, body, task, key, sha):
         session.flush()
         session.refresh(task)
         row = session.get(ReportingOutbox, key, populate_existing=True)
+        if (task.batch_id and (task.batch_id != reply['batchId'] or task.lease_until != reply['leaseUntil']
+                or task.attempt_id != reply.get('attemptId', task.attempt_id))):
+            raise DomainError(503, '领取记录回读不一致')
         if not row or row.payload != reply or (task.sequence, task.state, task.step) != (
                 reply['sequence'], reply['state'], reply['step']):
             raise DomainError(503, '账本写后核对失败')
         session.commit()
     except IntegrityError:
         session.rollback()
-        prior = _receipt(session, body)[2]
-        if prior:
-            return prior
+        prior = session.get(ReportingOutbox, key)
+        if prior and prior.state == 'recorded' and prior.request_sha256 == sha:
+            return prior.payload
         raise DomainError(409, '当前对象已有任务，请先回读') from None
     return reply
+
+
+def _batch_access(settings, principal, kind, gid, *, issuing=False):
+    if issuing and not settings.ledger_batches:
+        raise DomainError(403, '未开放批次任务')
+    rule, window, candidate = _authority(settings, principal, kind, SOURCE, gid, '')
+    if not candidate:
+        raise DomainError(403, '仅限授权的候选商品任务')
+    return rule, window
+
+
+def _batch(session, settings, principal, batch_id, *, issuing=False):
+    parent = session.get(Task, str(batch_id))
+    if not parent or parent.object_type != 'batch':
+        raise DomainError(404, '批次不存在')
+    _batch_access(settings, principal, parent.kind, parent.group_id, issuing=issuing)
+    return parent
+
+
+@router.post('/batches')
+def create_batch(body: batches.BatchRequest, request: Request, svc: Service, principal: Reporter):
+    rule, window = _batch_access(request.app.state.settings, principal, body.kind, str(body.groupId), issuing=True)
+    session = svc.session
+    batches.begin_write(session)
+    context = ('ledger-batch', batches.holder(principal))
+    key, sha, prior = _receipt(session, body, context=context)
+    if prior:
+        return prior
+    try:
+        parent = batches.create(session, body, rule, window, key, int(time.time()))
+        return _save(session, body, parent, key, sha, total=body.size, ruleVersion=parent.rule_version)
+    except (IntegrityError, DomainError) as exc:
+        session.rollback()
+        prior = _receipt(session, body, context=context)[2]
+        if prior:
+            return prior
+        if isinstance(exc, IntegrityError):
+            raise DomainError(409, '批次与已有执行冲突，请先回读') from None
+        raise
+
+
+@router.get('/batches/{batch_id}')
+def batch_summary(batch_id: UUID, request: Request, svc: Service, principal: Reader):
+    parent = _batch(svc.session, request.app.state.settings, principal, batch_id)
+    return batches.summary(svc.session, parent)
+
+
+@router.post('/batches/{batch_id}/claim')
+def claim_item(batch_id: UUID, body: batches.Reservation, request: Request, svc: Service, principal: Reporter):
+    session = svc.session
+    batches.begin_write(session, body.eventId)
+    parent = _batch(session, request.app.state.settings, principal, batch_id, issuing=True)
+    now = int(time.time())
+    key, sha, prior = _receipt(session, body, context=('ledger-claim', parent.id, batches.holder(principal)))
+    if prior:
+        task = session.get(Task, prior['taskId'], with_for_update=True)
+        if not task or task.origin != 'external' or task.state != 'running' or task.sequence != prior['sequence']:
+            raise DomainError(409, '该次领取已变化，请先回读')
+        svc.candidate(principal, task.object_id)
+        batches.verify_holder(task, principal, prior['attemptId'], now)
+        return prior
+    task = batches.reserve(session, parent, principal, now)
+    if task is None:
+        return {'taskId': None}
+    request.state.log_context = dict(ledger_task_id=task.id, attempt_id=task.attempt_id, group_id=task.group_id)
+    return _save(session, body, task, key, sha, objectId=task.object_id, attemptId=task.attempt_id,
+                 ruleVersion=task.rule_version)
 
 
 @router.post('/register')
@@ -197,6 +271,11 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
             raise DomainError(409, '候选商品已不在该分组，请刷新')
         if not self_service and group.ledger_rule != body.kind:
             raise DomainError(409, '候选分组与指定模板不一致')
+        if self_service:
+            member = current(session, body.kind, 'candidate', candidate.id)
+            if member and member.batch_id:
+                _batch_access(request.app.state.settings, principal, member.kind, member.group_id)
+                return observed(_save(session, body, member, key, sha))
         if body.source == SOURCE and body.kind == 'collection':
             task = automatic_collection(session, candidate.id)
             if task:
@@ -250,8 +329,10 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
 @router.post('/events')
 def change(body: Change, request: Request, svc: Service, principal: Reporter):
     session = svc.session
+    if request.app.state.settings.ledger_batches:
+        batches.begin_write(session)
     task = session.get(Task, str(body.taskId))
-    if not task:
+    if not task or task.object_type == 'batch':
         raise DomainError(404, '未找到外部登记任务')
     _authority(request.app.state.settings, principal, task.kind, task.source_scope, task.group_id, task.shop_id)
     request.state.log_context = dict(ledger_task_id=task.id, attempt_id=body.attemptId,
@@ -261,9 +342,9 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
         return prior
     # Use the same lock order as actual job creation and candidate moves.
     if (task.source_scope == SOURCE and task.object_type == 'candidate' and task.origin == 'external'
-            and task.kind in (SOURCING, 'collection')):
+            and (task.batch_id or task.kind in (SOURCING, 'collection'))):
         candidate = svc.candidate(principal, task.object_id, lock=True)
-        if ((task.kind == SOURCING and candidate.group_id in entries(session))
+        if ((not task.batch_id and task.kind == SOURCING and candidate.group_id in entries(session))
                 or registration_pending(session, task.kind, candidate.id)):
             raise DomainError(409, '任务已由系统自动记账，请回读原任务')
     task = session.get(Task, str(body.taskId), with_for_update=True, populate_existing=True)
@@ -278,7 +359,11 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     if task.closed_at is not None or task.sequence+1 != body.sequence:
         raise DomainError(409, '任务已结束或序号不连续，请回读')
     steps = task.detail['steps']
-    if (body.step not in steps or not (task.progress_at or task.created_at) <= body.observedAt <= int(time.time())+60
+    now = int(time.time())
+    if task.batch_id:
+        parent = _batch(session, request.app.state.settings, principal, task.batch_id)
+        batches.verify_holder(task, principal, body.attemptId, now)
+    if (body.step not in steps or not (task.progress_at or task.created_at) <= body.observedAt <= now+(0 if task.batch_id else 60)
             or body.observedAt < task.created_at):
         raise DomainError(409, '步骤或时间无效')
     terminal = body.state in ('completed','failed')
@@ -299,26 +384,31 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     if terminal != bool(body.resultType) or terminal and not body.evidenceSha256:
         raise DomainError(422, '终态必须带结果类型和证据摘要')
     if body.state=='completed':
-        if body.step != steps[-1] or not body.verified or body.outcome != task.detail['goal']:
+        outcomes = parent.detail['outcomes'] if task.batch_id else [task.detail['goal']]
+        if body.step != steps[-1] or not body.verified or body.outcome not in outcomes:
             raise DomainError(409, '未核实目标结果')
     elif body.outcome or body.state in ('failed', 'retry') and not (body.verified and body.evidenceSha256):
         raise DomainError(409, '失败或重试前须核实执行结果')
     if retry:
         task.detail = {**task.detail, 'pastAttempts': [*task.detail.get('pastAttempts', []), task.attempt_id]}
         task.attempt_id = attempt
+    if task.batch_id:
+        batches.update_lease(task, body, now)
     advance(task, body.observedAt, body.state, body.step, body.reason,
             evidence={'digest':body.evidenceSha256}, retries=task.retries+int(retry), force=True)
     if terminal:
         task.result_type, task.closed_at = body.resultType, int(time.time())
         task.detail = {**task.detail, 'outcome':body.outcome}
+        batches.finish(session, task, now)
     return _save(session, body, task, key, sha)
 
 
 @router.get('/summary')
 def summary(request: Request, svc: Service, principal: Reader, kind: str | None = None,
             groupId: UUID | None = None, shopId: str | None = None, window: int | None = None):
-    dims = (Task.kind, Task.state, Task.step, Task.result_type, Task.reason)
-    query = select(*dims, func.count()).where(visible(request.app.state.settings, principal))
+    state = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
+    dims = (Task.kind, state, Task.step, Task.result_type, Task.reason)
+    query = select(*dims, func.count()).where(Task.object_type != 'batch', visible(request.app.state.settings, principal))
     for col, val in ((Task.kind, kind),(Task.group_id,str(groupId) if groupId else None),
                      (Task.shop_id,shopId),(Task.owner_window,window)):
         if val is not None:

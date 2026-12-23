@@ -68,6 +68,7 @@ def project(session, candidate, job, reference):
         session.add(task)
     if task.origin == 'external':
         task.origin = 'execution'
+        task.lease_until = None
     jobs = task.detail.get('sourceJobs', {})
     if job.task_id not in jobs:
         jobs = {**jobs, job.task_id: KIND}
@@ -79,5 +80,8 @@ def project(session, candidate, job, reference):
     if state == 'completed':
         task.closed_at, task.result_type = task.finished_at, 'executed'
         task.detail = {**task.detail, 'outcome':'saved'}
+        if task.batch_id:
+            from app.ledger_batches import finish
+            finish(session, task, task.finished_at)
     if task.sequence != sequence:
         link_collection(session, task, job.task_id)

@@ -104,7 +104,7 @@ def install(sessions, agent):
     def collect(session, _):
         for task in session.new.union(session.dirty):
             if (not isinstance(task, Task) or task.kind != SOURCING or task.source_scope != SOURCE
-                    or task.origin == 'external'):
+                    or task.object_type != 'candidate' or (task.origin == 'external' and not task.batch_id)):
                 continue
             if task in session.new:
                 if task.origin != 'baseline':
