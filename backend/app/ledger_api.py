@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app import ledger_actions as actions
 from app import ledger_batches as batches
 from app import ledger_types as types
+from app import ledger_listing as listing
 from app.ledger_recovery import registration_pending
 from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Strict, bindings, entries, load_policy, promotion_shops
 from app.reporting.events import digest, event_id
@@ -94,7 +95,9 @@ def visible(settings, principal):
     ranges = [dynamic]
     for g in grants:
         criteria = [Task.kind == g.kind, Task.source_scope == g.source,
-                    Task.group_id.in_([str(i) for i in g.groups]), Task.shop_id.in_(g.shops or ('',))]
+                    Task.shop_id.in_(g.shops or ('',))]
+        if not g.allGroups:
+            criteria.append(Task.group_id.in_([str(i) for i in g.groups]))
         if g.windowId:
             criteria.append(Task.detail['windowId'].as_string() == g.windowId)
         if g.shops and g.window is not None:
@@ -111,7 +114,7 @@ def _authority(session, settings, principal, kind, source, gid, shop, *, worker=
     policy, grants, choices = _policy(settings, principal)
     if not accessible(principal, gid):
         raise DomainError(403, '任务范围未授权')
-    matches = [g for g in grants if (g.kind,g.source)==(kind,source) and UUID(gid) in g.groups
+    matches = [g for g in grants if (g.kind,g.source)==(kind,source) and (g.allGroups or UUID(gid) in g.groups)
                and shop in (g.shops or ('',)) and g.windowId == worker]
     if worker and not matches:
         raise DomainError(403, '上架窗口与店铺不匹配')
@@ -122,7 +125,7 @@ def _authority(session, settings, principal, kind, source, gid, shop, *, worker=
     if not policy.template(kind) or len(matches)!=1:
         raise DomainError(403, '任务范围未授权')
     grant = matches[0]
-    if task and shop and (task.detail.get('windowId') != worker
+    if task and shop and (task.detail.get('windowId') != worker and not (task.origin == 'receipt' and not worker)
                           or grant.window is not None and grant.window != task.owner_window):
         raise DomainError(403, '无权操作此窗口的任务')
     if policy.observes(kind, source, shop):
@@ -164,6 +167,11 @@ def options(request: Request, response: Response, svc: Service, principal: Repor
                and (grant.source != SOURCE or str(g) in groups and groups[str(g)][1] == grant.kind)]
         shops = tuple(s for s in grant.shops if not policy.observes(grant.kind, grant.source, s))
         if not grant.shops or shops:
+            if grant.allGroups:
+                options.append(dict(kind=grant.kind, source=grant.source, label=rule.label or grant.kind,
+                     objectType=rule.objectType, steps=rule.steps, outcomes=rule.outcomes, groupIds=[],
+                     allGroups=True, shopIds=shops, windowId=grant.windowId))
+                continue
             add(grant.kind, grant.source, rule.label or grant.kind, rule, ids, shops,
                 **({'windowId': grant.windowId} if grant.windowId else {}))
     allowed = {gid for item in options if item['source'] == SOURCE for gid in item['groupIds']}
@@ -325,18 +333,48 @@ def claim_item(batch_id: UUID, body: batches.Reservation, request: Request, svc:
                  ruleVersion=task.rule_version)
 
 
+@router.post('/listing-receipts')
+def listing_receipt(body: listing.Receipt, request: Request, svc: Service, principal: Reporter):
+    session = svc.session
+    settings = request.app.state.settings
+    policy, grants, _ = _policy(settings, principal)
+    if (not policy.listingSince or policy.listingReporter != ('master' if principal.master else principal.token_id)
+            or not principal.has('ledger.read')):
+        raise DomainError(403, '未授权上架回执来源')
+    scoped = [g for g in grants if g.kind == 'listing' and g.source == body.source and body.shopId in g.shops
+              and (g.allGroups or body.groupId in g.groups) and (not g.windowId or g.windowId == body.workerId)]
+    if len(scoped) != 1 or not accessible(principal, str(body.groupId)):
+        raise DomainError(403, '上架回执超出窗口、店铺或分组权限')
+    grant = scoped[0]
+    rule, _, _ = _authority(session, settings, principal, 'listing', body.source, str(body.groupId),
+                             body.shopId, worker=grant.windowId)
+    listing.lock(session, body)
+    key, sha, prior = _receipt(session, body, context=['listing-receipt', body.source])
+    task = listing.apply(session, body, rule, grant, policy.listingSince, prior, principal)
+    request.state.log_context = dict(ledger_task_id=task.id, attempt_id=task.attempt_id,
+                                     shop_id=task.shop_id, group_id=task.group_id)
+    if prior:
+        # The original ACK is immutable. A later independent store sync may now prove ownership.
+        session.commit()
+        return prior
+    return _save(session, body, task, key, sha, linkState=task.detail['linkState'], receiptId=body.receiptId)
+
+
 @router.post('/register')
 def register(body: Register, request: Request, svc: Service, principal: Reporter):
     session = svc.session
     gid, shop = str(body.groupId), body.shopId or ''
     settings = request.app.state.settings
+    listing_enabled = body.kind == 'listing' and listing.enrollment(_policy(settings, principal)[0], body)
+    if listing_enabled:
+        listing.lock(session, body)
     if types.custom(body.kind):
         batches.begin_write(session)
     rule, grant, self_service = _authority(session, settings, principal, body.kind, body.source, gid, shop,
                                            worker=body.windowId)
     custom = isinstance(rule, types.Definition)
     action = self_service and body.kind in actions.KINDS and actions.enabled(session)
-    if body.previousTaskId and not (custom or (action and body.kind == 'pricing')):
+    if body.previousTaskId and not (custom or listing_enabled or (action and body.kind == 'pricing')):
         raise DomainError(422, '该任务不支持指定原任务号返工')
     window = grant.window if grant else None
 
@@ -357,6 +395,12 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     now = int(time.time())
     if not now - 90*DAY <= body.observedAt <= now + 60 or (not custom and body.goal not in rule.outcomes):
         raise DomainError(422, '任务目标或时间无效')
+    if listing_enabled:
+        matched = listing.match_registration(session, body, grant, listing_enabled)
+        if matched:
+            if not accessible(principal, matched.group_id):
+                raise DomainError(403, '无权访问原上架任务')
+            return observed(_save(session, body, matched, key, sha, attemptId=matched.attempt_id))
     if rule.objectType == 'candidate':
         # Same lock order as a move or job creation. Do not trust cached group options.
         candidate = svc.candidate(principal, body.objectId, lock=True)
@@ -442,7 +486,7 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     task.source_scope, task.shop_id = body.source, shop
     task.attempt_id, task.rule_version = str(body.attemptId), rule.version
     task.detail = {'goal':body.goal, 'initialAttempt':str(body.attemptId), **rule.snapshot()}
-    if action:
+    if action or listing_enabled:
         task.detail['businessReceipt'] = True
     if action and body.previousTaskId:
         task.detail['round'] = last.detail.get('round', 1) + 1
@@ -487,6 +531,8 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
         raise DomainError(404, '未找到外部登记任务')
     if task.origin != 'external':
         raise DomainError(409, '任务已由系统自动记账，请回读原任务')
+    if task.kind == 'listing' and task.detail.get('businessReceipt') and body.state in ('completed','failed'):
+        raise DomainError(409, '上架终局由执行回执核实')
     if self_service and task.detail.get('businessReceipt') and body.state == 'completed':
         raise DomainError(409, '请先保存业务结果，系统核对后会按原任务号自动完成')
     if task.sequence >= body.sequence:

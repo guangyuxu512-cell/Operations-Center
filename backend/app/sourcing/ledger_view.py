@@ -86,6 +86,8 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
           openOnly: bool = False, taskId: UUID | None = None, batchId: UUID | None = None,
           groupId: UUID | None = None, objectId: str | None = Query(None, max_length=160),
           productLibraryId: str | None = Query(None, pattern=r'^manual:[0-9]{1,153}$'),
+          platformProductId: str | None = Query(None, pattern=r'^[1-9][0-9]{0,31}$'),
+          platformShopId: str | None = Query(None, pattern=r'^[1-9][0-9]{0,31}$'),
           kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
           limit: int = Query(50, ge=1, le=100)):
     from app.ledger_api import visible
@@ -98,9 +100,17 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         from app.sourcing.models import SourcingTransfer
         # First resolve the indexed business identity. Never search the entire task JSON.
         candidates = select(SourcingTransfer.candidate_id).where(SourcingTransfer.product_id == productLibraryId)
-        query = query.where(Task.kind == 'transfer', Task.source_scope == SOURCE,
+        query = query.where(or_(and_(Task.kind == 'transfer', Task.source_scope == SOURCE,
             Task.object_type == 'candidate', Task.object_id.in_(candidates), Task.shop_id == '',
-            Task.detail['productLibraryId'].as_string() == productLibraryId)
+            Task.detail['productLibraryId'].as_string() == productLibraryId),
+            and_(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == productLibraryId)))
+    if platformProductId or platformShopId:
+        from app.ledger_listing import PRODUCT_KEY
+        if not (platformProductId and platformShopId):
+            raise DomainError(422, '请同时提供抖店店号和自家商品编号')
+        query = query.where(text("ops_task_ledger.kind='listing'"),
+            text(PRODUCT_KEY + ' = :pid').bindparams(pid=platformProductId),
+            Task.detail['platformShopId'].as_string() == platformShopId)
     if shopId:
         # Also bind the predicate when PostgreSQL reuses a generic prepared plan.
         query = query.where(text("ops_task_ledger.shop_id <> ''"))
@@ -123,7 +133,8 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
              **({'batchId': t.batch_id, 'leaseUntil': t.lease_until} if t.batch_id else {}),
-             **{k: t.detail[k] for k in ('typeName', 'completion', 'windowId', 'partnerId', 'previousTaskId', 'productLibraryId')
+             **{k: t.detail[k] for k in ('typeName', 'completion', 'windowId', 'partnerId', 'previousTaskId', 'productLibraryId',
+                'linkState', 'platformProductId', 'platformShopId', 'confirmedAt', 'skuLinks', 'receiptId')
                 if k in t.detail},
              **(dict(steps=t.detail['steps'], goal=t.detail.get('goal')) if 'completion' in t.detail else {}),
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),

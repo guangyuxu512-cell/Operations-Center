@@ -14,7 +14,8 @@ class StoreProductGroup(Base):
 
 class StoreProduct(Base):
     __tablename__ = 'ops_store_products'
-    __table_args__ = (Index('ix_ops_store_products_filter', 'platform_shop_id', 'visible', 'state'),
+    __table_args__ = (Index('ix_ops_store_product_identity', 'product_id', 'visible', 'platform_shop_id'),
+                      Index('ix_ops_store_products_filter', 'platform_shop_id', 'visible', 'state'),
                       Index('ix_ops_store_products_order', 'platform_shop_id', 'visible', 'product_id', 'state'))
     platform_shop_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     product_id: Mapped[str] = mapped_column(String(32), primary_key=True)

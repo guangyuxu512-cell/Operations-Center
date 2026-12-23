@@ -8,7 +8,7 @@ from app.marketing.delivery import _BEFORE_WRITE
 from app.marketing.models import LEDGER_PENDING, MarketingRun
 from app.reporting.events import digest
 from app.rpa_queue.models import RpaTask
-from app.sourcing.ledger_logs import link_promotion
+from app.sourcing.ledger_logs import link_product
 from app.task_ledger import Task, advance, registration
 
 log = logging.getLogger(__name__)
@@ -90,9 +90,9 @@ def project(session, scope, run):
             if state == 'completed':
                 task.detail = {**task.detail, 'outcome':'verified'}
         expected[task.id] = (pid, state, result)
-        link_promotion(session, task, execution)
+        link_product(session, task, execution)
         if verification := (run.result or {}).get('verificationTaskId'):
-            link_promotion(session, task, verification)
+            link_product(session, task, verification)
     session.flush()
     saved = session.execute(select(Task.id, Task.object_id, Task.state, Task.result_type).where(
         Task.id.in_(expected), Task.attempt_id == run.id, Task.shop_id == scope.shopId))

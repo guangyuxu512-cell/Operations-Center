@@ -100,7 +100,8 @@ class Grant(Strict):
     principal: str = Field(min_length=1, max_length=64)
     source: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,47}$')
     kind: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,39}$')
-    groups: tuple[UUID, ...] = Field(min_length=1)
+    groups: tuple[UUID, ...]
+    allGroups: bool = False
     shops: tuple[Annotated[str, Field(pattern=r"^[1-9][0-9]{0,31}$")], ...] = ()
     window: int | None = Field(default=None, ge=1, le=2147483647)
     windowId: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
@@ -118,18 +119,25 @@ class MarketingScope(Strict):
 
 
 class Policy(Strict):
+    listingReporter: str | None = Field(default=None, min_length=1, max_length=64)
+    listingSince: int | None = Field(default=None, strict=True, gt=0)
     marketing: tuple[MarketingScope, ...] = ()
     grants: tuple[Grant, ...] = ()
     templates: dict[str, Template] = Field(default_factory=dict)
 
     @model_validator(mode='after')
     def validate_templates(self):
+        if bool(self.listingReporter) != bool(self.listingSince):
+            raise ValueError('listing receiver requires an explicit start time')
         if (self.templates.keys() & (TEMPLATES.keys() | GROUP_RULES.keys())
                 or any(not re.fullmatch('[a-z][a-z0-9_-]{0,39}', k) for k in self.templates)):
             raise ValueError('reserved template')
         if len({s.shopId for s in self.marketing}) != len(self.marketing):
             raise ValueError('duplicate marketing scope')
         for grant in self.grants:
+            if (not grant.groups and not grant.allGroups or
+                    grant.allGroups and (grant.kind != 'listing' or grant.groups)):
+                raise ValueError('only listing may explicitly follow all authorized groups')
             if grant.windowId and grant.kind != 'listing':
                 raise ValueError('only listing has a worker window')
             if grant.kind == SOURCING and grant.source == SOURCE and not grant.shops:
