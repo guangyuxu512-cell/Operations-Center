@@ -21,9 +21,9 @@ def link_promotion(session, task, execution_id):
                level='warning' if task.state in ('failed', 'review') else 'info')
 
 
-def link_collection(session, task, execution_id):
+def link_execution(session, task, execution_id, area):
     if session.info.get('log_ledger'):
-        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id, 'collection',
+        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id, area,
                level='warning' if task.state in ('retry', 'review') else 'info')
 
 

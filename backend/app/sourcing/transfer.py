@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import Field
 from sqlalchemy import select
 
+from app import ledger_actions
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.models import CapturedProduct
 from app.selection.schemas import Input
@@ -164,6 +165,13 @@ async def _find_existing(client, origin, candidate, draft_hash):
     return product_id
 
 
+def _reject(svc, candidate, pending, status, message):
+    ledger_actions.transfer(svc.session, candidate, pending, rejected=True)
+    svc.session.delete(pending)
+    svc.commit()
+    raise DomainError(status, message)
+
+
 async def transfer(svc, principal, candidate_id, body, settings, transport=None):
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
@@ -212,6 +220,7 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
         pending = SourcingTransfer(candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
             draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()))
         svc.session.add(pending)
+        ledger_actions.transfer(svc.session, candidate, pending, start=True)
         svc.commit()
     # Serialize concurrent transfers for this candidate. A confirmed validation
     # rejection can then release the draft without racing a successful request.
@@ -227,22 +236,18 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
         async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False, transport=transport,
                 headers={'Authorization':'Bearer '+token, 'User-Agent':'Operations-Center/1.0'}) as client:
             product_id = await _find_existing(client, origin, candidate, draft_hash)
+            reused = product_id is not None
             if product_id is None:
                 response = await client.post(origin + '/api/v1/products', json=product)
                 if response.status_code == 409:
                     product_id = await _find_existing(client, origin, candidate, draft_hash)
+                    reused = True
                 elif response.status_code in (401, 403):
-                    svc.session.delete(pending)
-                    svc.commit()
-                    raise DomainError(503, '商品库写入授权不可用')
+                    _reject(svc, candidate, pending, 503, '商品库写入授权不可用')
                 elif response.status_code in (400, 422):
-                    svc.session.delete(pending)
-                    svc.commit()
-                    raise DomainError(409, '商品资料不符合商品库要求，请检查标题、规格和图片')
+                    _reject(svc, candidate, pending, 409, '商品资料不符合商品库要求，请检查标题、规格和图片')
                 elif response.status_code == 404 and response.json().get('code') == 'PRODUCT_GROUP_NOT_FOUND':
-                    svc.session.delete(pending)
-                    svc.commit()
-                    raise DomainError(409, '商品库目标分组不存在，请重新选择')
+                    _reject(svc, candidate, pending, 409, '商品库目标分组不存在，请重新选择')
                 elif not response.is_success:
                     raise DomainError(503, '商品库暂时无法写入')
                 else:
@@ -259,5 +264,6 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     from app.reporting.events import item_result
     item_result(svc.session, candidate, 'product.transferred', 'transfer:'+candidate.id,
                 detail={'productLibraryId':product_id})
+    ledger_actions.transfer(svc.session, candidate, pending, reused=reused)
     svc.commit()
     return {'status':'completed', 'productId':product_id}

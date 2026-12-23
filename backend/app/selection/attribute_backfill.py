@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
+from app import ledger_actions
 from app.selection.models import Candidate, CapturedProduct, CollectionWorker, NativeAttributeBackfill
 from app.selection.service import DomainError
 
@@ -79,10 +80,12 @@ def enqueue(service, principal, candidate_ids, *, browser_id, retry):
             job = NativeAttributeBackfill(candidate_id=candidate.id, task_id=uuid4().hex,
                 state='queued', requested_browser_id=browser_id, created_at=now, updated_at=now)
             session.add(job)
+            ledger_actions.attributes(session, candidate, job, start=True)
         elif retry and job.state == 'failed':
             job.task_id, job.state, job.requested_browser_id = uuid4().hex, 'queued', browser_id
             job.browser_id, job.claimed_group_id, job.error_code = None, None, None
             job.created_at = job.updated_at = now
+            ledger_actions.attributes(session, candidate, job, start=True)
         results[candidate_id] = _view(candidate.id, candidate.product_id, candidate.group_id, job)
     service.commit()
     return {'items': [results[candidate_id] for candidate_id in dict.fromkeys(candidate_ids)]}

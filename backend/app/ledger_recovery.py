@@ -28,13 +28,33 @@ def registration_pending(session, kind, candidate_id):
 
 
 def defer(session, reference):
+    if 'actions' in reference:
+        # One ordered stream per candidate and kind. Never let a later success
+        # overtake a failed start, including multiple writes in the same second.
+        key = action_key(reference['kind'], reference['candidate'])
+        row = session.get(ReportingOutbox, key, with_for_update=True)
+        if row:
+            row.payload = {**row.payload, 'actions': row.payload['actions'] + reference['actions']}
+        else:
+            session.add(ReportingOutbox(event_id=key, state=RETRY, payload=reference,
+                        created_at=reference['at'], available_at=reference['at'], attempts=0))
+        return
     key = event_id('ledger-retry:' + reference['kind'] + ':' + reference['execution'])
     if not session.get(ReportingOutbox, key):
         session.add(ReportingOutbox(event_id=key, state=RETRY, payload=reference,
                     created_at=reference['at'], available_at=reference['at'], attempts=0))
 
 
+def action_key(kind, candidate_id):
+    return event_id(f'ledger-actions:{kind}:{candidate_id}')
+
+
 def _restore(session, ref):
+    if 'actions' in ref:
+        from app.ledger_actions import project as project_action
+        for action in ref['actions']:
+            project_action(session, ref['kind'], ref['candidate'], action)
+        return
     candidate = session.get(Candidate, ref['candidate'], with_for_update=True)
     if ref.get('decision'):
         from app.ledger_batches import record_decision

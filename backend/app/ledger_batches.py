@@ -34,6 +34,7 @@ class BatchRequest(Reservation):
 
 
 def create(session, body, rule, window, key, now):
+    from app import ledger_actions as actions
     gid = str(body.groupId)
     query = select(Candidate.id).where(Candidate.group_id == gid)
     if body.objectIds is not None:
@@ -64,6 +65,8 @@ def create(session, body, rule, window, key, now):
             child = registration(kind=body.kind, window=window, object_type='candidate', object_id=cid,
                                  group=gid, origin='external', now=now, step=rule.steps[0], event=key)
             child.rule_version = rule.version
+            if body.kind in actions.KINDS and actions.enabled(session):
+                child.detail['businessReceipt'] = True
             session.add(child)
         else:
             # Adopt only untouched registrations. Never turn actual work back into an AI claim.

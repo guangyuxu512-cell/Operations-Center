@@ -110,6 +110,8 @@ def delete_skus(svc, principal, candidate_id, body: DeleteSkus):
     if draft is not None and draft.capture_sha256 == new_version:
         from app.sourcing.ai_draft import report_ready
         report_ready(svc, principal, candidate_id)
+        from app.ledger_actions import pricing
+        pricing(svc, candidate, draft.updated_at, start=False)
     result = {'candidateId':candidate_id, 'captureVersion':new_version,
               'deletedSkuIds':body.sku_ids, 'remainingSkuCount':len(payload['skus'])}
     svc.session.add(SkuDeletionReceipt(candidate_id=candidate_id, request_id=str(body.request_id),
