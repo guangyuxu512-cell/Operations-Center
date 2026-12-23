@@ -34,6 +34,7 @@ class BatchRequest(Reservation):
 
 
 def create(session, body, rule, window, key, now):
+    from app import ledger_actions as actions
     gid = str(body.groupId)
     query = select(Candidate.id).where(Candidate.group_id == gid)
     if body.objectIds is not None:
@@ -46,10 +47,18 @@ def create(session, body, rule, window, key, now):
     if session.scalar(pending_links(body.kind).where(
             ReportingOutbox.payload['candidate'].as_string().in_(ids)).limit(1)):
         raise DomainError(409, '商品有待补记的执行记录，请稍后重试')
-    existing = {t.object_id: t for t in session.scalars(select(Task).where(
+    scope = select(Task).where(
         Task.kind == body.kind, Task.source_scope == SOURCE, Task.object_type == 'candidate',
-        Task.object_id.in_(ids), Task.shop_id == '', Task.closed_at.is_(None))
+        Task.shop_id == '')
+    existing = {t.object_id: t for t in session.scalars(scope.where(Task.object_id.in_(ids), Task.closed_at.is_(None))
         .order_by(Task.object_id).with_for_update())}
+    automatic = body.kind in actions.KINDS and actions.enabled(session)
+    # A late batch ID is not a new business round. Explicit rework already has
+    # an open child to adopt. Never silently shrink a fixed batch.
+    if automatic and len(existing) < len(ids) and session.scalar(scope.with_only_columns(Task.id).where(
+            Task.object_id.in_(set(ids) - existing.keys()), Task.origin == 'execution',
+            Task.closed_at.is_not(None)).limit(1)):
+        raise DomainError(409, '清单含已自动记账的商品，请先回读原任务。定价返工请指定原任务号')
     parent = registration(kind=body.kind, window=window, object_type='batch', object_id=key,
                           group=gid, origin='batch', now=now, step='batch', event=key)
     parent.rule_version = rule.version
@@ -64,6 +73,8 @@ def create(session, body, rule, window, key, now):
             child = registration(kind=body.kind, window=window, object_type='candidate', object_id=cid,
                                  group=gid, origin='external', now=now, step=rule.steps[0], event=key)
             child.rule_version = rule.version
+            if automatic:
+                child.detail['businessReceipt'] = True
             session.add(child)
         else:
             # Adopt only untouched registrations. Never turn actual work back into an AI claim.

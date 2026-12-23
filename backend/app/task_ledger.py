@@ -31,6 +31,7 @@ class Task(Base):
         Index('uq_ops_task_open_scope', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
               unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
         Index('ix_ops_task_created', 'created_at', 'id'),
+        Index('ix_ops_task_object_time', 'object_id', 'created_at', 'id'),
         Index('uq_ops_task_batch_object', 'batch_id', 'object_id', unique=True,
               sqlite_where=text('batch_id IS NOT NULL'), postgresql_where=text('batch_id IS NOT NULL')),
         Index('ix_ops_task_retire', 'closed_at', 'id',

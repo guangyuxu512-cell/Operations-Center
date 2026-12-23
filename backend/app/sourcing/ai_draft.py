@@ -10,6 +10,7 @@ from uuid import uuid4
 from pydantic import Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select, update
 
+from app import ledger_actions
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
@@ -111,7 +112,7 @@ class SalePriceInput(Input):
 def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
-    svc.candidate(principal, candidate_id, lock=True)
+    candidate = svc.candidate(principal, candidate_id, lock=True)
     if svc.session.get(SourcingTransfer, candidate_id) is not None:
         raise DomainError(409, '商品正在转入商品库或已转入，不能修改本次售价')
     capture = svc.session.get(CapturedProduct, candidate_id)
@@ -134,6 +135,7 @@ def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
     draft.payload, draft.updated_at = payload, int(time.time())
     svc.session.flush()
     report_ready(svc, principal, candidate_id)
+    ledger_actions.pricing(svc, candidate, draft.updated_at, start=body.sale_price is not None)
     svc.commit()
     return read(svc, principal, candidate_id)
 
@@ -382,5 +384,6 @@ def save(svc, principal, candidate_id, body: DraftInput):
         row.capture_sha256, row.payload, row.updated_at = body.capture_version, payload, now
     svc.session.flush()
     report_ready(svc, principal, candidate_id)
+    ledger_actions.pricing(svc, candidate, now, start=any(item.sale_price is not None for item in body.skus))
     svc.commit()
     return read(svc, principal, candidate_id)

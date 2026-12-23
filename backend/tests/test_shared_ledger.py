@@ -219,12 +219,13 @@ def exercise(engine,cfg):
             for sql, idx in [
                 ("kind='sourcing' AND source_scope='operations' AND object_type='candidate' AND object_id=:obj AND shop_id='' AND closed_at IS NULL",'uq_ops_task_open_scope'),
                 ("kind='sourcing' AND state='review' ORDER BY created_at,id LIMIT 20",'ix_ops_task_kind_state'),
+                ("object_id=:obj ORDER BY created_at DESC,id DESC LIMIT 50",'ix_ops_task_object_time'),
                 ("closed_at < 30 ORDER BY closed_at LIMIT 10",'ix_ops_task_closed')]:
                 plan=db.execute(text("EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM ops_task_ledger WHERE "+sql),{'obj':original[0][-1]}).scalars()
                 lines=' '.join(plan)
                 # At this size the covering history key can be cheaper for a scoped point lookup.
                 if idx == 'uq_ops_task_open_scope':
-                    assert idx in lines or 'ix_ops_task_scope_history' in lines,lines
+                    assert any(name in lines for name in (idx,'ix_ops_task_scope_history','ix_ops_task_object_time')),lines
                 else:
                     assert idx in lines,lines
 

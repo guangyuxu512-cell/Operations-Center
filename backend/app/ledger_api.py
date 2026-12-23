@@ -8,6 +8,7 @@ from pydantic import Field, ValidationError
 from sqlalchemy import and_, false, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 
+from app import ledger_actions as actions
 from app import ledger_batches as batches
 from app import ledger_types as types
 from app.ledger_recovery import registration_pending
@@ -334,8 +335,9 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     rule, grant, self_service = _authority(session, settings, principal, body.kind, body.source, gid, shop,
                                            worker=body.windowId)
     custom = isinstance(rule, types.Definition)
-    if body.previousTaskId and not custom:
-        raise DomainError(422, '仅自定义任务通过原任务号返工')
+    action = self_service and body.kind in actions.KINDS and actions.enabled(session)
+    if body.previousTaskId and not (custom or (action and body.kind == 'pricing')):
+        raise DomainError(422, '该任务不支持指定原任务号返工')
     window = grant.window if grant else None
 
     def observed(reply):
@@ -363,6 +365,20 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
             raise DomainError(409, '候选商品已不在该分组，请刷新')
         if not self_service and group.ledger_rule != body.kind:
             raise DomainError(409, '候选分组与指定模板不一致')
+        if action:
+            if registration_pending(session, body.kind, candidate.id):
+                raise DomainError(409, '系统正在补记此任务，请稍后回读')
+            active = current(session, body.kind, 'candidate', candidate.id)
+            last = active or actions.latest(session, body.kind, candidate.id)
+            if body.previousTaskId:
+                if active and active.detail.get('previousTaskId') != str(body.previousTaskId):
+                    raise DomainError(409, '已有其他执行，请先回读')
+                if not active:
+                    types.check_rework(session, principal, body)
+            if active or (last and last.origin == 'execution' and not body.previousTaskId):
+                _authority(session, settings, principal, last.kind, SOURCE, last.group_id, '')
+                extra = {'attemptId':last.attempt_id} if last.attempt_id and not last.batch_id else {}
+                return observed(_save(session, body, last, key, sha, **extra))
         if self_service:
             member = current(session, body.kind, 'candidate', candidate.id)
             if member and member.batch_id:
@@ -426,6 +442,10 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     task.source_scope, task.shop_id = body.source, shop
     task.attempt_id, task.rule_version = str(body.attemptId), rule.version
     task.detail = {'goal':body.goal, 'initialAttempt':str(body.attemptId), **rule.snapshot()}
+    if action:
+        task.detail['businessReceipt'] = True
+    if action and body.previousTaskId:
+        task.detail['round'] = last.detail.get('round', 1) + 1
     if grant and grant.partnerId:
         task.detail['partnerId'] = str(grant.partnerId)
     if body.windowId:
@@ -447,8 +467,8 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
         raise DomainError(404, '未找到外部登记任务')
     if body.shopId is not None and body.shopId != task.shop_id:
         raise DomainError(403, '回报店铺与原任务不一致')
-    _authority(session, request.app.state.settings, principal, task.kind, task.source_scope, task.group_id,
-               task.shop_id, worker=body.windowId, task=task)
+    _, _, self_service = _authority(session, request.app.state.settings, principal, task.kind, task.source_scope,
+                                     task.group_id, task.shop_id, worker=body.windowId, task=task)
     request.state.log_context = dict(ledger_task_id=task.id, attempt_id=body.attemptId,
                                      shop_id=task.shop_id or None, group_id=task.group_id)
     # Use the same lock order as actual job creation and candidate moves.
@@ -458,7 +478,7 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     if prior:
         return prior
     if (task.source_scope == SOURCE and task.object_type == 'candidate' and task.origin == 'external'
-            and task.kind in (SOURCING, 'collection')):
+            and task.kind in (SOURCING, 'collection', *actions.KINDS)):
         if ((not task.batch_id and task.kind == SOURCING and candidate.group_id in entries(session))
                 or registration_pending(session, task.kind, candidate.id)):
             raise DomainError(409, '任务已由系统自动记账，请回读原任务')
@@ -467,6 +487,8 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
         raise DomainError(404, '未找到外部登记任务')
     if task.origin != 'external':
         raise DomainError(409, '任务已由系统自动记账，请回读原任务')
+    if self_service and task.detail.get('businessReceipt') and body.state == 'completed':
+        raise DomainError(409, '请先保存业务结果，系统核对后会按原任务号自动完成')
     if task.sequence >= body.sequence:
         prior = _receipt(session, body)[2]
         if prior:

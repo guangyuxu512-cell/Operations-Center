@@ -8,6 +8,7 @@ from uuid import uuid4
 from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
+from app import ledger_actions
 from app.security.scoped_tokens import Principal
 from app.selection.capture_links import replacements
 from app.selection.candidate_context import source_category_for_candidate
@@ -277,6 +278,7 @@ def _apply_attribute_report(service, principal, worker, report, now):
     session.add(NativeCollectionReceipt(task_id=job.task_id, candidate_id=candidate.id,
         job_id=captured.submission_id, browser_id=worker.browser_id, item_status='attribute:' + report.status,
         payload_sha256=digest, received_at=now))
+    ledger_actions.attributes(session, candidate, job)
     return True
 
 
@@ -363,6 +365,7 @@ def _claim(session, model, worker, principal, group_id, now):
             track(session, candidate, job)
         else:
             job.claimed_group_id = candidate.group_id
+            ledger_actions.attributes(session, candidate, job)
     return row
 
 

@@ -49,6 +49,7 @@ class Settings:
     shared_ledger: bool = False
     ledger_batches: bool = False
     ledger_custom_types: bool = False
+    ledger_candidate_actions: bool = False
     marketing_shop_scope: bool = False
     ledger_daily: bool = False
     ledger_policy_file: Path | None = None
@@ -76,6 +77,7 @@ def settings_from_environment() -> Settings:
         shared_ledger=os.environ.get('OPS_SHARED_LEDGER') == '1',
         ledger_batches=os.environ.get('OPS_LEDGER_BATCHES') == '1',
         ledger_custom_types=os.environ.get('OPS_LEDGER_CUSTOM_TYPES') == '1',
+        ledger_candidate_actions=os.environ.get('OPS_LEDGER_CANDIDATE_ACTIONS') == '1',
         marketing_shop_scope=os.environ.get('OPS_MARKETING_SHOP_SCOPE') == '1',
         ledger_daily=os.environ.get('OPS_LEDGER_DAILY') == '1',
         ledger_policy_file=Path(os.environ['OPS_LEDGER_POLICY_FILE']) if os.environ.get('OPS_LEDGER_POLICY_FILE') else None,

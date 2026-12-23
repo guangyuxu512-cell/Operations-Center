@@ -12,6 +12,7 @@ from fastapi import HTTPException
 from pydantic import Field, StrictStr, model_validator
 from sqlalchemy import select
 
+from app import ledger_actions
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
@@ -301,6 +302,7 @@ def save(svc, principal, candidate_id, sku_id, body):
     svc.session.flush()
     from app.sourcing.ai_draft import report_ready
     report_ready(svc, principal, candidate_id)
+    ledger_actions.pricing(svc, candidate, now)
     svc.commit()
     return read(svc, principal, candidate_id, sku_id)
 

@@ -11,6 +11,7 @@ import httpx
 from fastapi import HTTPException
 from pydantic import Field, StrictStr, model_validator
 
+from app import ledger_actions
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.selection.worker_delivery import _safe_origin
@@ -159,6 +160,7 @@ async def correct(svc, principal, candidate_id, body, settings, transport=None):
             match.ai_info = info
         shared.version += 1
         shared.updated_at = now
+        ledger_actions.pricing(svc, candidate, now, request_id=request_id)
         svc.commit()
     return {**read(svc, principal, candidate_id), 'correctionRequestId':request_id,
             'productLibraryVersion':library_version, 'replayed':replay}

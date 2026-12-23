@@ -4,7 +4,7 @@ from sqlalchemy import select
 from app.ledger_rules import SOURCE
 from app.selection.capture_completeness import missing_fields, summary_columns
 from app.selection.models import CaptureCorrection, CapturedProduct, NativeCollectionJob, NativeCollectionReceipt
-from app.sourcing.ledger_logs import link_collection
+from app.sourcing.ledger_logs import link_execution
 from app.task_ledger import Task, advance, current, registration, shadow_write
 
 KIND = 'collection'
@@ -84,4 +84,4 @@ def project(session, candidate, job, reference):
             from app.ledger_batches import finish
             finish(session, task, task.finished_at)
     if task.sequence != sequence:
-        link_collection(session, task, job.task_id)
+        link_execution(session, task, job.task_id, 'collection')
