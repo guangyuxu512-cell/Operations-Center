@@ -201,6 +201,25 @@ def test_one_candidate_three_actions_even_after_restart(setup, mode):
                   duplicate=len(items)-len(ids), writes=len(mock.writes), recovered=3 if mode=='outage' else 0)
 
 
+def test_late_batch_cannot_reopen_finished_actions_after_move(setup):
+    client, admin, cid, base, mock = setup
+    worker = issue(client, admin, '采集', ['collection.worker'])
+    browser = worker_payload()
+    job = supplement(client, admin, cid)
+    assert sync(client, worker, browser)['task']['taskId'] == job
+    sync(client, worker, browser, dict(taskId=job, status='saved', capture=capture()))
+    assert client.put(base+'/pricing-plan', headers=admin, json=plan_body()).is_success
+    assert client.post(base+'/transfer', headers=admin, json={}).is_success
+    before = rows(client, admin)
+    assert len(before) == 3 and all(item['closedAt'] for item in before)
+    gid = group(client, admin, '移组后再建批')
+    move(client, admin, cid, gid)
+    for kind in KINDS:
+        batch = make_batch(gid, kind=kind, objectIds=[cid])
+        assert client.post(BATCHES, headers=admin, json=batch).status_code == 409
+    assert rows(client, admin) == before and len(mock.writes) == 1
+
+
 def test_attribute_retry_and_late_receipt_after_move(setup):
     client, admin, cid, _, _ = setup
     worker = issue(client, admin, '采集', ['collection.worker'])
@@ -247,9 +266,14 @@ def test_pricing_real_change_and_duplicate_terms_in_same_second(setup, monkeypat
     redo = dict(stale, previousTaskId=latest)
     ack = client.post(URL+'/register', headers=admin, json=redo).json()
     assert ack['taskId'] not in {row['taskId'] for row in history}
+    rework = make_batch(SOURCE_GROUP_ID, kind='pricing', objectIds=[cid])
+    batch = client.post(BATCHES, headers=admin, json=rework).json()['taskId']
     assert client.put(base+'/pricing-plan', headers=admin, json=dict(body, expectedVersion=4)).is_success
     final, = rows_by_id(client, admin, ack['taskId'])
     assert final['state']=='completed' and final['previousTaskId']==latest
+    assert final['batchId']==batch and client.get(BATCHES+'/'+batch, headers=admin).json()['finished']==1
+    assert client.post(BATCHES, headers=admin, json=rework).json()['taskId']==batch
+    assert len(rows(client, admin, 'pricing')) == 4
 
 
 def rows_by_id(client, headers, task_id):
@@ -402,6 +426,10 @@ def test_concurrent_reporting_and_execution_postgres(tmp_path, sourcing_database
         assert race('transfer', lambda: client.post(base+'/transfer', headers=admin, json={})) == [200]*3
         items = rows(client, admin)
         assert len(items)==3 and all(t['state']=='completed' for t in items)
+        for kind in KINDS:
+            retry = make_batch(gid, kind=kind, objectIds=[cid])
+            assert client.post(BATCHES, headers=bot, json=retry).status_code == 409
+        assert rows(client, admin) == items
         assert not retries(db) and len(mock.writes)==1
         save_evidence('race', contenders=6, rounds=3, productWrites=len(mock.writes),
                       ledgerIds={t['kind']:t['taskId'] for t in items})
