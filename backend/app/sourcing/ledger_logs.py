@@ -14,7 +14,7 @@ def _stage(session, ledger_id, candidate_id, group_id, action, task_id=None, are
         object_type=object_type, object_id=candidate_id, group_id=group_id, **extra)
 
 
-def link_promotion(session, task, execution_id):
+def link_product(session, task, execution_id):
     if session.info.get('log_ledger') and execution_id:
         _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id,
                'products', 'product', shop_id=task.shop_id, attempt_id=task.attempt_id,

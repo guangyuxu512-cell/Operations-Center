@@ -32,6 +32,11 @@ class Task(Base):
               unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
         Index('ix_ops_task_created', 'created_at', 'id'),
         Index('ix_ops_task_object_time', 'object_id', 'created_at', 'id'),
+        Index('ix_ops_task_listing_product', text("((detail ->> 'platformProductId'))"),
+              sqlite_where=text("kind='listing'"), postgresql_where=text("kind='listing'")),
+        Index('ix_ops_task_listing_shop', 'source_scope', 'shop_id', 'created_at', 'id',
+              sqlite_where=text("kind='listing' AND detail ->> 'platformShopId' IS NOT NULL"),
+              postgresql_where=text("kind='listing' AND detail ->> 'platformShopId' IS NOT NULL")),
         Index('uq_ops_task_batch_object', 'batch_id', 'object_id', unique=True,
               sqlite_where=text('batch_id IS NOT NULL'), postgresql_where=text('batch_id IS NOT NULL')),
         Index('ix_ops_task_retire', 'closed_at', 'id',
@@ -147,7 +152,8 @@ def advance(task, now, state, step, reason=None, *, evidence=None, retries=None,
 def expire(session, now, *, require_ack=False):
     from app.reporting.models import ReportingOutbox
     # Never retire a review, an unresolved request or an unacknowledged daily delta.
-    settled = [Task.closed_at < now - 90 * DAY, Task.state.in_(('completed', 'failed'))]
+    settled = [Task.closed_at < now - 90 * DAY, Task.state.in_(('completed', 'failed')),
+               func.coalesce(Task.detail['linkState'].as_string(), '').not_in(('pending','partial'))]
     acknowledged = Task.summary_event_id.in_(select(ReportingOutbox.event_id).where(ReportingOutbox.state=='sent'))
     eligible = acknowledged if require_ack else (
         acknowledged | ((Task.origin != 'external') & Task.summary_event_id.is_(None)))
