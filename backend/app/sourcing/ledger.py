@@ -36,10 +36,10 @@ def _adopt(task, gid, rule, now):
             progress=False, force=True)
 
 
-def task_for_new_job(session, candidate, now):
+def task_for_new_job(session, candidate, now, *, original_group=None):
     """The candidate lock serializes this with a move or the first reconciliation."""
-    rules = bindings(session)
-    target = rules.get(candidate.group_id)
+    group = original_group or candidate.group_id
+    target = bindings(session).get(group)
     shared = session.info.get('shared_ledger')
     entry = target and target.mode == 'entry'
     if not shared and not entry:
@@ -50,13 +50,13 @@ def task_for_new_job(session, candidate, now):
             return
         if task.origin == 'external':
             if entry:
-                _adopt(task, candidate.group_id, target, now)
+                _adopt(task, group, target, now)
             else:
                 task.origin = 'execution'
         return task
     if target and target.mode == 'terminal':
         return
-    task = _new(candidate.id, candidate.group_id, target, 'baseline' if entry else 'execution', now)
+    task = _new(candidate.id, group, target, 'baseline' if entry else 'execution', now)
     session.add(task)
     return task
 

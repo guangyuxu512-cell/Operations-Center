@@ -250,7 +250,7 @@ def test_parallel_repeated_submission_and_ai_share_one_task(tmp_path,sourcing_da
             assert ids == [job.task_id,task.id]*2 and list(task.detail['sourceJobs']) == [job.task_id]
 
 
-@pytest.mark.parametrize('when', ['submit','completion','sourcing'])
+@pytest.mark.parametrize('when', ['submit','completion','sourcing','sourcing_move'])
 def test_write_failure_and_restart_do_not_replay_business(flow,when):
     client,admin,worker,cid,gid=flow
     db=client.app.state.database
@@ -267,7 +267,7 @@ def test_write_failure_and_restart_do_not_replay_business(flow,when):
     assert sync(client,worker,browser,saved)['acknowledged']==[saved['taskId']]
     path=f'/api/v1/candidates/{cid}'
     assert client.get(path+'/capture',headers=admin).json()['product']['productId']==PRODUCT
-    if when=='sourcing':
+    if when.startswith('sourcing'):
         break_writes()
         source=client.post(path+'/sourcing/jobs',headers=admin,json={'operation':'detail','offerId':'111111111'})
         assert source.status_code==202
@@ -275,6 +275,9 @@ def test_write_failure_and_restart_do_not_replay_business(flow,when):
         late = report(cid, gid) if when == 'sourcing' else report(cid, gid, 'collection', 'saved')
         retry_registration = client.post(URL+'/register', headers=access(client, admin), json=late)
         assert retry_registration.status_code == 409 and '补记' in retry_registration.text
+    if when == 'sourcing_move':
+        moved = group(client, admin, '补账之前移走')
+        assert client.patch(path+'/group', headers=admin, json={'groupId':moved}).is_success
     now=int(time.time())
     retry=select(ReportingOutbox).where(ReportingOutbox.state=='ledger_retry')
     for sec in [1,15]:
@@ -292,9 +295,11 @@ def test_write_failure_and_restart_do_not_replay_business(flow,when):
         assert session.scalars(select(NativeCollectionJob)).one().task_id==saved['taskId']
     row,=tasks(client,admin,'collection')
     assert row['state']=='completed' and row['sourceJobIds']==[saved['taskId']]
-    if when=='sourcing':
+    if when.startswith('sourcing'):
         row,=tasks(client,admin,'sourcing')
-        assert row['sourceJobIds']==[source.json()['jobId']]
+        assert row['sourceJobIds']==[source.json()['jobId']] and row['groupId']==gid
+        if when == 'sourcing_move':
+            assert row['leftAt']
 
 
 @pytest.mark.parametrize('ai_first', [True, False])

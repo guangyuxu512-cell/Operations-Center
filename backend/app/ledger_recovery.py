@@ -6,7 +6,7 @@ from app.reporting.events import event_id
 from app.reporting.models import ReportingOutbox
 from app.selection.collection_ledger import automatic_collection, project
 from app.selection.models import Candidate, NativeCollectionJob
-from app.sourcing.ledger import apply_result, task_for_new_job
+from app.sourcing.ledger import IDENTITY, apply_result, task_for_new_job
 from app.sourcing.ledger_logs import bind_job
 from app.sourcing.models import SourcingJob
 from app.task_ledger import Task, current, shadow_write
@@ -51,9 +51,11 @@ def _restore(session, ref):
     elif ref.get('ledger'):
         task = session.get(Task, ref['ledger'], with_for_update=True)
     else:
-        task = current(session, SOURCING, 'candidate', candidate.id)
-        if not task and candidate.group_id == ref['group']:
-            task = task_for_new_job(session, candidate, job.created_at)
+        # Recover the original scope even after a move. Never guess across a closed round.
+        if session.scalar(select(Task.id).where(*IDENTITY, Task.object_id == candidate.id,
+                                                Task.closed_at >= job.created_at).limit(1)):
+            raise ValueError('Ambiguous sourcing round')
+        task = task_for_new_job(session, candidate, job.created_at, original_group=ref['group'])
     if not task or task.object_id != candidate.id or task.created_at > job.created_at:
         raise ValueError('Original sourcing round unavailable')
     if task.origin == 'external' and task.closed_at is None:
