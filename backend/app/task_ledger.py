@@ -14,6 +14,16 @@ log = logging.getLogger(__name__)
 DAY = 86400
 
 
+class TaskType(Base):
+    """The live, reusable definition only. Tasks keep their own acceptance snapshot."""
+    __tablename__ = 'ops_ledger_types'
+    kind: Mapped[str] = mapped_column(String(40), primary_key=True)
+    name_key: Mapped[str] = mapped_column(String(256), unique=True)
+    owner: Mapped[str] = mapped_column(String(64))
+    definition: Mapped[dict] = mapped_column(JSON)
+    updated_at: Mapped[int] = mapped_column(Integer)
+
+
 class Task(Base):
     __tablename__ = 'ops_task_ledger'
     __table_args__ = (

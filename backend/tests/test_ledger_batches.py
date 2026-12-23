@@ -67,7 +67,8 @@ def post(client, headers, item, **changes):
     return client.post(URL+'/events', headers=headers, json=done(item, **changes))
 
 
-def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
+@pytest.mark.parametrize('custom', [False, True], ids=['sourcing', 'custom'])
+def test_500_postgres_multi_ai(tmp_path, sourcing_database_url, custom):
     settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path,
                         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40))
     app = create_app(settings)
@@ -83,8 +84,17 @@ def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
                      source_status='pending', selected_at=i+1, updated_at=i+1) for i, cid in enumerate(ids)])
         bots = [access(client, admin) for _ in range(8)]
         req = make_batch(gid, 500)
+        if custom:
+            app.state.settings = replace(app.state.settings, ledger_custom_types=True)
+            definition = dict(eventId=uuid4().hex, label='主图复核', completion='对照清单逐件回读主图',
+                              steps=['check', 'verify'], outcomes=['verified', 'rejected'])
+            req['kind'] = ok(client.post(URL+'/types', headers=admin, json=definition))['kind']
         created = ok(client.post(BATCHES, headers=bots[0], json=req))
         parent = created['taskId']
+        if custom:
+            update = dict(definition, eventId=uuid4().hex, label='主图验收', completion='使用新标准复查',
+                          expectedVersion=1, steps=['inspect'], outcomes=['accepted'])
+            assert ok(client.put(URL+'/types/'+req['kind'], headers=admin, json=update))['version'] == 2
         target = group(client, admin, '临时挪走')
         for cid in ids[:10]:
             ok(client.patch(f'/api/v1/candidates/{cid}/group', headers=admin, json={'groupId': target}))
@@ -92,7 +102,7 @@ def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
             assert client.post('/api/v1/candidates', headers=admin, json={
                 'groupId': gid, 'productId': str(90000000000+i)}).is_success
         assert ok(client.post(BATCHES, headers=bots[0], json=req)) == created
-        assert client.post(BATCHES, headers=bots[0], json=make_batch(gid, 500)).status_code == 409
+        assert client.post(BATCHES, headers=bots[0], json=make_batch(gid, 500, req['kind'])).status_code == 409
         gate = Barrier(len(bots))
         matched = set(ids[:480])
 
@@ -109,6 +119,8 @@ def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
                 cid = item['objectId']
                 seen.append((cid, item['taskId']))
                 result = done(item, 'approved' if cid in matched else 'no_source')
+                if custom:
+                    result.update(step='verify', outcome='verified' if cid in matched else 'rejected')
                 answer = ok(client.post(URL+'/events', headers=headers, json=result))
                 if len(seen) == 1:
                     assert ok(client.post(URL+'/events', headers=headers, json=result)) == answer
@@ -123,7 +135,11 @@ def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
         assert len(claimed) == len(child_ids) == 500 and {p[0] for p in claimed} == set(ids)
         summary = ok(client.get(f'{BATCHES}/{parent}', headers=admin))
         assert summary['state'] == 'completed' and summary['finished'] == 500 and summary['progressPercent'] == 100
-        assert summary['outcomes'] == {'approved':480, 'no_source':20}
+        if custom:
+            assert summary['outcomes'] == {'verified':480, 'rejected':20}
+            assert summary['completion'] == definition['completion'] and summary['ruleVersion'] == 1
+        else:
+            assert summary['outcomes'] == {'approved':480, 'no_source':20}
         rows = [row for offset in range(0, 500, 50) for row in ok(client.get(URL, headers=admin,
                 params=dict(batchId=parent, offset=offset)))['items']]
         assert Counter((r['objectId'], r['taskId']) for r in rows) == Counter(claimed)
@@ -136,6 +152,8 @@ def test_500_postgres_multi_ai(tmp_path, sourcing_database_url):
             assert rollup(session, int(time.time()) + 2*DAY) == 500
             assert rollup(session, int(time.time()) + 2*DAY) == 0
         if dest := os.getenv('OPS_BATCH_TEST_RESULTS'):
+            if custom:
+                dest = Path(dest).with_suffix('.custom.json')
             Path(dest).write_text(json.dumps(dict(summary=summary, perAgent=list(map(len, parts)),
                 seconds=elapsed, taskIds=len(child_ids), repeated=len(claimed)-len(child_ids),
                 missed=len(set(ids)-{p[0] for p in claimed}), logIds=len(events), logs=sum(events.values()),

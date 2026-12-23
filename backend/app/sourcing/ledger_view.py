@@ -115,6 +115,9 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
              **({'batchId': t.batch_id, 'leaseUntil': t.lease_until} if t.batch_id else {}),
+             **{k: t.detail[k] for k in ('typeName', 'completion', 'windowId', 'partnerId', 'previousTaskId')
+                if k in t.detail},
+             **(dict(steps=t.detail['steps'], goal=t.detail.get('goal')) if 'completion' in t.detail else {}),
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
              groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
