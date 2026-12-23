@@ -8,12 +8,14 @@ from pydantic import Field, ValidationError
 from sqlalchemy import and_, false, func, or_, select, true
 from sqlalchemy.exc import IntegrityError
 
+from app.ledger_recovery import registration_pending
 from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Policy, Strict, bindings, entries
 from app.reporting.events import digest, event_id
 from app.reporting.models import ReportingOutbox
 from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
+from app.selection.collection_ledger import automatic_collection
 from app.selection.models import Group
 from app.selection.service import DomainError, accessible
 from app.sourcing.ledger import task_for_new_job
@@ -195,7 +197,13 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
             raise DomainError(409, '候选商品已不在该分组，请刷新')
         if not self_service and group.ledger_rule != body.kind:
             raise DomainError(409, '候选分组与指定模板不一致')
-        if body.kind == SOURCING:
+        if body.source == SOURCE and body.kind == 'collection':
+            task = automatic_collection(session, candidate.id)
+            if task:
+                if task.group_id != gid:
+                    _authority(request.app.state.settings, principal, task.kind, task.source_scope, task.group_id, '')
+                return observed(_save(session, body, task, key, sha))
+        if body.source == SOURCE and body.kind == SOURCING:
             # Never start a parallel sourcing round. A just-enabled group may not
             # have been swept by the observer yet.
             target = bindings(session).get(gid)
@@ -203,13 +211,21 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
             if target and target.mode == 'entry' and (not task or task.origin == 'external'):
                 task = task_for_new_job(session, candidate, now)
             if task and task.origin != 'external':
-                if not accessible(principal, task.group_id):
-                    raise DomainError(403, '原任务分组未授权')
+                if task.group_id != gid:
+                    _authority(request.app.state.settings, principal, task.kind, task.source_scope, task.group_id, '')
                 if target and target.mode == 'entry' and (task.group_id != gid or task.left_at is not None):
                     raise DomainError(409, '正在核对重新入组的任务，请稍后回读')
                 return observed(_save(session, body, task, key, sha))
             if target and target.mode in ('entry', 'continue', 'review', 'terminal'):
                 raise DomainError(409, '此组由系统跟踪找货源，请回读原任务')
+            if not task and session.scalar(select(Task.id).where(
+                    Task.kind == SOURCING, Task.source_scope == SOURCE, Task.object_type == 'candidate',
+                    Task.object_id == candidate.id, Task.shop_id == '', Task.origin != 'external',
+                    Task.closed_at >= body.observedAt).limit(1)):
+                raise DomainError(409, '该时间已有自动记账的找货源记录，请回读原任务')
+        if (body.source == SOURCE and body.kind in (SOURCING, 'collection')
+                and registration_pending(session, body.kind, candidate.id)):
+            raise DomainError(409, '系统正在补记此任务，请稍后回读')
     if session.scalar(select(Task.id).where(Task.kind==body.kind, Task.source_scope==body.source,
             Task.object_type==rule.objectType, Task.object_id==body.objectId, Task.shop_id==shop,
             or_(Task.attempt_id==str(body.attemptId), Task.detail['initialAttempt'].as_string()==str(body.attemptId)))):
@@ -243,10 +259,12 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
     key, sha, prior = _receipt(session, body)
     if prior:
         return prior
-    # Lock in business order for sourcing, including a missed move awaiting reconciliation.
-    if task.kind == SOURCING and task.origin == 'external':
+    # Use the same lock order as actual job creation and candidate moves.
+    if (task.source_scope == SOURCE and task.object_type == 'candidate' and task.origin == 'external'
+            and task.kind in (SOURCING, 'collection')):
         candidate = svc.candidate(principal, task.object_id, lock=True)
-        if candidate.group_id in entries(session):
+        if ((task.kind == SOURCING and candidate.group_id in entries(session))
+                or registration_pending(session, task.kind, candidate.id)):
             raise DomainError(409, '任务已由系统自动记账，请回读原任务')
     task = session.get(Task, str(body.taskId), with_for_update=True, populate_existing=True)
     if not task:

@@ -1,0 +1,78 @@
+"""Retry failed projections only. The normal reporting sender only leases 'pending' rows."""
+from sqlalchemy import select
+
+from app.ledger_rules import SOURCING
+from app.reporting.events import event_id
+from app.reporting.models import ReportingOutbox
+from app.selection.collection_ledger import automatic_collection, project
+from app.selection.models import Candidate, NativeCollectionJob
+from app.sourcing.ledger import apply_result, task_for_new_job
+from app.sourcing.ledger_logs import bind_job
+from app.sourcing.models import SourcingJob
+from app.task_ledger import Task, current, shadow_write
+
+RETRY = 'ledger_retry'
+
+
+def registration_pending(session, kind, candidate_id):
+    """Do not let a second reporter close a round while its automatic link awaits repair."""
+    payload = ReportingOutbox.payload
+    return session.scalar(select(ReportingOutbox.event_id).where(ReportingOutbox.state == RETRY,
+        payload['kind'].as_string() == kind, payload['candidate'].as_string() == candidate_id,
+        payload['start'].as_boolean().is_(True)).limit(1))
+
+
+def defer(session, reference):
+    key = event_id('ledger-retry:' + reference['kind'] + ':' + reference['execution'])
+    if not session.get(ReportingOutbox, key):
+        session.add(ReportingOutbox(event_id=key, state=RETRY, payload=reference,
+                    created_at=reference['at'], available_at=reference['at'], attempts=0))
+
+
+def _restore(session, ref):
+    candidate = session.get(Candidate, ref['candidate'], with_for_update=True)
+    if candidate is None:
+        return
+    if ref['kind'] == 'collection':
+        job = session.get(NativeCollectionJob, ref['job'], with_for_update=True)
+        if not job or job.candidate_id != candidate.id or job.task_id != ref['execution']:
+            return  # A later native retry owns a different execution.
+        linked = automatic_collection(session, candidate.id)
+        if not linked or linked.closed_at is None:
+            project(session, candidate, job, ref)
+        return
+    job = session.get(SourcingJob, ref['job'])
+    if not job or job.candidate_id != candidate.id or job.created_at != ref['at']:
+        return
+    if not ref['start']:
+        task = current(session, SOURCING, 'candidate', candidate.id)
+        if not task or task.detail.get('sourceJobs', {}).get(job.id) != job.operation:
+            return
+    elif ref.get('ledger'):
+        task = session.get(Task, ref['ledger'], with_for_update=True)
+    else:
+        task = current(session, SOURCING, 'candidate', candidate.id)
+        if not task and candidate.group_id == ref['group']:
+            task = task_for_new_job(session, candidate, job.created_at)
+    if not task or task.object_id != candidate.id or task.created_at > job.created_at:
+        raise ValueError('Original sourcing round unavailable')
+    if task.origin == 'external' and task.closed_at is None:
+        task.origin = 'execution'
+    if job.id not in task.detail.get('sourceJobs', {}):
+        bind_job(session, task, job)
+    if task.state != 'completed' and job.state in ('success','failed','waiting'):
+        session.flush()
+        apply_result(session, task, job)
+
+
+def retry_deferred(session, now):
+    # ix_ops_reporting_pending covers the retry queue. No polling of capture history.
+    rows = session.scalars(select(ReportingOutbox).where(ReportingOutbox.state == RETRY,
+        ReportingOutbox.available_at <= now).order_by(ReportingOutbox.available_at, ReportingOutbox.created_at)
+        .limit(20).with_for_update(skip_locked=True)).all()
+    for row in rows:
+        row.attempts += 1
+        row.available_at = now + min(row.attempts * 10, 300)
+        with shadow_write(session):
+            _restore(session, row.payload)
+            session.delete(row)

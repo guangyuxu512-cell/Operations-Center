@@ -145,7 +145,7 @@ def test_multi_offer_links_use_the_creation_round_not_the_current_group(tmp_path
         assert all(v['object_id']==cid and v['group_id']==group for _,_,v in agent.rows)
 
 
-def test_price_followup_uses_entry_ledger_and_untracked_group_does_not(tmp_path):
+def test_price_followup_keeps_entry_ledger_in_configured_and_ordinary_groups(tmp_path):
     app, admin, _ = setup_app(tmp_path)
     app.state.log_agent = agent = Recorder()
     with TestClient(app) as client:
@@ -160,10 +160,11 @@ def test_price_followup_uses_entry_ledger_and_untracked_group_does_not(tmp_path)
             return client.post(path+'/sourcing/jobs', headers=admin,
                 json={'operation':'detail', 'offerId':offer}).json()['jobId']
         linked = move_then_create(downstream, '123456708')
-        move_then_create(READY_GROUP_ID, '123456709')
+        other = move_then_create(READY_GROUP_ID, '123456709')
         item, = client.get('/api/v1/task-ledger', headers=admin).json()['items']
-        assert item['sourceJobIds'] == [linked]
-        assert [(v['group_id'], v['task_id']) for _, _, v in agent.rows if v['task_id']] == [(group, linked)]
+        assert item['sourceJobIds'] == sorted([linked, other])
+        assert [(v['group_id'], v['task_id']) for _, _, v in agent.rows if v['task_id']] == [
+            (group, linked), (group, other)]
 
 
 def test_delayed_result_uses_original_link_even_after_reentry_and_duplicate(tmp_path):
@@ -200,6 +201,9 @@ def test_delayed_result_uses_original_link_even_after_reentry_and_duplicate(tmp_
         assert token not in str(link) and claim['leaseId'] not in str(link)
         current, = client.get('/api/v1/task-ledger?openOnly=true', headers=admin).json()['items']
         assert 'sourceJobIds' not in current and current['taskId']!=first['taskId']
+        with client.app.state.database.sessions.begin() as session:
+            sample(session, [group], None, int(time.time()), 0)
+            assert session.get(Task, current['taskId']).state == 'pending'
 
 
 def test_no_log_on_rollback_daily_ack_or_repeated_observation(tmp_path):

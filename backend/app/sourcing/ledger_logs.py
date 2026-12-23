@@ -21,6 +21,12 @@ def link_promotion(session, task, execution_id):
                level='warning' if task.state in ('failed', 'review') else 'info')
 
 
+def link_collection(session, task, execution_id):
+    if session.info.get('log_ledger'):
+        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id, 'collection',
+               level='warning' if task.state in ('retry', 'review') else 'info')
+
+
 def selection_executions(session, run_id, items):
     from app.selection.models import SelectionDispatch
     from app.rpa_queue.models import RpaTask
@@ -52,15 +58,22 @@ def link_job(session, candidate, job):
     """The caller holds the candidate lock. Never infer a round from a late receipt."""
     if not (session.info.get('shared_ledger') or session.info.get('sourcing_ledger_groups')):
         return
-    with shadow_write(session):
+    reference = dict(kind=SOURCING, candidate=candidate.id, group=candidate.group_id,
+                     job=job.id, execution=job.id, start=True, at=job.created_at)
+    with shadow_write(session, retry=reference):
         task = task_for_new_job(session, candidate, job.created_at)
         if task is None:
             return
-        # Write the original job reference while this round is locked. No status,
-        # progress clock or attempt counter advances merely because a job exists.
-        task.detail = {**task.detail, 'sourceJobs': {**task.detail.get('sourceJobs', {}), job.id: job.operation}}
-        if session.info.get('log_ledger'):
-            _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', job.id)
+        if task not in session.new:
+            reference['ledger'] = task.id
+        bind_job(session, task, job)
+
+
+def bind_job(session, task, job):
+    # A link by itself is not a worker heartbeat.
+    task.detail = {**task.detail, 'sourceJobs': {**task.detail.get('sourceJobs', {}), job.id: job.operation}}
+    if session.info.get('log_ledger'):
+        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', job.id)
 
 
 def result_context(session, job):

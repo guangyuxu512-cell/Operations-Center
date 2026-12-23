@@ -13,6 +13,7 @@ from app.selection.capture_links import replacements
 from app.selection.candidate_context import source_category_for_candidate
 from app.selection.capture_completeness import missing_fields, missing_in, repair_blocker, summary_columns
 from app.selection.capture_images import image_slots
+from app.selection.collection_ledger import track
 from app.selection.models import (Candidate, CapturedProduct, CollectionWorker, Group, NativeAttributeBackfill, NativeCaptureImages,
                                   NativeCollectionJob, NativeCollectionReceipt)
 from app.selection.native_schemas import NativeWorkerSync
@@ -60,7 +61,7 @@ def _worker_allowed(principal: Principal):
 
 def submit(service: SelectionService, principal: Principal, candidate_id: str,
            *, browser_id=None, group_id=None, retry=False, process_images=False):
-    candidate = service.candidate(principal, candidate_id, lock=retry)
+    candidate = service.candidate(principal, candidate_id, lock=retry or bool(service.session.info.get('shared_ledger')))
     if not re.fullmatch(r'\d{5,30}', candidate.product_id):
         raise DomainError(422, '商品 ID 不符合采集要求')
     if group_id and group_id != candidate.group_id:
@@ -93,6 +94,7 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
                 now = int(time.time())
                 images.available_at, images.attempts, images.lease_until, images.lease_id = now, 0, 0, None
                 mark_processing_images(row, now)
+                track(session, candidate, row, start=True)
                 session.commit()
                 return read(row, missing)
             if browser_id and session.get(CollectionWorker, browser_id) is None:
@@ -101,6 +103,7 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
             row.requested_browser_id, row.requested_group_id = browser_id, group_id
             row.browser_id, row.browser_name, row.message, row.error_code = None, None, None, None
             row.updated_at = int(time.time())
+            track(session, candidate, row, start=True)
             session.commit()
             return read(row, missing)
         if ((browser_id and browser_id != row.requested_browser_id) or
@@ -115,6 +118,7 @@ def submit(service: SelectionService, principal: Principal, candidate_id: str,
         created_at=now, updated_at=now)
     session.add(row)
     try:
+        track(session, candidate, row, start=True)
         session.commit()
     except IntegrityError:
         session.rollback()
@@ -326,6 +330,7 @@ def _apply_report(service, principal, worker, report, now, *, process_images):
     if report.status != 'collecting':
         session.add(NativeCollectionReceipt(task_id=row.task_id, candidate_id=candidate.id, job_id=row.id,
             browser_id=worker.browser_id, item_status=report.status, payload_sha256=digest, received_at=now))
+    track(session, candidate, row)
 
 
 def _running(session, model, browser_id, *, lock=False):
@@ -355,6 +360,7 @@ def _claim(session, model, worker, principal, group_id, now):
         job.state, job.browser_id, job.updated_at = 'running', worker.browser_id, now
         if model is NativeCollectionJob:
             job.item_status, job.browser_name = 'collecting', worker.name
+            track(session, candidate, job)
         else:
             job.claimed_group_id = candidate.group_id
     return row

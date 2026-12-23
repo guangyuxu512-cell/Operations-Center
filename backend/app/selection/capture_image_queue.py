@@ -8,6 +8,7 @@ from uuid import uuid4
 from sqlalchemy import select, update
 
 from app.selection.capture_images import STORAGE_ERRORS, ImageProcessingError, download_image, image_slots, prepare_image
+from app.selection.collection_ledger import track
 from app.selection.models import Candidate, NativeCaptureImages, NativeCollectionJob, NativeCollectionReceipt
 from app.selection.native_collector import capture_digest, save_capture, set_report_result
 from app.selection.service import DomainError
@@ -105,6 +106,8 @@ def process_capture_images(database, storage, *, fetch=download_image, clock=tim
             else:
                 save_capture(session, candidate, job, product, digest, now, original_digest=receipt.payload_sha256)
                 session.delete(task)
+        if job.state == 'completed':
+            track(session, candidate, job)
     return True
 
 

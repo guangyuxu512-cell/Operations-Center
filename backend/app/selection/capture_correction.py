@@ -72,7 +72,8 @@ def correct(service, principal, candidate_id, body):
         before = row.payload_sha256
         previous = {k: row.payload.get(k) for k in patch}
         fill_capture_fields(row, patch)
-        if not missing_in(row.payload):
+        complete = not missing_in(row.payload)
+        if complete:
             set_report_result(session, candidate, job, 'saved', now, message='已补齐标题和主图', repair=True)
         receipt = CaptureCorrection(candidate_id=candidate_id, product_id=body.product_id,
             request_sha256=digest, actor_id=principal.token_id or 'admin', source=body.source,
@@ -82,6 +83,9 @@ def correct(service, principal, candidate_id, body):
         session.flush()
         session.refresh(row)
         session.refresh(receipt)
+        if complete:
+            from app.selection.collection_ledger import track
+            track(session, candidate, job)
 
     if any(row.payload.get(k) != v for k, v in patch.items()):
         raise DomainError(409, '补齐字段回读不一致，请重新核对')

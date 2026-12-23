@@ -1,4 +1,4 @@
-"""Observe candidate facts across configured groups. Never act on the business queue."""
+"""Observe candidates and their actual executions. Never act on the business queue."""
 import asyncio
 from collections import defaultdict
 import logging
@@ -20,8 +20,11 @@ log = logging.getLogger(__name__)
 
 
 def _new(candidate_id, group, rule, origin, now):
-    return registration(kind=KIND, window=rule.window, object_type='candidate', object_id=candidate_id,
-                        group=group, origin=origin, step=rule.step, now=now, event=uuid4())
+    if rule and rule.mode in ('external', 'off'):
+        rule = None  # A collection/attributes template does not own a sourcing execution.
+    return registration(kind=KIND, window=rule.window if rule else None, object_type='candidate',
+                        object_id=candidate_id, group=group, origin=origin,
+                        step=rule.step if rule and rule.step else 'intake', now=now, event=uuid4())
 
 
 def _adopt(task, gid, rule, now):
@@ -37,25 +40,25 @@ def task_for_new_job(session, candidate, now):
     """The candidate lock serializes this with a move or the first reconciliation."""
     rules = bindings(session)
     target = rules.get(candidate.group_id)
-    if not target or target.mode not in ('entry', 'continue'):
+    shared = session.info.get('shared_ledger')
+    entry = target and target.mode == 'entry'
+    if not shared and not entry:
         return
     task = current(session, KIND, 'candidate', candidate.id)
-    if task and task.origin == 'external' and target.mode == 'entry':
-        _adopt(task, candidate.group_id, target, now)
-    if not task and target.mode == 'entry':
-        # The group may just have been enabled. Never count an existing member as a new arrival.
-        task = _new(candidate.id, candidate.group_id, target, 'baseline', now)
-        session.add(task)
+    if task:
+        if task.state in ('completed', 'failed'):
+            return
+        if task.origin == 'external':
+            if entry:
+                _adopt(task, candidate.group_id, target, now)
+            else:
+                task.origin = 'execution'
         return task
-    if not task or task.state in ('completed', 'failed') or task.origin == 'external':
+    if target and target.mode == 'terminal':
         return
-    if task.group_id not in rules or rules[task.group_id].mode != 'entry':
-        return
-    if target.mode == 'entry':
-        if task.group_id == candidate.group_id and task.left_at is None:
-            return task
-    elif task.left_at is not None and task.step == target.step:
-        return task
+    task = _new(candidate.id, candidate.group_id, target, 'baseline' if entry else 'execution', now)
+    session.add(task)
+    return task
 
 
 def _transition(task, now, rule=None, *, discarded=False, decision=None, changed=True):
@@ -68,6 +71,10 @@ def _transition(task, now, rule=None, *, discarded=False, decision=None, changed
         advance(task, now, 'completed', 'rejected')
     elif decision:
         advance(task, now, 'pending', 'judgment')
+    elif (task.detail.get('sourceJobs') or task.origin == 'execution') and (
+            not rule or rule.mode in ('external', 'off')):
+        # An unrelated move cannot undo an observed execution or its reason for waiting.
+        return
     elif rule and rule.mode == 'continue':
         if changed or task.step == 'moved':
             advance(task, now, 'pending', rule.step, progress=False)
@@ -86,12 +93,13 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
         target = None if deleted else rules.get(candidate.group_id)
         enter = target and target.mode == 'entry'
         task = current(session, KIND, 'candidate', candidate.id)
-        if task and task.origin == 'external':
-            if not enter:
-                return
+        if task and task.origin in ('external', 'execution') and enter:
             _adopt(task, candidate.group_id, target, now)
-        if task and (task.group_id not in rules or rules[task.group_id].mode != 'entry'):
-            return
+            task.left_at = None
+        if task and task.origin == 'external':
+            if decision not in ('ready','approved','rejected'):
+                return
+            task.origin = 'execution'
         if task and (deleted or task.group_id != candidate.group_id or task.left_at is not None):
             task.left_at = task.left_at or now
             if enter:
@@ -105,12 +113,20 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
                 rejected = terminal and terminal.reason in ('discarded', 'no_source', 'rejected')
                 _transition(task, now, target, discarded=rejected, decision=decision)
                 return task.id
-        if not enter:
-            return
+        if not enter and not task:
+            # A real decision may be the first observable action. Re-saving a
+            # decision, or moving an unrelated item, never starts a second round.
+            if (not session.info.get('shared_ledger') or decision not in ('ready','approved','rejected')
+                    or session.scalar(select(Task.id).where(*IDENTITY, Task.object_id == candidate.id).limit(1))):
+                return
+            task = _new(candidate.id, candidate.group_id, target, 'execution', now)
+            session.add(task)
         if task is None:
             task = _new(candidate.id, candidate.group_id, target, 'entry' if decision is None else 'reconciled', now)
             session.add(task)
         _transition(task, now, target, decision=decision)
+        if not enter and task.state == 'completed':
+            task.closed_at = task.finished_at
         return task.id
 
 
@@ -129,7 +145,7 @@ def reconcile(session, rules, now, baseline):
     query = (select(Task, Candidate.group_id, term.created_at)
         .outerjoin(Candidate, Candidate.id == Task.object_id)
         .outerjoin(term, rejection)
-        .where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
+        .where(*SCOPE, Task.closed_at.is_(None),
                or_(and_(Task.left_at.is_(None), or_(Candidate.id.is_(None), Candidate.group_id != Task.group_id)),
                    and_(Task.left_at.is_not(None), or_(
                        term.created_at.is_not(None),
@@ -137,11 +153,16 @@ def reconcile(session, rules, now, baseline):
                        Candidate.group_id.in_(terminal),
                        and_(Task.step == 'moved', Candidate.group_id.in_(followup))))))
         .order_by(Task.id).limit(500).with_for_update(of=Task, skip_locked=True))
+    if not session.info.get('shared_ledger'):
+        query = query.where(Task.group_id.in_(groups))
     exits = session.execute(query).all()
     for task, gid, at in exits:
         changed = task.left_at is None
         task.left_at = task.left_at or now
-        if gid in groups:
+        if gid in groups and task.origin == 'execution':
+            _adopt(task, gid, rules[gid], now)
+            task.left_at = None
+        elif gid in groups:
             _transition(task, now)
             task.closed_at = now
         elif at is not None:
@@ -162,27 +183,36 @@ def reconcile(session, rules, now, baseline):
     return max(len(exits),len(missing))
 
 
-def _jobs(session, groups, since):
+def _jobs(session, groups, since, *, result=None):
     # Include outstanding work across midnight. Ignore copied terminal imports and older capture versions.
     job = SourcingJob
-    active = job.state.in_(('running', 'queued', 'waiting'))
+    # Keep predicates identical to the two partial indexes even for prepared plans.
+    active = text("ops_sourcing_jobs.state IN ('queued','waiting','running')")
     recent = and_(job.worker_token_id.is_not(None), job.updated_at >= since)
-    query = (select(job.candidate_id, job.id, job.offer_id, job.state, job.attempts, job.updated_at,
+    query = (select(Task.id.label('ledger_id'), Task.detail['sourceJobs'].label('links'),
+                    job.id, job.operation, job.offer_id, job.state, job.attempts, job.updated_at,
                     job.error_code, job.lease_until, job.worker_token_id.is_not(None).label('claimed'))
              .join(Task, Task.object_id == job.candidate_id)
              .join(CapturedProduct, CapturedProduct.candidate_id == job.candidate_id)
-             .where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
-                    or_(Task.left_at.is_(None), Task.step=='price', Task.detail['evidence']['job'].as_string().is_not(None)),
-                    Task.state != 'completed', job.operation == 'detail',
-                    job.capture_sha256 == CapturedProduct.payload_sha256, job.created_at >= Task.created_at,
-                    or_(active, recent)))
-    by_candidate = defaultdict(list)
+             .where(*SCOPE, Task.closed_at.is_(None), Task.state != 'completed',
+                    job.capture_sha256 == CapturedProduct.payload_sha256, job.created_at >= Task.created_at))
+    if result is None:
+        query = query.where(or_(active, and_(text("ops_sourcing_jobs.operation = 'detail'"), recent)))
+    else:
+        query = query.where(job.candidate_id == result.candidate_id, or_(active, job.id == result.id))
+    shared = session.info.get('shared_ledger')
+    if not shared:
+        query = query.where(Task.group_id.in_(groups), job.operation == 'detail',
+                            or_(Task.left_at.is_(None), Task.step=='price',
+                                Task.detail['evidence']['job'].as_string().is_not(None)))
+    by_task = defaultdict(list)
     for row in session.execute(query):
-        by_candidate[row.candidate_id].append(row)
-    return by_candidate
+        if not shared or (row.links or {}).get(row.id) == row.operation:
+            by_task[row.ledger_id].append(row)
+    return by_task
 
 
-def _price(task, jobs, now):
+def _execution(task, jobs, now):
     running = [j for j in jobs if j.state == 'running']
     live = [j for j in running if j.claimed and (j.lease_until or 0) > now
             and now - AGENT_FRESH_SECONDS < j.updated_at <= now]
@@ -205,13 +235,33 @@ def _price(task, jobs, now):
         state, reason = 'review', 'changed' if job.error_code == 'CAPTURE_CHANGED' else 'collection_failed'
     else:
         state = 'retry' if job.state == 'queued' and job.attempts else 'pending'
-    step = 'judgment' if job.state == 'success' else 'price'
-    advance(task, job.updated_at, state, step, reason, evidence=evidence, retries=max(0, job.attempts - 1))
+    step = 'judgment' if job.state == 'success' else ('search' if job.operation == 'search' else 'price')
+    advance(task, max(j.updated_at for j in jobs), state, step, reason,
+            evidence=evidence, retries=max(0, job.attempts - 1))
+
+
+def apply_result(session, task, job):
+    # A completed search cannot hide another offer still running or waiting on this task.
+    rows = _jobs(session, (), 0, result=job).get(task.id, ())
+    if any(row.id == job.id for row in rows):
+        _execution(task, rows, int(time.time()))
+
+
+def observe_result(session, job):
+    """A search can finish entirely between samples. Only its creation round can advance."""
+    if not session.info.get('shared_ledger'):
+        return
+    reference = dict(kind=KIND, candidate=job.candidate_id, job=job.id, execution=job.id,
+                     start=False, at=job.created_at)
+    with shadow_write(session, retry=reference):
+        task = current(session, KIND, 'candidate', job.candidate_id)
+        if task and task.state != 'completed' and task.detail.get('sourceJobs', {}).get(job.id) == job.operation:
+            apply_result(session, task, job)
 
 
 def _visitor(task, rows, observed):
     # A heartbeat does not advance progress. The timestamp of the last changed counts is retained.
-    if task.step == 'price' or task.detail.get('evidence', {}).get('job'):
+    if task.step == 'price' or task.detail.get('sourceJobs') or task.detail.get('evidence', {}).get('job'):
         return
     step = 'guest_detail' if 'detail' in rows else 'search'
     counts = {k: [v.done, v.total, v.failed] for k, v in rows.items()}
@@ -223,27 +273,60 @@ def _visitor(task, rows, observed):
         advance(task, observed, 'pending', 'judgment', evidence={'counts': counts})
 
 
+def _guest_entries(session, visitors, observed):
+    # The guest snapshot names candidates but has no round ID. It may start a
+    # first round or follow an open one, never reopen a closed one.
+    rules = bindings(session)
+    terminal = [gid for gid, rule in rules.items() if rule.mode == 'terminal']
+    query = (select(Candidate.id, Candidate.group_id, Task.id).outerjoin(
+                 Task, and_(*IDENTITY, Task.object_id == Candidate.id))
+             .where(Candidate.id.in_(visitors), Candidate.selected_at <= observed,
+                    Candidate.group_id.not_in(terminal),
+                    or_(Task.id.is_(None), and_(Task.origin == 'external', Task.closed_at.is_(None),
+                                               Task.created_at <= observed)))
+             .order_by(Candidate.id).limit(500).with_for_update(of=Candidate, skip_locked=True))
+    rows = session.execute(query).all()
+    manual = []
+    for cid, group_id, task_id in rows:
+        target = rules.get(group_id)
+        if task_id:
+            manual.append(task_id)
+        else:
+            origin = 'baseline' if target and target.mode == 'entry' else 'execution'
+            session.add(_new(cid, group_id, target, origin, observed))
+    if manual:
+        for task in session.scalars(select(Task).where(Task.id.in_(manual), Task.origin == 'external',
+                Task.closed_at.is_(None)).with_for_update(skip_locked=True)):
+            task.origin = 'execution'
+    session.flush()
+    return len(rows) == 500
+
+
 def sample(session, groups, snapshot, now, since):
     visitors = defaultdict(dict)
     if isinstance(snapshot, GuestSnapshot):
         for row in snapshot.rows:
             visitors[str(row.candidateId)][row.kind] = row
-    if not groups:
+    if not groups and not session.info.get('shared_ledger'):
         return
-    jobs = _jobs(session, groups, since)
-    wanted = visitors.keys() | jobs.keys()
-    query = select(Task).where(*SCOPE, Task.group_id.in_(groups), Task.closed_at.is_(None),
-                    or_(Task.left_at.is_(None), Task.step=='price', Task.detail['evidence']['job'].as_string().is_not(None)),
-        Task.state != 'completed', or_(Task.state == 'running', Task.object_id.in_(wanted)))
+    more = False
+    if visitors and session.info.get('shared_ledger'):
+        more = _guest_entries(session, visitors, snapshot.observedAt)
+    jobs = _jobs(session, groups, since or max(0, now - AGENT_FRESH_SECONDS))
+    query = select(Task).where(*SCOPE, Task.closed_at.is_(None), Task.state != 'completed',
+        or_(Task.state == 'running', Task.id.in_(jobs), Task.object_id.in_(visitors)))
+    if not session.info.get('shared_ledger'):
+        query = query.where(Task.group_id.in_(groups))
     for task in session.scalars(query.order_by(Task.id).with_for_update(skip_locked=True)):
         cid = task.object_id
-        if cid in jobs:
-            _price(task, jobs[cid], now)
+        if task.id in jobs:
+            _execution(task, jobs[task.id], now)
         elif cid in visitors:
             _visitor(task, visitors[cid], snapshot.observedAt)
         elif task.state == 'running':
             # Losing a live signal says nothing about the outcome or new business progress.
             advance(task, now, 'review', task.step, 'unconfirmed', evidence=task.detail.get('evidence'), progress=False)
+    return more
 
 
 def tick(database, settings, now, since, reconcile_due, initial=False):
@@ -253,6 +336,9 @@ def tick(database, settings, now, since, reconcile_due, initial=False):
             session.execute(text("SET LOCAL statement_timeout = '5s'"))
             if not session.scalar(select(text('pg_try_advisory_xact_lock(130038)'))):
                 return False
+        if session.info.get('shared_ledger'):
+            from app.ledger_recovery import retry_deferred
+            retry_deferred(session, now)
         rules = bindings(session)
         groups = tuple(k for k,r in rules.items() if r.mode == 'entry')
         if reconcile_due:
@@ -261,8 +347,8 @@ def tick(database, settings, now, since, reconcile_due, initial=False):
                 from app.ledger_daily import rollup
                 rollup(session, now)
             expire(session, now, require_ack=settings.shared_ledger or settings.ledger_daily)
-        sample(session, groups, guest_snapshot(settings.guest_progress_file, now), now, since)
-    return not reconcile_due or count < 500
+        more = sample(session, groups, guest_snapshot(settings.guest_progress_file, now), now, since)
+    return not more and (not reconcile_due or count < 500)
 
 
 async def run_forever(app):
@@ -279,7 +365,7 @@ async def run_forever(app):
                 app.state.ledger_checked_at = now
                 if due:
                     last_check = now
-            elif due:
+            else:
                 await asyncio.sleep(1)
                 continue
         except Exception as exc:

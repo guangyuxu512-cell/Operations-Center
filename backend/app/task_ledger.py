@@ -60,7 +60,7 @@ class Task(Base):
 
 
 @contextmanager
-def shadow_write(session):
+def shadow_write(session, *, retry=None):
     # Flush business changes outside the savepoint: never swallow a business error.
     session.flush()
     try:
@@ -77,6 +77,11 @@ def shadow_write(session):
                 session.execute(text("SELECT set_config('lock_timeout', :prior, true)"), {'prior': prior})
     except Exception as exc:
         log.warning('Ledger observation deferred (%s)', type(exc).__name__)
+        if retry and session.info.get('shared_ledger'):
+            # Keep a local pointer, never a second business command or a copy of the capture.
+            from app.ledger_recovery import defer
+            with shadow_write(session):
+                defer(session, retry)
 
 
 def current(session, kind, object_type, object_id, source=SOURCE, shop=''):
