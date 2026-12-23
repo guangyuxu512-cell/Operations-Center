@@ -14,7 +14,7 @@ def add_run(session, *, device, shop='123', activity='456', operation='add'):
     request = {'correlation_id': identifier, 'operation': operation}
     run = MarketingRun(id=identifier, request_key=str(uuid4()), device_id=device,
         local_shop_id='local-a', platform_shop_id=shop, operation=operation,
-        activity_id=activity if operation == 'add' else None, request=request,
+        activity_id=activity if operation in ('add', 'remove') else None, request=request,
         state='queued', created_at=1, updated_at=1)
     session.add(run)
     session.flush()

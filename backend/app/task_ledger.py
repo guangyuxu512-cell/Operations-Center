@@ -28,8 +28,12 @@ class Task(Base):
     __tablename__ = 'ops_task_ledger'
     __table_args__ = (
         CheckConstraint("state in ('pending','running','retry','review','completed','failed')", name='ck_ops_task_state'),
-        Index('uq_ops_task_open_scope', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
+        Index('uq_ops_task_open_round', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
+              text("(COALESCE(detail ->> 'promotionRequestKey', ''))"),
               unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
+        Index('ix_ops_promotion_library', text("((detail ->> 'productLibraryId'))"), 'id',
+              sqlite_where=text("kind='promotion' AND detail ->> 'promotionRequestKey' IS NOT NULL"),
+              postgresql_where=text("kind='promotion' AND detail ->> 'promotionRequestKey' IS NOT NULL")),
         Index('ix_ops_task_created', 'created_at', 'id'),
         Index('ix_ops_task_object_time', 'object_id', 'created_at', 'id'),
         Index('ix_ops_task_listing_product', text("((detail ->> 'platformProductId'))"),

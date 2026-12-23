@@ -16,8 +16,10 @@ def _stage(session, ledger_id, candidate_id, group_id, action, task_id=None, are
 
 def link_product(session, task, execution_id):
     if session.info.get('log_ledger') and execution_id:
-        _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id,
-               'products', 'product', shop_id=task.shop_id, attempt_id=task.attempt_id,
+        # The shared log contract accepts product IDs from eight digits. Keep short IDs on the ledger.
+        product = None if task.kind == 'promotion' and len(task.object_id) < 8 else task.object_id
+        _stage(session, task.id, product, task.group_id or None, 'ledger.observe', execution_id,
+               'products', 'product' if product else None, shop_id=task.shop_id, attempt_id=task.attempt_id,
                level='warning' if task.state in ('failed', 'review') else 'info')
 
 
