@@ -1,10 +1,12 @@
 """Read committed marketing facts only. Never lease a task or repeat a platform action."""
+from dataclasses import dataclass
 import logging
 
 from sqlalchemy import or_, select, text, tuple_, update
 
 from app.ledger_rules import Policy, PROMOTION_SOURCE, TEMPLATES
 from app.marketing.delivery import _BEFORE_WRITE
+from app.marketing import ledger_links as links
 from app.marketing.models import LEDGER_PENDING, MarketingRun
 from app.reporting.events import digest
 from app.rpa_queue.models import RpaTask
@@ -14,9 +16,21 @@ from app.task_ledger import Task, advance, registration
 log = logging.getLogger(__name__)
 
 
-def products(run):
-    items = run.request.get('discountProducts') or run.request.get('giftProducts')
-    return [row['productId'] for row in items] if items else run.request['productIds']
+@dataclass(frozen=True)
+class Scope:
+    shopId: str
+    since: int
+    window: int | None
+    groupId: str = ''
+    automatic: bool = False
+
+
+def scopes(policy):
+    # The previous single-shop observer still drains operations started before cutover.
+    legacy = {s.shopId: Scope(s.shopId, s.since, s.window, str(s.groupId)) for s in policy.marketing}
+    dynamic = {shop: Scope(shop, policy.promotionSince, window, automatic=True)
+               for shop, window in policy.promotion_windows().items()}
+    return legacy, dynamic
 
 
 def verdict(run, pid, ids):
@@ -51,7 +65,7 @@ def pending(scope, after=None):
 
 
 def project(session, scope, run):
-    ids = products(run)
+    ids = links.products(run)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError('invalid product set')
     execution = session.scalar(select(RpaTask.id).where(RpaTask.kind == 'marketing',
@@ -59,16 +73,34 @@ def project(session, scope, run):
         RpaTask.platform_shop_id == scope.shopId, RpaTask.local_shop_id == run.local_shop_id))
     if not execution:
         raise ValueError('missing original execution')
-    matches = session.scalars(select(Task).where(Task.kind == 'promotion',
-        Task.source_scope == PROMOTION_SOURCE, Task.object_type == 'product',
-        Task.object_id.in_(ids), Task.shop_id == scope.shopId,
-        or_(Task.closed_at.is_(None), Task.attempt_id == run.id)).with_for_update())
+    if scope.automatic:
+        matches = links.matches(session, scope.shopId, ids, run.request_key, run.id)
+    else:
+        matches = session.scalars(select(Task).where(Task.kind == 'promotion',
+            Task.source_scope == PROMOTION_SOURCE, Task.object_type == 'product',
+            Task.object_id.in_(ids), Task.shop_id == scope.shopId,
+            or_(Task.detail['promotionRequestKey'].as_string() == run.request_key,
+                Task.detail['promotionRequestKey'].as_string().is_(None) &
+                or_(Task.attempt_id == run.id, Task.closed_at.is_(None)))
+            ).with_for_update())
     by_id = {}
     for task in matches:
-        if (task.origin != 'marketing' or task.attempt_id != run.id
+        if scope.automatic != bool(task.detail.get('promotionRequestKey')):
+            # Do not convert or duplicate an in-flight order if the cutover is reverted.
+            raise ValueError('different promotion policy for an existing order')
+        observed = task.detail.get('marketingRunId') if scope.automatic else task.attempt_id
+        if (task.origin != 'marketing' or observed and observed != run.id
                 or task.object_id in by_id or task.closed_at is not None):
             raise ValueError('unresolved or conflicting previous attempt')
         by_id[task.object_id] = task
+    if scope.automatic:
+        for pid in ids:
+            if pid not in by_id:
+                if run.ledger_state is not None:
+                    raise ValueError('missing original promotion task')
+                by_id[pid] = links.new_task(session, scope.shopId, pid, run.request_key, scope.window,
+                                            run.created_at, run.id)
+        links.attach(session, list(by_id.values()))
     template = TEMPLATES['promotion']
     evidence = {'digest': digest([run.id, run.state, run.operation, run.result, run.error_code])}
     expected = {}
@@ -82,11 +114,16 @@ def project(session, scope, run):
             task.detail = {'initialAttempt':run.id, 'goal':'verified', 'steps':list(template.steps),
                            'operation':run.operation, 'promotionType':run.request.get('promotionType','full_discount')}
             session.add(task)
+        if scope.automatic:
+            task.attempt_id = run.id
+            task.detail = {**task.detail, 'marketingRunId':run.id, 'operation':run.operation,
+                           'promotionType':run.request.get('promotionType','full_discount'),
+                           'activityId':run.activity_id}
         state, step, reason, result = verdict(run, pid, ids)
         if state != 'pending':
-            advance(task, run.updated_at, state, step, reason, evidence=evidence)
+            advance(task, max(run.updated_at, task.created_at), state, step, reason, evidence=evidence)
         if result:
-            task.closed_at, task.result_type = run.updated_at, result
+            task.closed_at, task.result_type = task.finished_at, result
             if state == 'completed':
                 task.detail = {**task.detail, 'outcome':'verified'}
         expected[task.id] = (pid, state, result)
@@ -110,19 +147,24 @@ def reconcile(database, settings, cursors):
     if not settings.shared_ledger or not settings.ledger_policy_file:
         return
     policy = Policy.model_validate_json(settings.ledger_policy_file.read_bytes())
-    for scope in policy.marketing:
+    legacy, dynamic = scopes(policy)
+    for shop, scope in (legacy | dynamic).items():
         with database.sessions.begin() as session:
             if database.backend == 'postgresql':
                 session.execute(text("SET LOCAL lock_timeout = '350ms'"))
                 session.execute(text("SET LOCAL statement_timeout = '5s'"))
                 if not session.scalar(select(text('pg_try_advisory_xact_lock(130039)'))):
                     return
-            rows = session.scalars(pending(scope, cursors.get(scope.shopId))).all()
+            start = min((s for s in (legacy.get(shop), scope) if s), key=lambda s: s.since)
+            rows = session.scalars(pending(start, cursors.get(shop))).all()
             for run in rows:
                 try:
                     with session.begin_nested():
-                        project(session, scope, run)
+                        project(session, scope if run.created_at >= scope.since else legacy[shop], run)
                 except Exception as exc:
                     log.warning('Marketing ledger pending recheck (%s)', type(exc).__name__)
             # A damaged record cannot starve unrelated orders. Only committed checkpoints skip work.
-            cursors[scope.shopId] = (rows[-1].created_at, rows[-1].id) if len(rows) == 20 else None
+            cursors[shop] = (rows[-1].created_at, rows[-1].id) if len(rows) == 20 else None
+    if dynamic:
+        with database.sessions.begin() as session:
+            cursors['links'] = links.follow_links(session, cursors.get('links'), list(dynamic), policy.promotionSince)

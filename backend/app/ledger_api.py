@@ -12,6 +12,7 @@ from app import ledger_actions as actions
 from app import ledger_batches as batches
 from app import ledger_types as types
 from app import ledger_listing as listing
+from app.marketing import ledger_links as promotions
 from app.ledger_recovery import registration_pending
 from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Strict, bindings, entries, load_policy, promotion_shops
 from app.reporting.events import digest, event_id
@@ -41,12 +42,13 @@ class Observation(Strict):
 class Register(Observation):
     kind: Code
     source: str = Field(pattern=r'^[a-z][a-z0-9_-]{0,47}$')
-    groupId: UUID
+    groupId: UUID | None = None
     objectId: str = Field(pattern=r'^[a-zA-Z0-9:_-]{1,160}$')
     shopId: str | None = Field(default=None, pattern=r'^[1-9][0-9]{0,31}$')
     goal: Code
     windowId: str | None = Field(default=None, pattern=r'^[0-9a-f]{32}$')
     previousTaskId: UUID | None = None
+    requestKey: UUID | None = None
 
 
 class Change(Observation):
@@ -110,11 +112,11 @@ def visible(settings, principal):
     return and_(scope, Task.group_id.in_(principal.groups), or_(Task.object_type != 'candidate', live.exists()))
 
 
-def _authority(session, settings, principal, kind, source, gid, shop, *, worker=None, task=None):
-    policy, grants, choices = _policy(settings, principal)
+def _authority(session, settings, principal, kind, source, gid, shop, *, worker=None, task=None, join=None):
+    policy, grants, choices = join or _policy(settings, principal)
     if not accessible(principal, gid):
         raise DomainError(403, '任务范围未授权')
-    matches = [g for g in grants if (g.kind,g.source)==(kind,source) and (g.allGroups or UUID(gid) in g.groups)
+    matches = [g for g in grants if (g.kind,g.source)==(kind,source) and (g.allGroups or gid and UUID(gid) in g.groups)
                and shop in (g.shops or ('',)) and g.windowId == worker]
     if worker and not matches:
         raise DomainError(403, '上架窗口与店铺不匹配')
@@ -128,7 +130,10 @@ def _authority(session, settings, principal, kind, source, gid, shop, *, worker=
     if task and shop and (task.detail.get('windowId') != worker and not (task.origin == 'receipt' and not worker)
                           or grant.window is not None and grant.window != task.owner_window):
         raise DomainError(403, '无权操作此窗口的任务')
-    if policy.observes(kind, source, shop):
+    if join:
+        if not policy.observes(kind, source, shop) or shop not in policy.promotion_windows():
+            raise DomainError(409, '该店铺未启用逐笔优惠记账')
+    elif policy.observes(kind, source, shop):
         raise DomainError(409, '该店铺由优惠回执自动登记，请只读查询')
     return policy.template(kind), grant, False
 
@@ -186,6 +191,8 @@ def _receipt(session, body, *, context=None):
     content = body.model_dump(mode='json')
     # Old clients must produce exactly their original receipt digest.
     optional = ('windowId', 'shopId') if isinstance(body, Change) else ('windowId', 'previousTaskId')
+    if isinstance(body, Register) and body.requestKey is None:
+        content.pop('requestKey', None)
     for name in optional:
         if content.get(name) is None:
             content.pop(name, None)
@@ -363,15 +370,20 @@ def listing_receipt(body: listing.Receipt, request: Request, svc: Service, princ
 @router.post('/register')
 def register(body: Register, request: Request, svc: Service, principal: Reporter):
     session = svc.session
-    gid, shop = str(body.groupId), body.shopId or ''
+    gid, shop = str(body.groupId or ''), body.shopId or ''
+    if not gid and body.requestKey is None:
+        raise DomainError(422, '请提供任务所在分组')
     settings = request.app.state.settings
     listing_enabled = body.kind == 'listing' and listing.enrollment(_policy(settings, principal)[0], body)
     if listing_enabled:
         listing.lock(session, body)
     if types.custom(body.kind):
         batches.begin_write(session)
+    joining = _policy(settings, principal) if body.requestKey else None
+    if joining and body.kind != 'promotion':
+        raise DomainError(422, '请求号只用于对应优惠操作')
     rule, grant, self_service = _authority(session, settings, principal, body.kind, body.source, gid, shop,
-                                           worker=body.windowId)
+                                           worker=body.windowId, join=joining)
     custom = isinstance(rule, types.Definition)
     action = self_service and body.kind in actions.KINDS and actions.enabled(session)
     if body.previousTaskId and not (custom or listing_enabled or (action and body.kind == 'pricing')):
@@ -380,7 +392,7 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
 
     def observed(reply):
         request.state.log_context = dict(ledger_task_id=reply["taskId"], attempt_id=reply.get('attemptId', body.attemptId),
-                                         shop_id=shop or None, group_id=gid)
+                                         shop_id=shop or None, group_id=gid or None)
         return reply
 
     key, sha, prior = _receipt(session, body)
@@ -390,11 +402,15 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
         original = session.get(Task, prior['taskId'])
         if original and original.shop_id:
             _authority(session, settings, principal, original.kind, original.source_scope, original.group_id,
-                       original.shop_id, worker=body.windowId, task=original)
+                       original.shop_id, worker=body.windowId, task=original, join=joining)
         return observed(prior)
     now = int(time.time())
     if not now - 90*DAY <= body.observedAt <= now + 60 or (not custom and body.goal not in rule.outcomes):
         raise DomainError(422, '任务目标或时间无效')
+    if joining:
+        task = promotions.register(session, principal, joining[0], grant, body)
+        gid = task.group_id
+        return observed(_save(session, body, task, key, sha, attemptId=task.attempt_id))
     if listing_enabled:
         matched = listing.match_registration(session, body, grant, listing_enabled)
         if matched:

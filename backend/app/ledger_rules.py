@@ -121,6 +121,7 @@ class MarketingScope(Strict):
 class Policy(Strict):
     listingReporter: str | None = Field(default=None, min_length=1, max_length=64)
     listingSince: int | None = Field(default=None, strict=True, gt=0)
+    promotionSince: int | None = Field(default=None, strict=True, gt=0)
     marketing: tuple[MarketingScope, ...] = ()
     grants: tuple[Grant, ...] = ()
     templates: dict[str, Template] = Field(default_factory=dict)
@@ -136,8 +137,9 @@ class Policy(Strict):
             raise ValueError('duplicate marketing scope')
         for grant in self.grants:
             if (not grant.groups and not grant.allGroups or
-                    grant.allGroups and (grant.kind != 'listing' or grant.groups)):
-                raise ValueError('only listing may explicitly follow all authorized groups')
+                    grant.allGroups and (grant.groups or not (grant.kind == 'listing' or
+                        grant.kind == 'promotion' and grant.source == PROMOTION_SOURCE))):
+                raise ValueError('only shop work may follow all authorized groups')
             if grant.windowId and grant.kind != 'listing':
                 raise ValueError('only listing has a worker window')
             if grant.kind == SOURCING and grant.source == SOURCE and not grant.shops:
@@ -149,9 +151,21 @@ class Policy(Strict):
                 raise ValueError('invalid grant')
         return self
 
+    def promotion_windows(self):
+        """Use existing shop grants. A shared shop has no inferred owner."""
+        windows = {}
+        if self.promotionSince:
+            for grant in self.grants:
+                if grant.kind == 'promotion' and grant.source == PROMOTION_SOURCE:
+                    for shop in grant.shops:
+                        values = windows.setdefault(shop, set())
+                        if grant.window is not None:
+                            values.add(grant.window)
+        return {shop: next(iter(values)) if len(values) == 1 else None for shop, values in windows.items()}
+
     def observes(self, kind, source, shop):
-        return (kind == 'promotion' and source == PROMOTION_SOURCE
-                and any(s.shopId == shop for s in self.marketing))
+        return (kind == 'promotion' and source == PROMOTION_SOURCE and
+                (shop in self.promotion_windows() or any(s.shopId == shop for s in self.marketing)))
 
     def template(self, kind):
         return TEMPLATES.get(kind) or self.templates.get(kind)

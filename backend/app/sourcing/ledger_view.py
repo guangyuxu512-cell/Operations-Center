@@ -17,6 +17,7 @@ from app.selection.models import Group
 from app.selection.service import DomainError
 from app.sourcing.ledger import SCOPE
 from app.ledger_rules import SOURCE, entries
+from app.marketing import ledger_links as promotions
 from app.task_ledger import Task, visible_state
 
 router = APIRouter(prefix='/api/v1', tags=['task-ledger'])
@@ -103,14 +104,16 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         query = query.where(or_(and_(Task.kind == 'transfer', Task.source_scope == SOURCE,
             Task.object_type == 'candidate', Task.object_id.in_(candidates), Task.shop_id == '',
             Task.detail['productLibraryId'].as_string() == productLibraryId),
-            and_(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == productLibraryId)))
+            and_(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == productLibraryId),
+            and_(text(promotions.SCOPE), text(promotions.LIBRARY + ' = :library').bindparams(library=productLibraryId))))
     if platformProductId or platformShopId:
         from app.ledger_listing import PRODUCT_KEY
         if not (platformProductId and platformShopId):
             raise DomainError(422, '请同时提供抖店店号和自家商品编号')
-        query = query.where(text("ops_task_ledger.kind='listing'"),
-            text(PRODUCT_KEY + ' = :pid').bindparams(pid=platformProductId),
-            Task.detail['platformShopId'].as_string() == platformShopId)
+        query = query.where(or_(
+            and_(text("ops_task_ledger.kind='listing'"), text(PRODUCT_KEY + ' = :pid').bindparams(pid=platformProductId),
+                 Task.detail['platformShopId'].as_string() == platformShopId),
+            and_(text(promotions.SCOPE), Task.shop_id == platformShopId, Task.object_id == platformProductId)))
     if shopId:
         # Also bind the predicate when PostgreSQL reuses a generic prepared plan.
         query = query.where(text("ops_task_ledger.shop_id <> ''"))
@@ -138,8 +141,9 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
                 if k in t.detail},
              **(dict(steps=t.detail['steps'], goal=t.detail.get('goal')) if 'completion' in t.detail else {}),
              **({'sourceJobIds': sorted(t.detail['sourceJobs'])} if t.detail.get('sourceJobs') else {}),
+             **promotions.fields(t.detail),
              outcome=t.detail.get('outcome'), sequence=t.sequence, window=t.owner_window, kind=t.kind,
-             groupId=t.group_id, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
+             groupId=t.group_id or None, groupName=name, objectType=t.object_type, objectId=t.object_id, origin=t.origin, step=t.step,
              state=current_state, reason=t.reason, retries=t.retries, createdAt=t.created_at,
              lastProgressAt=t.progress_at, finishedAt=t.finished_at, leftAt=t.left_at,
              history=t.detail.get('trail', []))

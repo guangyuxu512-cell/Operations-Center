@@ -198,6 +198,8 @@ def exercise(engine,cfg):
         original=db.execute(text('SELECT id,event_id,state,step,object_id FROM ops_task_ledger ORDER BY id')).all()
     command.upgrade(cfg,'0040_task_indexes')
     command.upgrade(cfg,'head')
+    command.downgrade(cfg,'0048_listing_trace')
+    command.upgrade(cfg,'head')
     command.upgrade(cfg,'head')
     with engine.begin() as db:
         assert original==db.execute(text('SELECT id,event_id,state,step,object_id FROM ops_task_ledger ORDER BY id')).all()
@@ -217,17 +219,32 @@ def exercise(engine,cfg):
                                   "AND indrelid='ops_reporting_outbox'::regclass AND indpred IS NOT NULL"))
             db.execute(text('ANALYZE ops_task_ledger'))
             for sql, idx in [
-                ("kind='sourcing' AND source_scope='operations' AND object_type='candidate' AND object_id=:obj AND shop_id='' AND closed_at IS NULL",'uq_ops_task_open_scope'),
+                ("kind='sourcing' AND source_scope='operations' AND object_type='candidate' AND object_id=:obj AND shop_id='' AND closed_at IS NULL",'uq_ops_task_open_round'),
                 ("kind='sourcing' AND state='review' ORDER BY created_at,id LIMIT 20",'ix_ops_task_kind_state'),
                 ("object_id=:obj ORDER BY created_at DESC,id DESC LIMIT 50",'ix_ops_task_object_time'),
                 ("closed_at < 30 ORDER BY closed_at LIMIT 10",'ix_ops_task_closed')]:
                 plan=db.execute(text("EXPLAIN (ANALYZE, BUFFERS) SELECT id FROM ops_task_ledger WHERE "+sql),{'obj':original[0][-1]}).scalars()
                 lines=' '.join(plan)
                 # At this size the covering history key can be cheaper for a scoped point lookup.
-                if idx == 'uq_ops_task_open_scope':
+                if idx == 'uq_ops_task_open_round':
                     assert any(name in lines for name in (idx,'ix_ops_task_scope_history','ix_ops_task_object_time')),lines
                 else:
                     assert idx in lines,lines
+
+    with engine.begin() as db:
+        row = text("""INSERT INTO ops_task_ledger(id,event_id,kind,source_scope,object_type,object_id,
+            group_id,shop_id,origin,state,step,sequence,retries,created_at,detail)
+            VALUES (:id,:event,'promotion','douyin-marketing','product','88881111','','123',
+            'marketing','review','verify',1,0,1,:data)""")
+        for _ in range(2):
+            data = json.dumps(dict(promotionRequestKey=str(uuid4())))
+            db.execute(row, dict(id=str(uuid4()),event=str(uuid4()),data=data))
+        with pytest.raises(IntegrityError), db.begin_nested():
+            db.execute(row, dict(id=str(uuid4()),event=str(uuid4()),data=data))
+    with pytest.raises(RuntimeError, match='Preserve promotion history'):
+        command.downgrade(cfg,'0048_listing_trace')
+    with engine.connect() as db:
+        assert db.scalar(text('SELECT count(*) FROM ops_task_ledger')) == n + 2
 
 
 def test_postgres_upgrade(tmp_path,monkeypatch,sourcing_database_url):
