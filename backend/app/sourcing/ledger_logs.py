@@ -93,7 +93,9 @@ def result_context(session, job):
 
 def log_result(session, context, job):
     if 'ledger_task_id' in context:
-        reason = {'SESSION_EXPIRED':'expired', 'VERIFICATION_REQUIRED':'verify'}.get(job.error_code)
+        reason = {'SESSION_EXPIRED':'expired', 'VERIFICATION_REQUIRED':'verify',
+                  'DETAIL_PLATFORM_REJECTED':'rejected', 'PLATFORM_REQUEST_TIMEOUT':'network',
+                  'DETAIL_OFFER_UNAVAILABLE':'missing_data', 'DETAIL_RETRY_UNAVAILABLE':'unconfirmed'}.get(job.error_code)
         _stage(session, context['ledger_task_id'], job.candidate_id, context['group_id'], 'ledger.observe',
                job.id, level='info' if job.state=='success' else 'warning', reason=reason)
 
