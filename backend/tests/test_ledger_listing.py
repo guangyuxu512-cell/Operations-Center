@@ -101,6 +101,12 @@ def test_three_shops_ai_joins_late_outage_replay(tmp_path):
         current = read(c,admin,productLibraryId=first['objectId'])
         assert len(current)==3 and {i['shopId']:i['outcome'] for i in current} == {
             '121':'warehouse_saved', '122':None, '123':'published'}
+        # Filter all three branches before paging, even when timestamps tie.
+        paged = [read(c,admin,productLibraryId=first['objectId'],offset=i,limit=1)[0] for i in range(3)]
+        assert paged == current == sorted(current,key=lambda x:(x['createdAt'],x['taskId']),reverse=True)
+        assert read(c,admin,productLibraryId=first['objectId'],state='failed') == [
+            item for item in current if item['shopId']=='122']
+        assert not read(c,admin,productLibraryId='manual:101000000001',shopId='121')
         linked = {ctx['ledger_task_id'] for _,action,ctx in app.state.log_agent.rows if action=='ledger.observe'}
         assert linked == {item['taskId'] for item in current}
         by_platform = read(c,admin,platformProductId=confirmed['vendorProductId'], platformShopId='91123')

@@ -7,7 +7,7 @@ from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Query, Request
-from sqlalchemy import and_, case, func, or_, select, text
+from sqlalchemy import and_, case, func, or_, select, text, union_all
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.security.access import require_api_access
@@ -80,6 +80,21 @@ def attach_summary(session, progress, checked_at, now):
         progress['groups'].setdefault(group, {})['ledger'] = data
 
 
+def _library_tasks(query, library_id):
+    from app.sourcing.models import SourcingTransfer
+
+    # These kinds are disjoint. Search on each business key before sorting
+    # the short combined result. Visibility, all filters and paging stay shared.
+    candidates = select(SourcingTransfer.candidate_id).where(SourcingTransfer.product_id == library_id)
+    return union_all(
+        query.where(Task.kind == 'transfer', Task.source_scope == SOURCE,
+                  Task.object_type == 'candidate', Task.object_id.in_(candidates), Task.shop_id == '',
+                  Task.detail['productLibraryId'].as_string() == library_id),
+        query.where(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == library_id),
+        query.where(text(promotions.SCOPE), text(promotions.LIBRARY + ' = :library').bindparams(library=library_id)),
+    )
+
+
 @router.get('/task-ledger')
 def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depends(require_api_access)],
           window: int | None = Query(None, gt=0), state: Literal['pending', 'running', 'retry', 'review', 'completed', 'failed'] | None = None,
@@ -97,15 +112,6 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         principal.has('group.read'))).where(Task.object_type != 'batch', visible(request.app.state.settings, principal))
     if batchId:
         query = query.where(Task.batch_id == str(batchId))
-    if productLibraryId:
-        from app.sourcing.models import SourcingTransfer
-        # First resolve the indexed business identity. Never search the entire task JSON.
-        candidates = select(SourcingTransfer.candidate_id).where(SourcingTransfer.product_id == productLibraryId)
-        query = query.where(or_(and_(Task.kind == 'transfer', Task.source_scope == SOURCE,
-            Task.object_type == 'candidate', Task.object_id.in_(candidates), Task.shop_id == '',
-            Task.detail['productLibraryId'].as_string() == productLibraryId),
-            and_(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == productLibraryId),
-            and_(text(promotions.SCOPE), text(promotions.LIBRARY + ' = :library').bindparams(library=productLibraryId))))
     if platformProductId or platformShopId:
         from app.ledger_listing import PRODUCT_KEY
         if not (platformProductId and platformShopId):
@@ -130,8 +136,12 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
                           (Task.object_id, objectId), (Task.kind, kind)):
         if value is not None:
             query = query.where(column == str(value))
-    order = (Task.object_id,) if batchId else (Task.created_at.desc(), Task.id.desc())
-    rows = svc.session.execute(query.order_by(*order).offset(offset).limit(limit + 1)).all()
+    combined = _library_tasks(query, productLibraryId).subquery() if productLibraryId else None
+    cols = combined.c if combined is not None else Task
+    order = (cols.object_id,) if batchId else (cols.created_at.desc(), cols.id.desc())
+    page = select(combined) if combined is not None else query
+    page = page.order_by(*order).offset(offset).limit(limit + 1)
+    rows = svc.session.execute(query.from_statement(page) if combined is not None else page).all()
     return {'hasMore': len(rows) > limit, 'items': [
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
