@@ -18,7 +18,7 @@ REASONS = {
 
 def rollup(session, now):
     midnight = int(datetime.fromtimestamp(now, ZONE).replace(hour=0, minute=0, second=0, microsecond=0).timestamp())
-    batch = select(Task).where(Task.closed_at < midnight, Task.summary_event_id.is_(None),
+    batch = select(Task).where(Task.object_type != 'batch', Task.closed_at < midnight, Task.summary_event_id.is_(None),
         Task.state.in_(('completed','failed'))).order_by(Task.closed_at, Task.id).limit(500).with_for_update(skip_locked=True)
     partitions = defaultdict(list)
     for task in session.scalars(batch):

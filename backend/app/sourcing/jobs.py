@@ -23,6 +23,7 @@ from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import search_image
 from app.sourcing.ledger_logs import link_job, log_result, result_context
+from app.sourcing.ledger import observe_result
 from app.sourcing.models import SourcingAgentPresence, SourcingJob
 
 router = APIRouter(prefix='/api/v1', tags=['sourcing-worker'])
@@ -380,6 +381,7 @@ def report(job_id: UUID, body: ResultInput, request: Request, svc: Service,
         # The worker never reached the platform, so do not consume a platform attempt.
         job.attempts = max(0, job.attempts - 1)
     job.state, job.result, job.error_code, job.result_sha256, job.updated_at = state, result, body.error_code, digest, now
+    observe_result(svc.session, job)
     log_result(svc.session, request.state.log_context, job)
     svc.commit()
     return {'acknowledged':True}

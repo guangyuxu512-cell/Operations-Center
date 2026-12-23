@@ -1,11 +1,11 @@
-"""Shared shadow ledger. No dispatch, claims, synthetic heartbeats or business retries."""
+"""Shared ledger. A reservation never dispatches or retries a business command."""
 import logging
 from contextlib import contextmanager
 from uuid import NAMESPACE_URL, uuid4, uuid5
 
-from sqlalchemy import JSON, CheckConstraint, Index, Integer, String, delete, select, text
+from sqlalchemy import JSON, CheckConstraint, Index, Integer, String, and_, case, delete, func, select, text
 from sqlalchemy.dialects.postgresql import JSONB
-from sqlalchemy.orm import Mapped, mapped_column
+from sqlalchemy.orm import Mapped, aliased, mapped_column
 
 from app.ledger_rules import SOURCE
 from app.selection.models import Base
@@ -21,6 +21,11 @@ class Task(Base):
         Index('uq_ops_task_open_scope', 'kind', 'source_scope', 'object_type', 'object_id', 'shop_id',
               unique=True, sqlite_where=text('closed_at IS NULL'), postgresql_where=text('closed_at IS NULL')),
         Index('ix_ops_task_created', 'created_at', 'id'),
+        Index('uq_ops_task_batch_object', 'batch_id', 'object_id', unique=True,
+              sqlite_where=text('batch_id IS NOT NULL'), postgresql_where=text('batch_id IS NOT NULL')),
+        Index('ix_ops_task_retire', 'closed_at', 'id',
+              sqlite_where=text('batch_id IS NULL AND closed_at IS NOT NULL'),
+              postgresql_where=text('batch_id IS NULL AND closed_at IS NOT NULL')),
         Index('ix_ops_task_shop_time', 'shop_id', 'created_at', 'id',
               sqlite_where=text("shop_id <> ''"), postgresql_where=text("shop_id <> ''")),
         Index('ix_ops_task_kind_state', 'kind', 'state', 'created_at', 'id'),
@@ -40,6 +45,8 @@ class Task(Base):
     shop_id: Mapped[str] = mapped_column(String(40), default='', server_default='')
     rule_version: Mapped[int] = mapped_column(Integer, default=1, server_default='1')
     attempt_id: Mapped[str | None] = mapped_column(String(36))
+    batch_id: Mapped[str | None] = mapped_column(String(36))
+    lease_until: Mapped[int | None] = mapped_column(Integer)
     result_type: Mapped[str | None] = mapped_column(String(16))
     closed_at: Mapped[int | None] = mapped_column(Integer)
     summary_event_id: Mapped[str | None] = mapped_column(String(36))
@@ -60,7 +67,7 @@ class Task(Base):
 
 
 @contextmanager
-def shadow_write(session):
+def shadow_write(session, *, retry=None):
     # Flush business changes outside the savepoint: never swallow a business error.
     session.flush()
     try:
@@ -77,11 +84,21 @@ def shadow_write(session):
                 session.execute(text("SELECT set_config('lock_timeout', :prior, true)"), {'prior': prior})
     except Exception as exc:
         log.warning('Ledger observation deferred (%s)', type(exc).__name__)
+        if retry and session.info.get('shared_ledger'):
+            # Keep a local pointer, never a second business command or a copy of the capture.
+            from app.ledger_recovery import defer
+            with shadow_write(session):
+                defer(session, retry)
 
 
 def current(session, kind, object_type, object_id, source=SOURCE, shop=''):
     return session.scalar(select(Task).where(Task.kind == kind, Task.object_type == object_type,
         Task.object_id == object_id, Task.source_scope == source, Task.shop_id == shop, Task.closed_at.is_(None)).with_for_update())
+
+
+def visible_state(now):
+    # A pre-submit lease expires without a sweep or a fabricated progress event.
+    return case((and_(Task.state == 'running', Task.lease_until <= now), 'pending'), else_=Task.state)
 
 
 def registration(*, kind, window, object_type, object_id, group, origin, now, step, event):
@@ -119,14 +136,24 @@ def advance(task, now, state, step, reason=None, *, evidence=None, retries=None,
 def expire(session, now, *, require_ack=False):
     from app.reporting.models import ReportingOutbox
     # Never retire a review, an unresolved request or an unacknowledged daily delta.
-    criteria = [Task.closed_at < now - 90 * DAY, Task.state.in_(('completed', 'failed'))]
+    settled = [Task.closed_at < now - 90 * DAY, Task.state.in_(('completed', 'failed'))]
     acknowledged = Task.summary_event_id.in_(select(ReportingOutbox.event_id).where(ReportingOutbox.state=='sent'))
-    if require_ack:
-        criteria.append(acknowledged)
-    else:
-        criteria.append(acknowledged | ((Task.origin != 'external') & Task.summary_event_id.is_(None)))
-    ids = session.scalars(select(Task.id).where(*criteria).order_by(Task.closed_at)
-                          .limit(500).with_for_update(skip_locked=True)).all()
+    eligible = acknowledged if require_ack else (
+        acknowledged | ((Task.origin != 'external') & Task.summary_event_id.is_(None)))
+    ids = list(session.scalars(select(Task.id).where(*settled, eligible, Task.batch_id.is_(None),
+                          Task.object_type != 'batch').order_by(Task.closed_at, Task.id)
+                          .limit(500).with_for_update(skip_locked=True)))
+    # Missing receipts retain only their own batch, never block later batches.
+    parent = aliased(Task)
+    received = select(func.count()).where(Task.batch_id == parent.id, *settled, acknowledged).correlate(parent)
+    group = session.scalar(select(parent).where(parent.batch_id.is_(None), parent.origin == 'batch',
+        parent.summary_event_id.is_(None), parent.closed_at < now - 90 * DAY,
+        received.scalar_subquery() == parent.detail['size'].as_integer())
+        .order_by(parent.closed_at, parent.id).limit(1).with_for_update(skip_locked=True))
+    if group and group.object_type == 'batch' and group.state == 'completed':
+        children = session.scalars(select(Task.id).where(Task.batch_id == group.id)).all()
+        if len(children) == group.detail['size']:
+            ids.extend([group.id, *children])
     if ids:
         # Keep the compact first ACK as a replay fence, even when task details have expired.
         session.execute(delete(ReportingOutbox).where(ReportingOutbox.state=='recorded',
