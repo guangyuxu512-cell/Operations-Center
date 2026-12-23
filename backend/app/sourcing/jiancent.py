@@ -1,4 +1,4 @@
-"""Explicit shadow inquiries. No candidate edits, matching decisions or live ledger writes."""
+"""Read-only inquiries. Single-store shadow and bounded, device-authorized pilot."""
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -99,6 +99,10 @@ def binding(settings):
 
 
 def claim_scope(settings, device, shop):
+    from app.sourcing.jiancent_pool import PROTOCOL, pilot
+    if shop == PROTOCOL:
+        scope = pilot(settings)
+        return scope if scope and scope.device == device else None
     target = binding(settings)
     if target and target[0] == device and target[2] == shop:
         return target[1:]
@@ -114,10 +118,11 @@ def _access(request, principal):
     return target
 
 
-def search_fields(product, sku_id):
+def image_sequence(product, sku_id):
     sku = next((s for s in product['skus'] if s['skuId'] == sku_id), None)
     if not sku:
         raise DomainError(409, '采集规格不存在')
+    seen = set()
     for img in [sku.get('imageUrl'), *product['mainImages'][:2]]:
         if not img:
             continue
@@ -128,8 +133,16 @@ def search_fields(product, sku_id):
                 continue
         except (TypeError, ValueError):
             continue
-        return {'img': img, 'title': product['title'], 'skuSpec': sku['name']}
-    raise DomainError(409, '没有可用于试算的原始图片')
+        if img not in seen:
+            seen.add(img)
+            yield {'img': img, 'title': product['title'], 'skuSpec': sku['name']}
+
+
+def search_fields(product, sku_id):
+    first = next(image_sequence(product, sku_id), None)
+    if not first:
+        raise DomainError(409, '没有可用于试算的原始图片')
+    return first
 
 
 def _owned(session, task_id, target, candidate_id):
@@ -198,7 +211,16 @@ def accept(session, task, terminal):
         return
     try:
         if data['operation'] == 'search':
-            task.shadow_result = SearchReceipt.model_validate(terminal.result).model_dump()
+            result = dict(terminal.result)
+            pool = {}
+            if data.get('protocol') == 'pool-v1':
+                product_id = result.pop('productId', '')
+                size = result.pop('poolSize', 0)
+                if (not isinstance(product_id, str) or not product_id.isascii() or not product_id.isdigit()
+                        or not 5 <= len(product_id) <= 30 or type(size) is not int or size < 1):
+                    raise ValueError('来源店铺商品池不可核实')
+                pool = dict(productId=product_id, poolSize=size)
+            task.shadow_result = {**SearchReceipt.model_validate(result).model_dump(), **pool}
         else:
             q = Quote.model_validate(terminal.result)
             if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])

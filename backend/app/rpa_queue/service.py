@@ -11,6 +11,7 @@ from sqlalchemy.orm import Session, aliased
 
 from app.rpa_queue import recheck
 from app.rpa_queue.models import RpaTask
+from app.sourcing import jiancent_pool
 
 
 LEASE_SECONDS = 180
@@ -65,7 +66,7 @@ def enqueue(session: Session, *, kind: str, dispatch_id: str, device_id: str,
 
 
 def _gap(previous: RpaTask, current: RpaTask) -> int:
-    next_page = (previous.pace_scope is not None and previous.pace_scope == current.pace_scope
+    next_page = (current.kind != 'jiancent' and previous.pace_scope is not None and previous.pace_scope == current.pace_scope
                  and previous.page_key is not None and current.page_key is not None
                  and previous.page_key != current.page_key)
     lower, upper = (3, 6) if next_page else (30, 60)
@@ -110,7 +111,7 @@ expire_marketing_leases = expire_write_leases
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
           allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
           allow_warehouse: bool = False, workstation: bool = False,
-          jiancent_shop: tuple[str, str] | None = None) -> dict | None:
+          jiancent_shop: tuple[str, str] | jiancent_pool.Pilot | None = None) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
     if allow_single and not allow_gift:
@@ -129,6 +130,9 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             # A lost quote is inconclusive. Don't keep reopening the browser.
             old.state, old.finished_at, old.updated_at = 'done', now, now
             old.shadow_result = {'error': 'JC_LEASE_EXPIRED'}
+            if old.request.get('protocol') == jiancent_pool.PROTOCOL:
+                from app.sourcing.jiancent_route import observe
+                observe(session, old, 'review', 'unconfirmed')
         else:
             old.state, old.credential_hash, old.lease_until, old.updated_at = 'pending', None, None, now
     session.flush()
@@ -166,12 +170,17 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     if workstation:
         candidates.extend(recheck.due(session, device_id, now, marketing=allow_single, warehouse=allow_warehouse))
     # Do not let an earlier comparison block a live job, including work for another capability.
-    if workstation and jiancent_shop and not candidates:
+    if workstation and isinstance(jiancent_shop, jiancent_pool.Pilot) and not candidates:
+        if jiancent_shop.device == device_id:
+            selected = jiancent_pool.assign(session, jiancent_shop, now)
+            if selected:
+                candidates.append(selected)
+    elif workstation and jiancent_shop and not candidates:
         local, shop = jiancent_shop
         busy = exists(select(1).where(earlier.device_id == device_id, earlier.platform_shop_id == shop,
                              earlier.state.in_(('pending', 'pending_wh', 'pending_v2', 'pending_v3'))))
         candidates.extend(session.scalars(select(RpaTask).where(RpaTask.device_id == device_id,
-            RpaTask.kind == 'jiancent', RpaTask.state == 'pending_jc', ~busy,
+            RpaTask.kind == 'jiancent', RpaTask.state == 'pending_jc', RpaTask.pace_scope.is_(None), ~busy,
             RpaTask.local_shop_id == local, RpaTask.platform_shop_id == shop)
             .order_by(RpaTask.created_at, RpaTask.id).limit(1).with_for_update(skip_locked=True)))
     for task in candidates:

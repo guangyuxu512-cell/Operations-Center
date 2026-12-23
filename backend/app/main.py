@@ -23,6 +23,7 @@ from app.sourcing.api import lookup_router as sourcing_lookup_router
 from app.sourcing.image_link_sync import run_forever as sync_library_images
 from app.sourcing.jobs import router as sourcing_jobs_router
 from app.sourcing.jiancent import router as jiancent_router
+from app.sourcing.jiancent_route import router as jiancent_pilot_router
 from app.sourcing.ledger import run_forever as monitor_ledger
 from app.sourcing.ledger_view import router as ledger_router
 from app.ledger_api import router as ledger_events
@@ -152,6 +153,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(sourcing_router)
     app.include_router(sourcing_lookup_router)
     app.include_router(sourcing_jobs_router)
+    app.include_router(jiancent_pilot_router)
     app.include_router(jiancent_router)
     app.include_router(sourcing_presence_router)
     app.include_router(ledger_router)

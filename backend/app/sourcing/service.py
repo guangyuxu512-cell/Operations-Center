@@ -31,7 +31,7 @@ def match_read(row: SourceMatch, supplier_sku_image_url=None):
             'totalCost': format(total_cost, '.2f') if total_cost is not None else None,
             'selected': row.selected, 'supplierSkuId': ai.get('supplierSkuId'),
             'supplierSkuImageUrl': supplier_sku_image_url, 'aiScore': ai.get('aiScore'),
-            'reason': ai.get('reason', ''), 'captureVersion': ai.get('captureVersion'), 'priceSource': ai.get('priceSource'),
+            'reason': ai.get('reason', ''), 'captureVersion': ai.get('captureVersion'), 'priceSource': ai.get('priceSource'), **({'quoteId':ai['quoteId']} if ai.get('quoteId') else {}),
             'createdAt': row.created_at, 'updatedAt': row.updated_at}
 
 
@@ -172,6 +172,7 @@ def edit_match(svc, principal, candidate_id, match_id, body: MatchEdit):
             or row.quantity != body.quantity or row.shipping != body.shipping or supplier_changed):
         # A manually changed value is no longer the exact platform reading.
         info['priceSource'] = 'manual'
+        info.pop('quoteId', None)
     if row.unit_price != body.unit_price or row.shipping != body.shipping:
         row.price_recorded_at = now if body.unit_price is not None or body.shipping is not None else None
     row.source_spec, row.unit_price, row.quantity, row.shipping, row.updated_at = (

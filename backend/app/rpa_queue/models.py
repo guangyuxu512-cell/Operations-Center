@@ -14,6 +14,8 @@ class RpaTask(Base):
                         name='ck_ops_rpa_state'),
         Index('ix_ops_rpa_device_queue', 'device_id', 'state', 'created_at', 'id'),
         Index('ix_ops_rpa_device_shop_queue', 'device_id', 'state', 'platform_shop_id', 'created_at', 'id'),
+        Index('ix_ops_rpa_jc_recent', 'device_id', 'kind', 'finished_at'),
+        Index('ix_ops_rpa_jc_cursor', 'device_id', 'kind', 'platform_shop_id', 'page_key'),
         Index('ix_ops_rpa_state_lease', 'state', 'lease_until'),
         Index('ix_ops_rpa_shop_recent', 'platform_shop_id', 'finished_at'),
         Index('uq_ops_rpa_running_shop', 'platform_shop_id', unique=True,

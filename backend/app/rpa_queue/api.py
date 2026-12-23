@@ -188,6 +188,9 @@ async def receive(task_id: UUID, request: Request, response: Response,
             jiancent.accept(session, task, terminal)
             task.state, task.payload_sha256 = 'done', digest
             task.finished_at = task.updated_at = int(time.time())
+            if task.request.get('protocol') == 'pool-v1':
+                from app.sourcing.jiancent_route import received
+                received(session, task, terminal, request.app.state.settings)
         elif task.pace_scope == recheck.RECHECK:
             now = int(time.time())
             session.add(RpaRetryReceipt(task_id=task.id, attempt=attempt_number, device_id=task.device_id,

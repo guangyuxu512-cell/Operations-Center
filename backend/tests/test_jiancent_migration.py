@@ -23,8 +23,12 @@ def test_shadow_queue_preserves_old_tasks_and_blocks_lossy_downgrade(tmp_path, m
     indexes = {i['name'] for i in inspect(engine).get_indexes('ops_rpa_tasks')}
     command.upgrade(config, new)
     command.downgrade(config, old)
-    command.upgrade(config, new)
     assert indexes == {i['name'] for i in inspect(engine).get_indexes('ops_rpa_tasks')}
+    command.upgrade(config, new)
+    upgraded = {i['name']: i['column_names'] for i in inspect(engine).get_indexes('ops_rpa_tasks')}
+    assert indexes | {'ix_ops_rpa_jc_recent', 'ix_ops_rpa_jc_cursor'} == set(upgraded)
+    assert upgraded['ix_ops_rpa_jc_recent'] == ['device_id','kind','finished_at']
+    assert upgraded['ix_ops_rpa_jc_cursor'] == ['device_id','kind','platform_shop_id','page_key']
     with engine.begin() as db:
         assert db.scalar(text("SELECT state FROM ops_rpa_tasks WHERE id='old'")) == 'pending_v3'
         db.execute(insert, dict(id='new', kind='jiancent', state='pending_jc'))

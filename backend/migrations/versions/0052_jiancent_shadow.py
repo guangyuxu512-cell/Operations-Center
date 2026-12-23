@@ -27,10 +27,14 @@ def _change(add):
 
 def upgrade():
     _change(True)
+    op.create_index('ix_ops_rpa_jc_recent', 'ops_rpa_tasks', ['device_id','kind','finished_at'])
+    op.create_index('ix_ops_rpa_jc_cursor', 'ops_rpa_tasks', ['device_id','kind','platform_shop_id','page_key'])
 
 
 def downgrade():
     if op.get_bind().scalar(sa.text(
             "SELECT 1 FROM ops_rpa_tasks WHERE kind='jiancent' OR state='pending_jc' OR shadow_result IS NOT NULL LIMIT 1")):
         raise RuntimeError('Keep existing Jiancent receipts. Disable the channel instead.')
+    op.drop_index('ix_ops_rpa_jc_cursor', table_name='ops_rpa_tasks')
+    op.drop_index('ix_ops_rpa_jc_recent', table_name='ops_rpa_tasks')
     _change(False)
