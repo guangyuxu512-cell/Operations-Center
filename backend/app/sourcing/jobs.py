@@ -225,23 +225,29 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
         images = capture.payload.get('mainImages') if isinstance(capture.payload, dict) else None
         if not isinstance(images, list) or not images or not isinstance(images[0], str):
             raise DomainError(409, '采集商品缺少主图')
-    existing = svc.session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
+    job = queue_read(svc.session, candidate, capture, body, source_image_url)
+    svc.commit()
+    return _view(job, svc.session)
+
+
+def queue_read(session, candidate, capture, body, source_image_url):
+    """Same deduplication fence for original calls and explicit Jiancent fallback."""
+    existing = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
         SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
         SourcingJob.offer_id == body.offer_id, SourcingJob.source_sku_id == body.sku_id,
         SourcingJob.source_image_url == source_image_url,
         SourcingJob.state.in_(['queued', 'running', 'waiting']))
         .order_by(SourcingJob.created_at.desc()))
     if existing:
-        return _view(existing, svc.session)
+        return existing
     now = int(time.time())
     job = SourcingJob(id=str(uuid4()), candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
         operation=body.operation, offer_id=body.offer_id, source_sku_id=body.sku_id,
         source_image_url=source_image_url,
         state='queued', attempts=0, created_at=now, updated_at=now)
-    link_job(svc.session, candidate, job)
-    svc.session.add(job)
-    svc.commit()
-    return _view(job, svc.session)
+    link_job(session, candidate, job)
+    session.add(job)
+    return job
 
 
 @router.get('/candidates/{candidate_id}/sourcing/jobs/{job_id}')

@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.rpa_queue import recheck
+from app.sourcing import jiancent
 from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
@@ -79,6 +80,7 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                 executor: str | None = Header(default=None, alias='X-Executor-Kind'),
                 instance: str | None = Header(default=None, alias='X-Workstation-Instance'),
                 generation: str | None = Header(default=None, alias='X-Workstation-Generation'),
+                jiancent_shop: str | None = Header(default=None, alias='X-Jiancent-Shadow-Shop'),
                 capability: str | None = Header(default=None, alias='X-Operations-Capability'),
                 capability_version: str | None = Header(default=None, alias='X-Operations-Capability-Version')):
     if not request.app.state.settings.direct_rpa_enabled:
@@ -121,7 +123,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     task = claim_task(session, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
                       allow_gift=gift, allow_single=single, allow_warehouse=warehouse,
-                      workstation=executor == 'workstation')
+                      workstation=executor == 'workstation',
+                      jiancent_shop=jiancent.claim_scope(request.app.state.settings, str(device_id), jiancent_shop))
     session.commit()
     response.headers['Cache-Control'] = 'no-store'
     if gift or warehouse:
@@ -181,6 +184,13 @@ async def receive(task_id: UUID, request: Request, response: Response,
         elif task.payload_sha256 is not None:
             if task.payload_sha256 != digest:
                 raise HTTPException(409, '结果与已有回执不一致')
+        elif task.kind == 'jiancent':
+            jiancent.accept(session, task, terminal)
+            task.state, task.payload_sha256 = 'done', digest
+            task.finished_at = task.updated_at = int(time.time())
+            if task.request.get('protocol') == 'pool-v1':
+                from app.sourcing.jiancent_route import received
+                received(session, task, terminal, request.app.state.settings)
         elif task.pace_scope == recheck.RECHECK:
             now = int(time.time())
             session.add(RpaRetryReceipt(task_id=task.id, attempt=attempt_number, device_id=task.device_id,

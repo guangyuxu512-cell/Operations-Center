@@ -37,6 +37,9 @@ def _observe(session, candidate, kind, fact):
 
 def project(session, kind, cid, fact):
     """Caller holds the business row or the locked, ordered recovery record."""
+    if kind == 'sourcing' and 'jiancent' in fact:
+        from app.sourcing.jiancent_route import project_ledger
+        return project_ledger(session, cid, fact)
     path = session.info.get('ledger_policy_file')
     if path and kind in Policy.model_validate_json(path.read_bytes()).templates:
         return  # Explicit private definitions are not the built-in workflow.

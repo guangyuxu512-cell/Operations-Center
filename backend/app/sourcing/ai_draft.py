@@ -5,7 +5,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from pydantic import Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select, update
@@ -37,6 +37,7 @@ def canonical_1688(value):
 
 
 class SkuOffer(Input):
+    quote_id: UUID | None = Field(default=None, alias='quoteId')
     offer_url: Annotated[StrictStr, Field(min_length=1, max_length=2048, alias='offerUrl')]
     supplier_sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='supplierSkuId')]
     supplier_spec: Annotated[StrictStr, Field(min_length=1, max_length=300, alias='supplierSpec')]
@@ -157,7 +158,10 @@ def _inferred_offer(url):
     return OfferInput(platform=platform, url=url)
 
 
-def _detail(svc, candidate_id, version, offer, cache):
+def _detail(svc, candidate_id, version, offer, cache, item, choice):
+    if choice.quote_id:
+        from app.sourcing.jiancent_route import quoted_detail
+        return quoted_detail(svc.session, candidate_id, version, offer, item.sku_id, choice)
     if offer.platform != '1688':
         return None
     try:
@@ -194,7 +198,7 @@ def _validate_choice(detail, choice):
             raise DomainError(409, '匹配的货源 SKU 当前无库存')
     if choice.unit_price is not None and 'shippingRegionCode' not in detail:
         raise DomainError(409, '旧版货源价格可能是多件价，请重新读取一件代发详情')
-    if choice.unit_price is not None and (detail.get('priceSource') != 'dropship_selector'
+    if choice.unit_price is not None and (detail.get('priceSource') not in ('dropship_selector','jiancent_preview')
             or source.get('unitPrice') is None or Decimal(str(source['unitPrice'])) != choice.unit_price):
         raise DomainError(409, '货源单价与代发规格结果不一致')
     _choice_shipping(detail, choice)
@@ -320,7 +324,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
     cache = {}
     for item in body.skus:
         for choice in _choices(body, item):
-            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache)
+            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache, item, choice)
             _validate_choice(detail, choice)
     now = int(time.time())
     existing_offers = {offer.url:offer for offer in svc.session.scalars(
@@ -363,12 +367,13 @@ def save(svc, principal, candidate_id, body: DraftInput):
                 svc.session.add(match)
             match.sku_name = sku_name[:500]
             match.merchant_code = original_sku.get('merchantCode')
-            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache)
+            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache, item, choice)
             match.unit_price, match.shipping, match.quantity = choice.unit_price, _choice_shipping(detail, choice), choice.quantity
             match.price_recorded_at = now if match.unit_price is not None or match.shipping is not None else None
             match.ai_info = {'supplierSkuId':choice.supplier_sku_id, 'aiScore':choice.ai_score,
                 'reason':choice.reason, 'captureVersion':body.capture_version,
-                'priceSource':'dropship_selector' if offer.platform == '1688' else 'ai_supplied'}
+                **({'priceSource':'jiancent_preview','quoteId':str(choice.quote_id)} if choice.quote_id else
+                   {'priceSource':'dropship_selector' if offer.platform == '1688' else 'ai_supplied'})}
             match.selected, match.updated_at = choice.selected, now
     skus = []
     for item in body.skus:
