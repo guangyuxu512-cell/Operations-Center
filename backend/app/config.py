@@ -24,6 +24,7 @@ class Settings:
     central_schedule_enabled: bool = False
     direct_rpa_enabled: bool = False
     native_workstation_operations_enabled: bool = False
+    jiancent_shadow_target: str = ''
     native_workstation_only_devices: tuple[str, ...] = ()
     local_schedule_enabled: bool = False
     shop_interval_seconds: int = 30
@@ -99,6 +100,7 @@ def settings_from_environment() -> Settings:
         direct_rpa_enabled=os.environ.get("OPS_DIRECT_RPA_ENABLED") == "1",
         native_workstation_operations_enabled=os.environ.get("OPS_NATIVE_WORKSTATION_OPERATIONS_ENABLED") == "1",
         native_workstation_only_devices=native_devices,
+        jiancent_shadow_target=os.environ.get('OPS_JIANCENT_SHADOW_TARGET', '').strip(),
         local_schedule_enabled=os.environ.get("OPS_LOCAL_SCHEDULE_ENABLED") == "1",
         shop_interval_seconds=max(30, min(60, int(os.environ.get("OPS_SHOP_INTERVAL_SECONDS", "30")))),
         shop_interval_max_seconds=60,
