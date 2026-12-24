@@ -8,6 +8,7 @@ from uuid import NAMESPACE_URL, UUID, uuid5
 from fastapi import APIRouter, Request
 from pydantic import Field, StrictBool
 from sqlalchemy import select
+from sqlalchemy.exc import OperationalError
 
 from app.ledger_actions import _observe
 from app.ledger_batches import verify_holder
@@ -25,6 +26,7 @@ from app.sourcing.ledger_logs import link_execution
 from app.task_ledger import Task, advance, current, registration
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing/jiancent/pilot', tags=['sourcing'])
+RECHECK_AFTER = 30 * 60
 
 
 class Decision(Input):
@@ -64,6 +66,7 @@ def _task(session, task_id, scope, candidate):
 class Reference(Input):
     ledgerTaskId: UUID | None = None
     attemptId: UUID | None = None
+    confirmRetryOf: UUID | None = None
 
 
 class PictureSearch(Search, Reference):
@@ -144,6 +147,48 @@ def _round(session, c, scope, body, principal):
     return None
 
 
+def _confirmed_retry(svc, scope, active, body, query, now):
+    """Only an explicit, same-round reread can replace a lost read, never a business write."""
+    old_id = str(body.confirmRetryOf)
+    reads = active.detail.get('openReads', {}) if active else {}
+    blocked = [key for key, item in reads.items() if item.get('query') == query
+               and item['reason'] in (None, 'unconfirmed')]
+    if not body.confirmRetryOf:
+        if blocked:
+            raise DomainError(409, '同一请求仍在执行或结果未确认，请回读原任务')
+        return None
+    if (not active or str(body.ledgerTaskId) != active.id or blocked != [old_id]
+            or old_id in active.detail.get('readRetries', {})):
+        raise DomainError(409, '请核实待确认的原任务、账本和查询内容')
+    # Receipts lock the queue row first. Never treat a concurrent receipt as a missing row.
+    try:
+        old = svc.session.get(RpaTask, old_id, with_for_update={'nowait':True}, populate_existing=True)
+    except OperationalError as exc:
+        if getattr(exc.orig, 'sqlstate', None) != '55P03':
+            raise
+        raise DomainError(409, '原任务正在更新，请稍后回读') from None
+    entry = reads[old_id]
+    if old:
+        data, result = old.request, old.shadow_result or {}
+        if (old.kind != 'jiancent' or old.device_id != scope.device or not permitted(scope, data)
+                or data.get('ledgerTaskId') != active.id or data.get('readKey') != query
+                or data.get('candidateId') != active.object_id or data.get('requestId') == str(body.requestId)
+                or old.state != 'done' or entry['reason'] != 'unconfirmed' or not result.get('error')
+                or set(result) - {'error', 'diagnostic'}):
+            raise DomainError(409, '原任务仍在执行、已有结果或信息不符，请回读')
+        since, reason = old.finished_at or old.updated_at, 'no_result'
+    else:
+        since, reason = entry.get('since'), 'task_missing'
+        if since is None:
+            # Older orphaned entries have no trustworthy start time.
+            active.detail = {**active.detail, 'openReads': {**reads, old_id: {**entry, 'since': now}}}
+            svc.commit()
+            raise DomainError(409, '首次核实原任务缺失，请在 30 分钟后再次确认')
+    if now < since + RECHECK_AFTER:
+        raise DomainError(409, f'原请求尚在核实期，{since + RECHECK_AFTER - now} 秒后可确认重发')
+    return reason
+
+
 @router.post('', status_code=202)
 def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Request, svc: Service, principal: Actor):
     c, scope = _locked(svc, principal, candidate_id, request)
@@ -151,7 +196,8 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
     ref = _id(scope.batch, c.id, 'read', str(body.requestId))
     if isinstance(body, PictureSearch) and not body.imageUrl:
         ref = _id(scope.batch, c.id, body.skuId)
-    fingerprint = _id(body.model_dump(mode='json'))
+    # Keep old request fingerprints byte-compatible when no retry was requested.
+    fingerprint = _id(body.model_dump(mode='json', exclude={'confirmRetryOf'} if not body.confirmRetryOf else set()))
     existing = session.scalar(select(RpaTask).where(RpaTask.kind == 'jiancent', RpaTask.dispatch_id == ref))
     if existing:
         if existing.request.get('queryKey', fingerprint) != fingerprint:
@@ -166,10 +212,7 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
     active = _round(session, c, scope, body, principal)
     if body.attemptId and (not active or active.attempt_id != str(body.attemptId)):
         raise DomainError(409, '执行尝试不一致')
-    query = _id(body.model_dump(mode='json', exclude={'requestId', 'ledgerTaskId', 'attemptId'}))
-    if active and any(r.get('query') == query and r['reason'] in (None, 'unconfirmed')
-                      for r in active.detail.get('openReads', {}).values()):
-        raise DomainError(409, '同一请求仍在执行或结果未确认，请回读原任务')
+    query = _id(body.model_dump(mode='json', exclude={'requestId', 'ledgerTaskId', 'attemptId', 'confirmRetryOf'}))
     if isinstance(body, PictureSearch):
         fields = _search(session, c, body)
     else:
@@ -182,10 +225,19 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
         ledger_id = _id('ledger', scope.batch, c.id)
         if session.get(Task, ledger_id):
             raise DomainError(409, '本批已结束，请核实原结果')
+    now = int(time.time())
+    retry_reason = _confirmed_retry(svc, scope, active, body, query, now)
+    if retry_reason:
+        fields['replaces'] = str(body.confirmRetryOf)
     task = _queue(session, scope, ref, dict(protocol=PROTOCOL, batch=scope.batch, operation=body.operation,
         candidateId=c.id, captureVersion=cap.payload_sha256, requestId=str(body.requestId), queryKey=fingerprint,
         dataOnly=True, readKey=query, ledgerTaskId=ledger_id,
         ledgerAttempt=str(body.attemptId) if body.attemptId else None, **fields))
+    if retry_reason:
+        old_id = fields['replaces']
+        retries = dict(active.detail.get('readRetries', {}))
+        retries[old_id] = dict(reason=retry_reason, at=now, replacement=task.id)
+        active.detail = {**active.detail, 'readRetries':retries}
     observe(session, task, 'pending', start=True)
     svc.commit()
     return _view(session, task)
@@ -242,13 +294,16 @@ def _diagnostic(task, terminal):
 
 def received(session, task, terminal, settings):
     data = task.request
-    scope = pilot(settings)
+    scope = pilot(settings, background=True)
     error = task.shadow_result.get('error')
     if error:
         task.shadow_result = {**task.shadow_result, 'diagnostic':_diagnostic(task, terminal)}
     c = session.get(Candidate, data['candidateId'], with_for_update=True)
     if not c:
         return
+    ledger = session.get(Task, data['ledgerTaskId']) if data.get('ledgerTaskId') else None
+    if ledger and task.id in ledger.detail.get('readRetries', {}):
+        return  # Keep late evidence on the old read without reopening it or dispatching again.
     if (not scope or not permitted(scope, data) or task.device_id != scope.device or
             (task.local_shop_id, task.platform_shop_id) not in scope.shops):
         task.shadow_result = {**task.shadow_result, 'review':'POOL_CHANGED'}
@@ -308,7 +363,7 @@ def project_ledger(session, cid, fact):
     if fact['state'] in ('judgment', 'quoted'):
         open_reads.pop(job, None)
     else:
-        open_reads[job] = {'step':fact['step'], 'reason':fact['reason'], 'query':fact.get('query')}
+        open_reads[job] = {'step':fact['step'], 'reason':fact['reason'], 'query':fact.get('query'), 'since':now}
     task.detail = {**task.detail, 'jiancent': batch, 'openReads': open_reads,
                    'sourceJobs': {**task.detail.get('sourceJobs', {}), job: 'jiancent'}}
     # No software completion, even for a full set of prices. AI saves the actual business decision.

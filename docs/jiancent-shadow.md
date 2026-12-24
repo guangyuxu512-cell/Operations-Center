@@ -8,7 +8,9 @@
 
 ## 工作站直连小批
 
-生产只启用 OPS_JIANCENT_PILOT，不能同时设置单店试算。复用本地队列，0052 为按设备查冷却与按店查轮换序号增加索引。配置是受限 JSON，对象有 batch、device（UUID），shops 数组的每项含 local、platform（已核对的工作站本地店铺及抖店编号），items 以最多 30 个候选 UUID 为键，值为该件的 version（采集 SHA256）与 skus（本次规格编号数组）。任何凭据都不在这里。
+生产只启用 OPS_JIANCENT_PILOT，不能同时设置单店试算。复用本地队列，0052 为按设备查冷却与按店查轮换序号增加索引。配置是受限 JSON，对象有 batch、device（UUID），shops 数组的每项含 local、platform（已核对的工作站本地店铺及抖店编号），items 以候选 UUID 为键，值为该件的 version（采集 SHA256）与 skus（本次规格编号数组）。任何凭据都不在这里。
+
+同级可选正整数 maxItems 和 maxShops 分别设置清单商品数和店铺数上限。未设置时仅按逐件、逐店授权清单执行。超过上限的配置会让智能店长接口返回 503 并列明实际数量、上限、超出数量。其他工作站任务继续运行。变更上限不会增删清单或派单。
 
 调用方需要 candidate.source、collection.read 和相应分组可见范围。以 `/api/v1/candidates/{candidate_id}/sourcing/jiancent/pilot` 为根路径。本节仅适用于运营中心与支持 page-v1 的工作站同时升级后。旧版回执可继续查询。新请求只分配给声明 `X-Jiancent-Results: page-v1` 的受管工作站，先升级接收端，再升级工作站，确认两端版本后才开放新请求。
 
@@ -19,7 +21,13 @@
 5. AI 明确选中货源规格后，向同一根路径 POST `{"operation":"preview","searchId":"原图搜taskId","offerId":"货源商品编号","skuId":"货源规格编号","requestId":"新UUID"}`。领取中的任务同样传原 ledgerTaskId 和 attemptId。本次报价固定数量 1，配送至广东省揭阳市榕城区 445202。unitFen、shippingFen、totalFen 均为分。priceChanged 表示代发价发生变化，须重新核实。
 6. 搜索和试算只提供证据。AI 领取的账本任务由 AI 走原账本事件接口回报。普通业务可用原 AI 匹配草稿显式引用已核实的 quoteId。工作站不做选择、不改商品、不结案。抖店及服务授权由原店铺浏览器管理，接口及日志不传登录资料。
 
-验收入口为 backend/tests/test_jiancent_pilot.py。回退时先停新请求，保留未收回执，确认无在途后关闭小批配置。旧版有自动切回采集的逻辑，回退期间不对外放行新请求。回退客户端后再回退接收端，不降库，不重放历史记录。
+### 回执丢失时由 AI 确认重查
+
+先 GET 原任务。排队中、执行中或已返回结果时不要重发。返回 0 条也是有效结果。原请求结果未确认时，等待 30 分钟后由 AI 决定是否重查。用原图搜或试算参数、新 requestId、原 ledgerTaskId 和 `confirmRetryOf`（原工作站 taskId）向原地址 POST。仍需有效的领取资格和 attemptId。只重试这次读取，不自动换图或转旧通道。
+
+服务端锁定原任务重新核实。原记录缺失时以账本中的时间为准，旧记录没有可信时间时从首次核实缺失开始计时。重发成功后原账本明细 readRetries 记录原任务、原因、确认时间及替代任务。补查响应丢失时沿用相同 requestId 和参数查询，不再创建新请求。旧回执迟到只保留证据。
+
+验收入口为 backend/tests/test_jiancent_pilot.py。回退前暂停新请求，确认无在途，恢复上一版运营中心镜像及匹配的原配置。旧版只支持各不超过 30 项的清单，且不支持确认重查。保留账本和原任务，不降库，不重发。
 
 ### 店铺限流
 

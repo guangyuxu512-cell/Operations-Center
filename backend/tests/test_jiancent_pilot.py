@@ -9,6 +9,7 @@ from app.selection.models import CapturedProduct
 from app.sourcing.models import SourcingJob
 from app.task_ledger import Task
 from test_jiancent import DIRECT, IMAGE, OFFER, QUOTE, SEARCH, SHOP, SKU, send, site
+from test_sourcing_postgres import sourcing_database_url
 
 YES = dict(match=True, sameProduct=True, sameSpec=True, basis='image_and_spec', offerId=OFFER, skuId=SKU)
 FOUND = dict(SEARCH, dataOnly=True, productId='789456', poolSize=2, offers=[
@@ -339,3 +340,228 @@ def test_lease_expiry_late_evidence(site):
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
         assert s.scalars(select(Task)).one().step=='judgment'
+
+
+def retry_body(first, body):
+    return dict(body, requestId=str(uuid4()), confirmRetryOf=first['taskId'], ledgerTaskId=first['ledgerTaskId'])
+
+
+def test_loss_needs_confirmation_and_only_replaces_one_read(site, monkeypatch):
+    from types import SimpleNamespace
+    from app.sourcing import jiancent_route
+    c, url, a, w, b, sessions = configure(site, both=True, skus=['white','blue'])
+    first = c.post(url, headers=a, json=b).json()
+    retry = retry_body(first, b)
+    def post(body):
+        return c.post(url, headers=a, json=body)
+    assert post(retry).status_code == 409
+    original = claim(c, w)
+    assert post(retry).status_code == 409
+    with sessions.begin() as s:
+        s.get(RpaTask,first['taskId']).lease_until=1
+    assert c.post(DIRECT+'/claim', headers=w).status_code==204
+    with sessions.begin() as s:
+        at = s.get(RpaTask,first['taskId']).finished_at
+    monkeypatch.setattr(jiancent_route,'time',SimpleNamespace(time=lambda: at+1799))
+    assert post(retry).status_code == 409
+    monkeypatch.setattr(jiancent_route,'time',SimpleNamespace(time=lambda: at+1800))
+    for invalid in [dict(b, requestId=str(uuid4())), dict(retry, skuId='blue'),
+                    dict(retry, confirmRetryOf=str(uuid4())), dict(retry, ledgerTaskId=None),
+                    dict(retry, ledgerTaskId=str(uuid4())),dict(retry, requestId=b['requestId'])]:
+        assert post(invalid).status_code==409
+    replacement = post(retry)
+    assert replacement.status_code==202
+    assert post(retry).json()==replacement.json()
+    assert post(dict(retry,requestId=str(uuid4()))).status_code==409
+    other = claim(c, w)
+    assert other['task_id']==replacement.json()['taskId']!=first['taskId']
+    assert send(c,w,original,dict(status='failed',error_code='JC_SHOP_LIMIT',error_message='原任务迟到')).status_code==200
+    with sessions.begin() as s:
+        t=s.scalars(select(Task)).one()
+        assert t.id==replacement.json()['ledgerTaskId']==first['ledgerTaskId']
+        assert set(t.detail['openReads'])=={other['task_id']}
+        assert t.detail['readRetries'][first['taskId']]==dict(reason='no_result',at=at+1800,replacement=other['task_id'])
+    for _ in range(2):
+        assert send(c,w,other,dict(status='success',result=EMPTY)).status_code==200
+    with sessions.begin() as s:
+        t=s.scalars(select(Task)).one()
+        assert not t.detail['openReads'] and t.step=='judgment'
+        assert t.closed_at is None and s.query(RpaTask).count()==2 and not s.query(SourcingJob).count()
+
+
+@pytest.mark.parametrize('legacy',[False,True])
+def test_missing_original_requires_age_and_confirmation(site,legacy):
+    c,url,a,w,b,sessions=configure(site)
+    first=c.post(url,headers=a,json=b).json()
+    job=claim(c,w)
+    assert send(c,w,job,dict(status='failed',error_code='JC_TIMEOUT',error_message='未确认')).status_code==200
+    retry=retry_body(first,b)
+    with sessions.begin() as s:
+        s.delete(s.get(RpaTask,first['taskId']))
+        if legacy:
+            t=s.get(Task,first['ledgerTaskId'])
+            entry=dict(t.detail['openReads'][first['taskId']])
+            entry.pop('since')
+            t.detail={**t.detail,'openReads':{first['taskId']:entry}}
+    assert c.post(url,headers=a,json=retry).status_code==409
+    with sessions.begin() as s:
+        t=s.get(Task,first['ledgerTaskId'])
+        entry=t.detail['openReads'][first['taskId']]
+        assert entry['since']>1
+        t.detail={**t.detail,'openReads':{first['taskId']:dict(entry,since=1)}}
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
+    for _ in range(2):
+        assert c.post(url,headers=a,json=retry).status_code==202
+    with sessions.begin() as s:
+        t=s.scalars(select(Task)).one()
+        assert t.detail['readRetries'][first['taskId']]['reason']=='task_missing'
+        assert s.query(RpaTask).count()==1
+
+
+def test_recheck_live_row_even_if_ledger_still_says_unknown(site):
+    c,url,a,w,b,sessions=configure(site)
+    first=c.post(url,headers=a,json=b).json()
+    original=claim(c,w)
+    with sessions.begin() as s:
+        s.get(RpaTask,first['taskId']).lease_until=1
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    with sessions.begin() as s:
+        stale=s.get(Task,first['ledgerTaskId']).detail
+    assert send(c,w,original,dict(status='success',result=EMPTY)).status_code==200
+    elapsed(sessions)
+    with sessions.begin() as s:
+        s.get(Task,first['ledgerTaskId']).detail=stale
+    assert c.post(url,headers=a,json=retry_body(first,b)).status_code==409
+    with sessions.begin() as s:
+        assert s.query(RpaTask).count()==1
+        assert 'readRetries' not in s.get(Task,first['ledgerTaskId']).detail
+
+
+def test_confirmed_price_reread_keeps_claim_shop_and_original_ledger(site):
+    from test_ledger_batches import BATCHES, claim as reserve, enable, make_batch, ok
+    c,url,a,w,b,sessions=configure(site,both=True)
+    enable(c.app)
+    parent=ok(c.post(BATCHES,headers=a,json=make_batch(site[6])))['taskId']
+    claim_info=reserve(c,a,parent)
+    ids=dict(ledgerTaskId=claim_info['taskId'],attemptId=claim_info['attemptId'])
+    assert c.post(url,headers=a,json=dict(b,**ids)).status_code==202
+    search=claim(c,w)
+    assert send(c,w,search,dict(status='success',result=FOUND)).status_code==200
+    elapsed(sessions)
+    price=dict(operation='preview',requestId=str(uuid4()),searchId=search['task_id'],offerId=OFFER,skuId=SKU,**ids)
+    first=c.post(url,headers=a,json=price).json()
+    job=claim(c,w)
+    assert send(c,w,job,dict(status='failed',error_code='JC_TIMEOUT',error_message='未确认')).status_code==200
+    elapsed(sessions)
+    retry=retry_body(first,price)
+    assert c.post(url,headers=a,json=dict(retry,attemptId=str(uuid4()))).status_code==409
+    assert c.post(url,headers=a,json=retry).status_code==202
+    again=claim(c,w)
+    assert again['local_shops']==job['local_shops']
+    assert send(c,w,again,dict(status='success',result=QUOTE)).status_code==200
+    with sessions.begin() as s:
+        child=s.get(Task,claim_info['taskId'])
+        assert child.batch_id==parent and child.state=='running' and child.sequence==claim_info['sequence']
+        assert child.detail['openReads']=={} and len(child.detail['sourceJobs'])==3
+        assert s.query(Task).count()==2 and s.query(RpaTask).count()==3 and not s.query(SourcingJob).count()
+
+
+def test_optional_limits_report_both_counts_and_keep_item_scope(site):
+    c,url,a,w,b,sessions=configure(site)
+    cfg=c.app.state.settings
+    pool=json.loads(cfg.jiancent_pilot)
+    for i in range(32):
+        pool['shops'].append(dict(local=f'shop{i}',platform=str(200000+i)))
+        pool['items'][str(uuid4())]=dict(version='a'*64,skus=['white'])
+    def install(**limits):
+        c.app.state.settings=replace(cfg,jiancent_pilot=json.dumps(dict(pool,**limits)))
+    install(maxItems=30,maxShops=31)
+    err=c.post(url,headers=a,json=b)
+    assert err.status_code==503 and '商品共 33，上限 30，超出 3' in err.text
+    assert '店铺共 33，上限 31，超出 2' in err.text
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    for invalid in [0,-1,True,'33']:
+        install(maxItems=invalid)
+        assert c.post(url,headers=a,json=b).status_code==503
+    install(maxItems=33,maxShops=33)
+    assert c.post(url,headers=a,json=dict(b,skuId='blue')).status_code==409
+    first=c.post(url,headers=a,json=b)
+    assert first.status_code==202
+    install()
+    assert c.post(url,headers=a,json=b).json()==first.json()
+    del pool['items'][site[5]]
+    install()
+    assert c.post(url,headers=a,json=b).status_code==403
+    with sessions.begin() as s:
+        assert s.query(RpaTask).count()==1
+
+
+def test_existing_30_item_config_replays_on_one_ledger_per_candidate(site):
+    from app.selection.models import NativeCollectionJob
+    c, url, a, w, b, sessions = configure(site)
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    for i in range(29):
+        pid, sub = str(123456790+i), str(uuid4())
+        cid = c.post('/api/v1/candidates', headers=a, json=dict(productId=pid,groupId=site[6])).json()['candidateId']
+        with sessions.begin() as s:
+            s.add(NativeCollectionJob(id=sub, candidate_id=cid, task_id=uuid4().hex, state='completed',
+                                      item_status='saved', created_at=1, updated_at=1))
+            s.flush()
+            s.add(CapturedProduct(candidate_id=cid, submission_id=sub, payload_sha256='a'*64,
+                captured_at=1, payload=dict(s.get(CapturedProduct,site[5]).payload,productId=pid)))
+        pool['items'][cid]=pool['items'][site[5]]
+    c.app.state.settings=replace(cfg,jiancent_pilot=json.dumps(pool))
+    seen = set()
+    for cid in pool['items']:
+        link = url.replace(site[5],cid)
+        body = dict(b,requestId=str(uuid4()))
+        first = c.post(link,headers=a,json=body)
+        assert first.status_code==202
+        assert c.post(link,headers=a,json=body).json()==first.json()
+        seen.add(first.json()['ledgerTaskId'])
+        task = claim(c,w)
+        assert task['task_id']==first.json()['taskId']
+        for _ in range(2):
+            assert send(c,w,task,dict(status='success',result=EMPTY)).status_code==200
+        elapsed(sessions)
+    with sessions.begin() as s:
+        rows=s.scalars(select(Task).where(Task.kind=='sourcing')).all()
+        assert len(rows)==len(seen)==len({t.object_id for t in rows})==s.query(RpaTask).count()==30
+        assert all(t.id in seen and t.step=='judgment' and t.closed_at is None for t in rows)
+        assert s.query(SourcingJob).count()==0
+
+
+def test_postgres_busy_receipt_and_queue_beyond_30(sourcing_database_url):
+    from types import SimpleNamespace
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.selection.service import DomainError
+    from app.sourcing.jiancent_pool import Pilot, assign
+    from app.sourcing.jiancent_route import _confirmed_retry, _queue
+    engine = create_engine(sourcing_database_url)
+    cid, ledger, query = (str(uuid4()) for _ in range(3))
+    scope = Pilot(str(uuid4()), (('local',SHOP),), str(uuid4()), {cid:dict(version='a'*64,skus=['white'])},True)
+    data = dict(protocol='pool-v1',batch=scope.batch, dataOnly=True, candidateId=cid, candidateSkuId='white',
+                captureVersion='a'*64, ledgerTaskId=ledger, readKey=query, operation='search')
+    try:
+        with Session(engine) as s, s.begin():
+            for i in range(40):
+                row=_queue(s,scope,str(uuid4()),dict(data,operation='preview',quotedBy='200000'))
+                row.created_at=1
+            wanted=_queue(s,scope,str(uuid4()),data).id
+        with Session(engine) as s, s.begin():
+            row=assign(s,scope,2000)
+            assert row.id==wanted
+            row.state, row.finished_at, row.shadow_result='done',1,dict(error='JC_LEASE_EXPIRED')
+        body=SimpleNamespace(ledgerTaskId=ledger,confirmRetryOf=wanted,requestId=str(uuid4()))
+        active=SimpleNamespace(id=ledger,object_id=cid,detail=dict(openReads={wanted:dict(query=query,reason='unconfirmed')}))
+        with Session(engine) as other, other.begin():
+            other.get(RpaTask,wanted,with_for_update=True)
+            with Session(engine) as s, pytest.raises(DomainError) as err:
+                _confirmed_retry(SimpleNamespace(session=s),scope,active,body,query,2000)
+            assert err.value.status==409 and '正在更新' in err.value.message
+        with Session(engine) as s:
+            assert _confirmed_retry(SimpleNamespace(session=s),scope,active,body,query,2000)=='no_result'
+    finally:
+        engine.dispose()
