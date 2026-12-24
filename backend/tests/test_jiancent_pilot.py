@@ -496,20 +496,25 @@ def test_optional_limits_report_both_counts_and_keep_item_scope(site):
         assert s.query(RpaTask).count()==1
 
 
-def test_existing_30_item_config_replays_on_one_ledger_per_candidate(site):
+def more_captures(c, admin, sessions, seed, group, count):
     from app.selection.models import NativeCollectionJob
-    c, url, a, w, b, sessions = configure(site)
-    cfg = c.app.state.settings
-    pool = json.loads(cfg.jiancent_pilot)
-    for i in range(29):
+    for i in range(count):
         pid, sub = str(123456790+i), str(uuid4())
-        cid = c.post('/api/v1/candidates', headers=a, json=dict(productId=pid,groupId=site[6])).json()['candidateId']
+        cid = c.post('/api/v1/candidates', headers=admin, json=dict(productId=pid,groupId=group)).json()['candidateId']
         with sessions.begin() as s:
             s.add(NativeCollectionJob(id=sub, candidate_id=cid, task_id=uuid4().hex, state='completed',
                                       item_status='saved', created_at=1, updated_at=1))
             s.flush()
             s.add(CapturedProduct(candidate_id=cid, submission_id=sub, payload_sha256='a'*64,
-                captured_at=1, payload=dict(s.get(CapturedProduct,site[5]).payload,productId=pid)))
+                captured_at=1, payload=dict(s.get(CapturedProduct,seed).payload,productId=pid)))
+        yield cid
+
+
+def test_existing_30_item_config_replays_on_one_ledger_per_candidate(site):
+    c, url, a, w, b, sessions = configure(site)
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    for cid in more_captures(c, a, sessions, site[5], site[6], 29):
         pool['items'][cid]=pool['items'][site[5]]
     c.app.state.settings=replace(cfg,jiancent_pilot=json.dumps(pool))
     seen = set()
@@ -530,6 +535,108 @@ def test_existing_30_item_config_replays_on_one_ledger_per_candidate(site):
         assert len(rows)==len(seen)==len({t.object_id for t in rows})==s.query(RpaTask).count()==30
         assert all(t.id in seen and t.step=='judgment' and t.closed_at is None for t in rows)
         assert s.query(SourcingJob).count()==0
+
+
+def use_authorized(c):
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    del pool['items']
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(dict(pool, scope='authorized')))
+
+
+def test_resume_60_without_manifest_including_first_unsent_review(site):
+    import time
+    from test_ledger_batches import BATCHES, URL, claim as reserve, enable, make_batch, ok, post
+    from test_ledger_options import AI, access, group
+    c, url, admin, w, b, sessions = configure(site)
+    enable(c.app)
+    gid = group(c, admin, 'AI 新选的商品')
+    bot = access(c, admin, [gid], AI + ['candidate.source', 'collection.read'])
+    ids = set(more_captures(c, admin, sessions, site[5], gid, 60))
+    parent = ok(c.post(BATCHES, headers=bot, json=make_batch(gid, 60, objectIds=sorted(ids))))['taskId']
+    seen = set()
+    for i in range(60):
+        item = reserve(c, bot, parent)
+        cid = item['objectId']
+        link = url.replace(site[5], cid)
+        body = dict(b, skuId='blue', requestId=str(uuid4()), ledgerTaskId=item['taskId'], attemptId=item['attemptId'])
+        if i == 0:
+            assert c.post(link, headers=bot, json=body).status_code == 403
+            review = dict(eventId='refused', taskId=item['taskId'], attemptId=item['attemptId'],
+                          sequence=item['sequence'] + 1, observedAt=int(time.time()), step='search',
+                          state='review', reason='unconfirmed')
+            item['sequence'] = ok(c.post(URL+'/events', headers=bot, json=review))['sequence']
+            assert c.post(DIRECT+'/claim', headers=w).status_code == 204
+            use_authorized(c)
+            assert c.post(url, headers=bot, json=b).status_code == 404
+            other = access(c, admin, [gid], AI + ['candidate.source', 'collection.read'])
+            assert c.post(link, headers=other, json=body).status_code == 409
+        first = c.post(link, headers=bot, json=body)
+        assert first.status_code == 202 and first.json()['ledgerTaskId'] == item['taskId']
+        assert c.post(link, headers=bot, json=body).json() == first.json()
+        job = claim(c, w)
+        assert job['task_id'] == first.json()['taskId']
+        for _ in range(2):
+            assert send(c, w, job, dict(status='success', result=EMPTY)).status_code == 200
+        assert c.get(link+'/'+job['task_id'], headers=bot).json()['receipt']['offers'] == []
+        assert post(c, bot, item, outcome='no_source').status_code == 200
+        seen.add(cid)
+        elapsed(sessions)
+    assert seen == ids and ok(c.get(BATCHES+'/'+parent, headers=bot))['finished'] == 60
+    with sessions.begin() as s:
+        assert s.query(Task).filter_by(kind='sourcing', object_type='candidate').count() == 60
+        assert s.query(RpaTask).count() == 60 and s.query(SourcingJob).count() == 0
+
+
+def test_authorized_skill_keeps_old_reads_checks_current_snapshot_and_reopens_new_round(site):
+    c, url, admin, w, b, sessions = configure(site)
+    first = c.post(url, headers=admin, json=b).json()
+    use_authorized(c)
+    job = claim(c, w)
+    assert send(c, w, job, dict(status='success', result=FOUND)).status_code == 200
+    with sessions.begin() as s:
+        s.get(CapturedProduct, site[5]).payload_sha256 = 'c'*64
+    assert c.post(url, headers=admin, json=b).json()['taskId'] == first['taskId']
+    preview = dict(operation='preview', requestId=str(uuid4()), searchId=job['task_id'], offerId=OFFER, skuId=SKU)
+    assert c.post(url, headers=admin, json=preview).status_code == 409
+    for change in [dict(imageUrl=IMAGE+'-unrelated'), dict(skuId='not-captured')]:
+        assert c.post(url, headers=admin, json=dict(b, requestId=str(uuid4()), **change)).status_code == 409
+    with sessions.begin() as s:
+        closed = s.get(Task, first['ledgerTaskId'])
+        closed.state, closed.closed_at = 'completed', closed.created_at
+    second = c.post(url, headers=admin, json=dict(b, skuId='blue', requestId=str(uuid4()))).json()
+    assert second['captureVersion'] == 'c'*64 and second['ledgerTaskId'] not in (None, first['ledgerTaskId'])
+    assert c.post(url, headers=admin, json=b).json()['taskId'] == first['taskId']
+    with sessions.begin() as s:
+        assert s.query(RpaTask).count() == s.query(Task).count() == 2
+
+
+def test_authorized_skill_requires_real_permissions_and_explicit_config(site):
+    from test_ledger_options import access
+    c, url, a, w, b, sessions = configure(site)
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(dict(pool, scope='authorized')))
+    assert c.post(url, headers=a, json=b).status_code == 503
+    assert c.post(DIRECT+'/claim', headers=w).status_code == 204
+    del pool['items']
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(pool))
+    assert c.post(url, headers=a, json=b).status_code == 404
+    c.app.state.settings = cfg
+    use_authorized(c)
+    for permissions in (['collection.read'], ['candidate.source']):
+        bot = access(c, a, [site[6]], permissions)
+        assert c.post(url, headers=bot, json=b).status_code == 403
+    with sessions.begin() as s:
+        assert not s.scalar(select(RpaTask.id))
+    bot = access(c, a, [site[6]], ['candidate.source', 'collection.read'])
+    response = c.post(url, headers=bot, json=b)
+    assert response.status_code == 202
+    link = url+'/'+response.json()['taskId']
+    cfg = c.app.state.settings
+    for changes in [dict(device=str(uuid4())), dict(batch=str(uuid4()))]:
+        c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(dict(pool, scope='authorized', **changes)))
+        assert c.get(link, headers=bot).status_code == 404
 
 
 def test_postgres_busy_receipt_and_queue_beyond_30(sourcing_database_url):

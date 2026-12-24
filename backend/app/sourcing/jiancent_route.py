@@ -1,4 +1,4 @@
-"""A bounded set of explicit candidate/SKU reads, no orders or implicit match edits."""
+"""AI-selected candidate/SKU reads, no orders or implicit match edits."""
 import json
 import re
 import time
@@ -12,7 +12,9 @@ from sqlalchemy.exc import OperationalError
 
 from app.ledger_actions import _observe
 from app.ledger_batches import verify_holder
+from app.ledger_recovery import action_key
 from app.ledger_rules import SOURCING
+from app.reporting.models import ReportingOutbox
 from app.rpa_queue.models import RpaTask
 from app.rpa_queue.service import enqueue
 from app.selection.api import Service
@@ -46,11 +48,11 @@ def _id(*parts):
 def _locked(svc, principal, candidate_id, request):
     scope = pilot(request.app.state.settings)
     if not scope:
-        raise DomainError(404, '找货源小批未启用')
+        raise DomainError(404, '智能店长查询未启用')
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
     c = svc.candidate(principal, str(candidate_id), lock=True)
-    if c.id not in scope.items:
+    if scope.items is not None and c.id not in scope.items:
         raise DomainError(403, '商品不在本次小批中')
     return c, scope
 
@@ -59,7 +61,7 @@ def _task(session, task_id, scope, candidate):
     row = session.get(RpaTask, str(task_id))
     if (not row or row.kind != 'jiancent' or row.device_id != scope.device or
             row.request['candidateId'] != candidate.id or not permitted(scope, row.request)):
-        raise DomainError(404, '任务不在本次小批中')
+        raise DomainError(404, '找货源任务不存在')
     return row
 
 
@@ -109,9 +111,11 @@ def _search(session, c, body):
     return dict(candidateSkuId=body.skuId, skuSpec=sku['name'], img=body.imageUrl, title=product['title'])
 
 
-def _preview(session, c, scope, body):
+def _preview(session, c, scope, body, version):
     parent = _task(session, body.searchId, scope, c)
     data, receipt = parent.request, parent.shadow_result or {}
+    if data['captureVersion'] != version:
+        raise DomainError(409, '采集版本已变化，请用当前商品资料重新图搜')
     if (parent.state != 'done' or data['operation'] != 'search' or receipt.get('error') or
             receipt.get('review') or receipt.get('fallbackJobId') or receipt.get('decision') or
             (parent.local_shop_id, parent.platform_shop_id) not in scope.shops):
@@ -141,7 +145,9 @@ def _round(session, c, scope, body, principal):
                 raise DomainError(409, '请带上 AI 原账本编号和本次领取编号')
             if active.batch_id:
                 verify_holder(active, principal, body.attemptId, int(time.time()))
-        elif not active.detail.get('jiancent') and active.origin != 'entry':
+        elif not active.detail.get('jiancent') and active.origin != 'entry' and not (
+                active.origin in ('baseline', 'reconciled') and active.state == 'pending'
+                and active.sequence == 1 and not active.detail.get('sourceJobs') and not active.detail.get('evidence')):
             raise DomainError(409, '该商品已有其他找货源任务，请先核实原任务')
         return active
     return None
@@ -205,10 +211,14 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
         return _view(session, _task(session, existing.id, scope, c))
 
     cap = session.get(CapturedProduct, c.id)
-    if not cap or cap.payload_sha256 != scope.items[c.id]['version']:
-        raise DomainError(409, '采集版本不在小批清单中')
-    if isinstance(body, PictureSearch) and body.skuId not in scope.items[c.id]['skus']:
-        raise DomainError(409, '规格不在小批清单中')
+    if not cap:
+        raise DomainError(409, '候选商品缺少采集资料')
+    if scope.items is not None:
+        item = scope.items[c.id]
+        if cap.payload_sha256 != item['version']:
+            raise DomainError(409, '采集版本不在小批清单中')
+        if isinstance(body, PictureSearch) and body.skuId not in item['skus']:
+            raise DomainError(409, '规格不在小批清单中')
     active = _round(session, c, scope, body, principal)
     if body.attemptId and (not active or active.attempt_id != str(body.attemptId)):
         raise DomainError(409, '执行尝试不一致')
@@ -216,15 +226,17 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
     if isinstance(body, PictureSearch):
         fields = _search(session, c, body)
     else:
-        fields = _preview(session, c, scope, body)
+        fields = _preview(session, c, scope, body, cap.payload_sha256)
         source = session.get(RpaTask, fields['searchId'])
         if source.request.get('ledgerTaskId') != (active.id if active else None):
             raise DomainError(409, '原图搜不属于本轮任务')
     ledger_id = active.id if active else None
     if session.info.get('shared_ledger') and not ledger_id:
-        ledger_id = _id('ledger', scope.batch, c.id)
-        if session.get(Task, ledger_id):
-            raise DomainError(409, '本批已结束，请核实原结果')
+        # A workstation pool lasts across rounds. Reuse a deferred registration until it is projected.
+        pending = session.get(ReportingOutbox, action_key(SOURCING, c.id))
+        actions = pending.payload['actions'] if pending else ()
+        ledger_id = next((a['ledger_id'] for a in actions if a.get('jiancent') == scope.batch
+                          and a.get('start') and a.get('ledger_id')), _id('ledger', ref))
     now = int(time.time())
     retry_reason = _confirmed_retry(svc, scope, active, body, query, now)
     if retry_reason:
@@ -348,7 +360,7 @@ def project_ledger(session, cid, fact):
         if not fact['start'] or (ledger_id and session.get(Task, ledger_id)):
             return
         task = registration(kind=SOURCING, window=None, object_type='candidate', object_id=cid,
-            group=fact['group'], origin='execution', now=now, step='search', event=batch)
+            group=fact['group'], origin='execution', now=now, step='search', event=ledger_id or batch)
         if ledger_id:
             task.id = ledger_id
         session.add(task)

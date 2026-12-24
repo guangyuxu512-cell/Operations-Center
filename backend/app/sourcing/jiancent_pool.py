@@ -1,4 +1,4 @@
-"""Authorized, bounded, read-only quote lane in the workstation queue."""
+"""Read-only quotes on authorized workstations and shops."""
 from dataclasses import dataclass
 from itertools import chain
 import json
@@ -19,8 +19,8 @@ class Pilot:
     device: str
     shops: tuple[tuple[str, str], ...]
     batch: str
-    # Only approved candidate / capture / SKU combinations. Never infer the scope from a group.
-    items: dict[str, dict]
+    # Older installations keep their explicit manifest until the operator changes the config.
+    items: dict[str, dict] | None
     full_page: bool = False
 
 
@@ -31,14 +31,21 @@ def pilot(settings, *, background=False):
     try:
         raw = json.loads(settings.jiancent_pilot)
         shops = tuple((v['local'], v['platform']) for v in raw['shops'])
-        items = raw['items']
-        if (not shops or not isinstance(items, dict) or not items or
+        if raw.get('scope') == 'authorized':
+            if 'items' in raw or 'maxItems' in raw:
+                raise DomainError(503, '按权限查询时请移除旧商品清单和清单数量设置')
+            items = None
+        else:
+            items = raw['items']
+            if 'scope' in raw or not isinstance(items, dict) or not items:
+                return None
+        if (not shops or
                 len({s[0] for s in shops}) != len(shops) or len({s[1] for s in shops}) != len(shops)
                 or any(not re.fullmatch(r'[\w-]{1,160}', a) or not re.fullmatch('[0-9]{5,30}', b)
                        for a, b in shops)):
             return None
         issues = []
-        for key, label, size in (('maxItems', '商品', len(items)), ('maxShops', '店铺', len(shops))):
+        for key, label, size in (('maxItems', '商品', len(items or {})), ('maxShops', '店铺', len(shops))):
             if key not in raw:
                 continue
             limit = raw[key]
@@ -47,10 +54,8 @@ def pilot(settings, *, background=False):
             elif size > limit:
                 issues.append(f'{label}共 {size}，上限 {limit}，超出 {size - limit}')
         if issues:
-            if background:
-                return None  # A bad pool must not interrupt unrelated workstation claims.
             raise DomainError(503, '智能店长配置错误，' + '，'.join(issues))
-        for cid, item in items.items():
+        for cid, item in (items or {}).items():
             skus = item['skus']
             if (str(UUID(cid)) != cid or not re.fullmatch('[0-9a-f]{64}', item['version']) or
                     not isinstance(skus, list) or not 1 <= len(skus) <= 2000 or
@@ -58,14 +63,21 @@ def pilot(settings, *, background=False):
                     len(set(skus)) != len(skus)):
                 return None
         return Pilot(str(UUID(raw['device'])), shops, str(UUID(raw['batch'])), items)
+    except DomainError:
+        if background:  # A bad pool must not interrupt unrelated workstation claims.
+            return None
+        raise
     except (AttributeError, ValueError, KeyError, TypeError):
         return None
 
 
 def permitted(scope, data):
+    if data.get('protocol') != PROTOCOL or scope.batch != data.get('batch'):
+        return False
+    if scope.items is None:
+        return True
     item = scope.items.get(data['candidateId'])
-    return (data.get('protocol') == PROTOCOL and scope.batch == data.get('batch') and item and
-            item['version'] == data['captureVersion'] and data['candidateSkuId'] in item['skus'])
+    return bool(item and item['version'] == data['captureVersion'] and data['candidateSkuId'] in item['skus'])
 
 
 def assign(session, scope, now):
