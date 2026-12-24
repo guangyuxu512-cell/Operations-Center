@@ -254,10 +254,12 @@ def received(session, task, terminal, settings):
         task.shadow_result = {**task.shadow_result, 'review':'POOL_CHANGED'}
         observe(session, task, 'review', 'changed')
     elif error:
-        if (not data.get('dataOnly') and error in SHOP_ERRORS and error != 'JC_IDENTITY' and data['operation'] == 'search'
-                and len(scope.shops) > 1 and not data.get('skipShop')):
-            # Legacy pilots only. New skill calls never dispatch another read on receipt.
-            child = _queue(session, scope, _id(task.id, 'next'), dict(data, skipShop=task.platform_shop_id))
+        # Only a definitive shop-local refusal can move the same image once.
+        # Quotes are pinned to their source shop. Ambiguous and device limits stop here.
+        retry = error == 'JC_SHOP_LIMIT' if data.get('dataOnly') else error in SHOP_ERRORS and error != 'JC_IDENTITY'
+        if retry and data['operation'] == 'search' and len(scope.shops) > 1 and not data.get('skipShop'):
+            child = _queue(session, scope, _id(task.id, 'next'),
+                           dict(data, skipShop=task.platform_shop_id, replaces=task.id))
             task.shadow_result = {**task.shadow_result, 'nextTaskId': child.id}
             observe(session, child, 'pending')
         else:
@@ -279,7 +281,7 @@ def observe(session, row, state, reason=None, *, start=False):
     _observe(session, c, SOURCING, dict(jiancent=data['batch'], at=int(time.time()), job=row.id, start=start,
         state=state, step='price' if data['operation']=='preview' else 'search', reason=reason,
         ledger_id=data.get('ledgerTaskId'), attempt=data.get('ledgerAttempt'), query=data.get('readKey'),
-        shop=row.platform_shop_id if row.attempt else None))
+        replaces=data.get('replaces'), shop=row.platform_shop_id if row.attempt else None))
 
 
 def project_ledger(session, cid, fact):
@@ -302,6 +304,7 @@ def project_ledger(session, cid, fact):
     if task.state in ('completed', 'failed') or (fact.get('attempt') and task.attempt_id != fact['attempt']):
         return
     open_reads = dict(task.detail.get('openReads', {}))
+    open_reads.pop(fact.get('replaces'), None)
     if fact['state'] in ('judgment', 'quoted'):
         open_reads.pop(job, None)
     else:

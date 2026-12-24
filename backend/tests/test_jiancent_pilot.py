@@ -103,7 +103,7 @@ def test_ai_requests_search_and_preview_without_software_decision(site):
     assert 'jiancent_preview' in accepted.text and p['task_id'] in accepted.text
 
 
-@pytest.mark.parametrize('code', ['JC_SHOP_LIMIT','JC_COOLDOWN','JC_TIMEOUT','JC_UNAVAILABLE','JC_IDENTITY','JC_AUTH'])
+@pytest.mark.parametrize('code', ['JC_COOLDOWN','JC_TIMEOUT','JC_UNAVAILABLE','JC_IDENTITY','JC_AUTH'])
 def test_per_shop_limit_vs_ambiguous(site,code):
     c,url,a,w,b,sessions=configure(site,both=True,skus=['white','blue'])
     assert c.post(url,headers=a,json=b).status_code==202
@@ -121,6 +121,35 @@ def test_per_shop_limit_vs_ambiguous(site,code):
     with sessions.begin() as s:
         assert s.scalars(select(Task)).one().state=='review'
         assert s.query(RpaTask).count()==1
+
+
+@pytest.mark.parametrize('again', [False, True])
+def test_explicit_shop_limit_one_handoff_same_image_and_ledger(site, again):
+    c,url,a,w,b,sessions=configure(site,both=True)
+    receipt=c.post(url,headers=a,json=b).json()
+    first=claim(c,w)
+    reject=dict(status='failed', error_code='JC_SHOP_LIMIT', error_message='本店次数已达上限')
+    for _ in range(2):
+        assert send(c,w,first,reject).status_code==200
+    next_id=c.get(url+'/'+first['task_id'],headers=a).json()['receipt']['nextTaskId']
+    assert c.post(url,headers=a,json=b).json()['receipt']['nextTaskId']==next_id
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
+    second=claim(c,w)
+    assert second['task_id']==next_id
+    assert second['input']['img']==first['input']['img']==IMAGE
+    assert second['local_shops'][0]['platform_shop_id']=='200000'
+    result=reject if again else dict(status='success',result=EMPTY)
+    for _ in range(2):
+        assert send(c,w,second,result).status_code==200
+    read=c.get(url+'/'+next_id,headers=a).json()
+    assert read['ledgerTaskId']==receipt['ledgerTaskId'] and 'nextTaskId' not in read['receipt']
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    with sessions.begin() as s:
+        t=s.scalars(select(Task)).one()
+        assert t.state==('review' if again else 'pending')
+        assert set(t.detail['openReads'])==({next_id} if again else set())
+        assert set(t.detail['sourceJobs'])=={first['task_id'],next_id}
+        assert s.query(RpaTask).count()==2 and s.query(SourcingJob).count()==0
 
 
 def test_other_active_round_untouched(site):
