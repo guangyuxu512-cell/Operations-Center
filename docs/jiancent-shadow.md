@@ -10,16 +10,16 @@
 
 生产只启用 OPS_JIANCENT_PILOT，不能同时设置单店试算。复用本地队列，0052 为按设备查冷却与按店查轮换序号增加索引。配置是受限 JSON，对象有 batch、device（UUID），shops 数组的每项含 local、platform（已核对的工作站本地店铺及抖店编号），items 以最多 30 个候选 UUID 为键，值为该件的 version（采集 SHA256）与 skus（本次规格编号数组）。任何凭据都不在这里。
 
-调用方需要原候选权限 candidate.source、collection.read 和相应分组可见范围。以 /api/v1/candidates/{candidate_id}/sourcing/jiancent/pilot 为根路径。
+调用方需要 candidate.source、collection.read 和相应分组可见范围。以 `/api/v1/candidates/{candidate_id}/sourcing/jiancent/pilot` 为根路径。本节仅适用于运营中心与支持 page-v1 的工作站同时升级后。旧版回执可继续查询。新请求只分配给声明 `X-Jiancent-Results: page-v1` 的受管工作站，先升级接收端，再升级工作站，确认两端版本后才开放新请求。
 
-1. POST 根路径，参数同下方搜索。小批按批次、候选、规格防重，重复提交返回原任务。若有未关闭的其他轮次，先核对原业务。GET /{taskId} 查本次进度。
-2. 工作站只在原业务空闲时处理。每店分开限速，搜索序号在领取时分配，工作站对当时本店商品编号去重排序后依序选取。仅明确单店受限或不可用时，搜索允许换另一家已授权店一次。验证或整体限流暂停 30 分钟。结果不明只查询原任务，不另发。
-3. AI 查看搜索结果中可代发的商品图及规格，先判同款再逐规格核。POST /{taskId}/decision 传 requestId（新 UUID）、match、sameProduct、sameSpec。三者都为 true 时传 basis=image_and_spec、offerId、skuId。拒绝匹配时 basis 选 appearance_differs、spec_differs 或 insufficient，不传货源编号。价格不作为判同款的依据。
-4. 读取 receipt.nextTaskId 跟踪本店报价或下一张图。依次用 SKU 图、第一张主图、第二张主图，排除重复图和详情图。有候选时可直接读取 receipt.offers 中的商品和规格，等待调用方自行判定。
-5. 最后一张可用图片返回空结果或调用方明确拒绝匹配时，原回执增加 receipt.imagesExhausted=true，账本标为待核实。此时停止派单，不自动转 1688，也不判定无货源。已有回执中的 fallbackJobId 仅用于查询历史。
-6. 价格变化、授权异常和未知结果需复核。单件预览的地址范围同下方。所有核准规格均得到报价才完成这一轮报价。原 AI 草稿可显式带 quoteId，后台复核规格、版本、数量、单价和运费。仅查询报价不会覆盖已有匹配。
+1. AI 选图，对根路径 POST `{"operation":"search","skuId":"采集规格编号","imageUrl":"本次选择的采集图原地址","requestId":"新UUID"}`。只接受当前候选、当前采集版本内允许的 SKU 图、主图或详情图。工作站按授权店铺和商品池取数，一次只查这张图。
+2. AI 已在账本领活时需 ledger.report，同时附带 `ledgerTaskId`（原子任务编号）和 `attemptId`（本次领取编号）。权限和租约按原规则校验。请求号对应一次读取，工作站任务号对应这次执行。同一轮商品共用一个账本编号。用同一请求号及原参数补取响应，换参数会返回冲突。待确认的同一查询不能换号重提。
+3. GET `/{taskId}` 查询。核对商品、采集版本、规格、账本编号。账本如在补记，ledgerTaskId 暂时为空，回读原任务。done 仅表示本次读取结束。异常、验证、失效或超时先核实原任务。没有返回、未查到、字段缺失和真实零值分开处理。
+4. AI 读取 receipt.offers[]。按平台返回页顺序保留候选、规格、价格、库存、代发支持及密文支持。缺失数值为 null。空结果不自动选图、不判无货源、不投递旧 1688 采集。是否继续由 AI 决定。旧 decision 入口只回读已存在的相同判定，历史 fallbackJobId 也仅供查询。
+5. AI 明确选中货源规格后，向同一根路径 POST `{"operation":"preview","searchId":"原图搜taskId","offerId":"货源商品编号","skuId":"货源规格编号","requestId":"新UUID"}`。领取中的任务同样传原 ledgerTaskId 和 attemptId。本次报价固定数量 1，配送至广东省揭阳市榕城区 445202。unitFen、shippingFen、totalFen 均为分。priceChanged 表示代发价发生变化，须重新核实。
+6. 搜索和试算只提供证据。AI 领取的账本任务由 AI 走原账本事件接口回报。普通业务可用原 AI 匹配草稿显式引用已核实的 quoteId。工作站不做选择、不改商品、不结案。抖店及服务授权由原店铺浏览器管理，接口及日志不传登录资料。
 
-验收入口为 backend/tests/test_jiancent_pilot.py。回退时停止入口，确认在途回执都已妥善处理，撤销批次配置，先回退客户端再回退接收端；保留数据库和回执。检查未处理请求，禁止重复投递。
+验收入口为 backend/tests/test_jiancent_pilot.py。回退时先停新请求，保留未收回执，确认无在途后关闭小批配置。旧版有自动切回采集的逻辑，回退期间不对外放行新请求。回退客户端后再回退接收端，不降库，不重放历史记录。
 
 ## 管理员试算
 

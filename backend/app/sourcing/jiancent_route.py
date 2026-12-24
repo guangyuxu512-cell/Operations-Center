@@ -6,10 +6,11 @@ from typing import Literal
 from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import APIRouter, Request
-from pydantic import StrictBool
+from pydantic import Field, StrictBool
 from sqlalchemy import select
 
 from app.ledger_actions import _observe
+from app.ledger_batches import verify_holder
 from app.ledger_rules import SOURCING
 from app.rpa_queue.models import RpaTask
 from app.rpa_queue.service import enqueue
@@ -18,10 +19,10 @@ from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import project
-from app.sourcing.jiancent import Actor, ID, REGION, Search, image_sequence
+from app.sourcing.jiancent import Actor, ID, REGION, Preview, Search, search_picture
 from app.sourcing.jiancent_pool import PROTOCOL, SHOP_ERRORS, permitted, pilot
 from app.sourcing.ledger_logs import link_execution
-from app.task_ledger import advance, current, registration
+from app.task_ledger import Task, advance, current, registration
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing/jiancent/pilot', tags=['sourcing'])
 
@@ -60,10 +61,28 @@ def _task(session, task_id, scope, candidate):
     return row
 
 
-def _view(row):
+class Reference(Input):
+    ledgerTaskId: UUID | None = None
+    attemptId: UUID | None = None
+
+
+class PictureSearch(Search, Reference):
+    # Optional only for replay of requests created by the old pilot.
+    imageUrl: str | None = Field(default=None, min_length=1, max_length=4096)
+
+
+class QuoteRequest(Preview, Reference):
+    pass
+
+
+def _view(session, row):
     data = row.request
-    return dict(taskId=row.id, state=row.state, candidateId=data['candidateId'], captureVersion=data['captureVersion'],
-                skuId=data['candidateSkuId'], skuSpec=data['skuSpec'], imageIndex=data['imageIndex'],
+    ledger_id = data.get('ledgerTaskId')
+    ledger = session.get(Task, ledger_id) if ledger_id else None
+    linked = ledger and ledger.detail.get('sourceJobs', {}).get(row.id) == 'jiancent'
+    return dict(taskId=row.id, requestId=data.get('requestId'), ledgerTaskId=ledger_id if linked else None,
+                state=row.state, candidateId=data['candidateId'], captureVersion=data['captureVersion'],
+                skuId=data['candidateSkuId'], skuSpec=data['skuSpec'], imageIndex=data.get('imageIndex'),
                 operation=data['operation'], receipt=row.shadow_result)
 
 
@@ -73,107 +92,120 @@ def _queue(session, scope, ref, data):
                    platform_shop_id=shop, pace_scope=scope.batch, request={**data, 'correlation_id':ref})
 
 
-def _images(session, candidate, sku):
-    return list(image_sequence(project(session, candidate)['product'], sku))
+def _search(session, c, body):
+    if not body.imageUrl:
+        raise DomainError(422, '请指定本次图搜使用的采集图片')
+    product = project(session, c)['product']
+    sku = next((s for s in product['skus'] if s['skuId'] == body.skuId), None)
+    if not sku:
+        raise DomainError(409, '采集规格不存在')
+    # AI chooses one captured image. No inferred image order or arbitrary URL forwarding.
+    pictures = [*product['mainImages'], *product['detailImages'], *(s['imageUrl'] for s in product['skus'])]
+    if body.imageUrl not in pictures or not search_picture(body.imageUrl):
+        raise DomainError(409, '图片不属于该候选或不支持此图片地址')
+    return dict(candidateSkuId=body.skuId, skuSpec=sku['name'], img=body.imageUrl, title=product['title'])
+
+
+def _preview(session, c, scope, body):
+    parent = _task(session, body.searchId, scope, c)
+    data, receipt = parent.request, parent.shadow_result or {}
+    if (parent.state != 'done' or data['operation'] != 'search' or receipt.get('error') or
+            receipt.get('review') or receipt.get('fallbackJobId') or receipt.get('decision') or
+            (parent.local_shop_id, parent.platform_shop_id) not in scope.shops):
+        raise DomainError(409, '请核对原图搜任务、回执及店铺授权')
+    choices = [s for o in receipt.get('offers', ()) if o['offerId'] == body.offerId
+               for s in (o['skus'] or ()) if s['skuId'] == body.skuId]
+    if (len(choices) != 1 or choices[0].get('itemId', body.offerId) != body.offerId
+            or not choices[0]['specId'] or not choices[0]['spec']):
+        raise DomainError(409, '规格不属于原图搜回执')
+    sku = choices[0]
+    return dict(candidateSkuId=data['candidateSkuId'], skuSpec=data['skuSpec'], searchId=parent.id,
+                quotedBy=parent.platform_shop_id, offerId=body.offerId, skuId=body.skuId, specId=sku['specId'],
+                region=REGION, unitFen=sku['unitFen'], supplierSpec=sku['spec'])
+
+
+def _round(session, c, scope, body, principal):
+    active = current(session, SOURCING, 'candidate', c.id)
+    if body.ledgerTaskId and (not active or str(body.ledgerTaskId) != active.id):
+        raise DomainError(409, '请核实原账本编号')
+    if active:
+        if active.state in ('completed', 'failed') or active.detail.get('jiancent', scope.batch) != scope.batch:
+            raise DomainError(409, '请核实原找货源任务')
+        if active.origin == 'external':
+            if not principal.has('ledger.report'):
+                raise DomainError(403, '关联 AI 任务需要原账本上报权限')
+            if not body.ledgerTaskId or not body.attemptId or str(body.attemptId) != active.attempt_id:
+                raise DomainError(409, '请带上 AI 原账本编号和本次领取编号')
+            if active.batch_id:
+                verify_holder(active, principal, body.attemptId, int(time.time()))
+        elif not active.detail.get('jiancent') and active.origin != 'entry':
+            raise DomainError(409, '该商品已有其他找货源任务，请先核实原任务')
+        return active
+    return None
 
 
 @router.post('', status_code=202)
-def start(candidate_id: UUID, body: Search, request: Request, svc: Service, principal: Actor):
+def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Request, svc: Service, principal: Actor):
     c, scope = _locked(svc, principal, candidate_id, request)
     session = svc.session
-    cap = session.get(CapturedProduct, c.id)
-    if not cap or cap.payload_sha256 != scope.items[c.id]['version'] or body.skuId not in scope.items[c.id]['skus']:
-        raise DomainError(409, '采集版本或规格不在小批清单中')
-    ref = _id(scope.batch, c.id, body.skuId)
-    # One start per SKU in the batch, even after a client restarts with a new request number.
+    ref = _id(scope.batch, c.id, 'read', str(body.requestId))
+    if isinstance(body, PictureSearch) and not body.imageUrl:
+        ref = _id(scope.batch, c.id, body.skuId)
+    fingerprint = _id(body.model_dump(mode='json'))
     existing = session.scalar(select(RpaTask).where(RpaTask.kind == 'jiancent', RpaTask.dispatch_id == ref))
     if existing:
-        return _view(_task(session, existing.id, scope, c))
-    # A bounded comparison must never conclude an unrelated in-flight business round.
-    active = current(session, SOURCING, 'candidate', c.id)
-    if active and active.detail.get('jiancent') != scope.batch:
-        raise DomainError(409, '该商品已有其他找货源任务，请先核实原任务')
-    images = _images(session, c, body.skuId)
-    if not images:
-        raise DomainError(409, '没有可用的规格图或前两张主图')
-    task = _queue(session, scope, ref, dict(protocol=PROTOCOL, batch=scope.batch, operation='search',
-        candidateId=c.id, captureVersion=cap.payload_sha256, candidateSkuId=body.skuId,
-        expected=len(scope.items[c.id]['skus']), requestId=str(body.requestId), imageIndex=0, **images[0]))
+        if existing.request.get('queryKey', fingerprint) != fingerprint:
+            raise DomainError(409, '请求编号已用于其他内容')
+        return _view(session, _task(session, existing.id, scope, c))
+
+    cap = session.get(CapturedProduct, c.id)
+    if not cap or cap.payload_sha256 != scope.items[c.id]['version']:
+        raise DomainError(409, '采集版本不在小批清单中')
+    if isinstance(body, PictureSearch) and body.skuId not in scope.items[c.id]['skus']:
+        raise DomainError(409, '规格不在小批清单中')
+    active = _round(session, c, scope, body, principal)
+    if body.attemptId and (not active or active.attempt_id != str(body.attemptId)):
+        raise DomainError(409, '执行尝试不一致')
+    query = _id(body.model_dump(mode='json', exclude={'requestId', 'ledgerTaskId', 'attemptId'}))
+    if active and any(r.get('query') == query and r['reason'] in (None, 'unconfirmed')
+                      for r in active.detail.get('openReads', {}).values()):
+        raise DomainError(409, '同一请求仍在执行或结果未确认，请回读原任务')
+    if isinstance(body, PictureSearch):
+        fields = _search(session, c, body)
+    else:
+        fields = _preview(session, c, scope, body)
+        source = session.get(RpaTask, fields['searchId'])
+        if source.request.get('ledgerTaskId') != (active.id if active else None):
+            raise DomainError(409, '原图搜不属于本轮任务')
+    ledger_id = active.id if active else None
+    if session.info.get('shared_ledger') and not ledger_id:
+        ledger_id = _id('ledger', scope.batch, c.id)
+        if session.get(Task, ledger_id):
+            raise DomainError(409, '本批已结束，请核实原结果')
+    task = _queue(session, scope, ref, dict(protocol=PROTOCOL, batch=scope.batch, operation=body.operation,
+        candidateId=c.id, captureVersion=cap.payload_sha256, requestId=str(body.requestId), queryKey=fingerprint,
+        dataOnly=True, readKey=query, ledgerTaskId=ledger_id,
+        ledgerAttempt=str(body.attemptId) if body.attemptId else None, **fields))
     observe(session, task, 'pending', start=True)
     svc.commit()
-    return _view(task)
+    return _view(session, task)
 
 
 @router.get('/{task_id}')
 def read(candidate_id: UUID, task_id: UUID, request: Request, svc: Service, principal: Actor):
     c, scope = _locked(svc, principal, candidate_id, request)
-    return _view(_task(svc.session, task_id, scope, c))
-
-
-def _continue(session, row, scope, data):
-    child = _queue(session, scope, _id(row.id, 'next'), data)
-    row.shadow_result = {**row.shadow_result, 'nextTaskId':child.id}
-    observe(session, child, 'pending')
-
-
-def _next_image(session, row, c, scope):
-    data = row.request
-    sku = data['candidateSkuId']
-    cap = session.get(CapturedProduct, c.id)
-    if not cap or cap.payload_sha256 != data['captureVersion']:
-        raise DomainError(409, '采集版本已变化')
-    images = _images(session, c, sku)
-    index = data['imageIndex'] + 1
-    if index < len(images):
-        request = {**data, **images[index], 'imageIndex':index}
-        request.pop('skipShop', None)
-        _continue(session, row, scope, request)
-        return
-    if not images:
-        raise DomainError(409, '采集版本已变化')
-    row.shadow_result = {**row.shadow_result, 'imagesExhausted': True}
-    observe(session, row, 'review', 'no_decision')
+    return _view(svc.session, _task(svc.session, task_id, scope, c))
 
 
 @router.post('/{task_id}/decision', status_code=202)
 def decide(candidate_id: UUID, task_id: UUID, body: Decision, request: Request, svc: Service, principal: Actor):
+    # An old client may have lost its ACK. It cannot start another read or replay a decision.
     c, scope = _locked(svc, principal, candidate_id, request)
-    session = svc.session
-    row = _task(session, task_id, scope, c)
-    data, result = row.request, row.shadow_result or {}
-    if row.state != 'done' or data['operation'] != 'search' or not result.get('offers') or result.get('error'):
-        raise DomainError(409, '没有可判定的搜索结果')
-    verdict = body.model_dump(mode='json')
-    if 'decision' in result:
-        if result['decision'] != verdict:
-            raise DomainError(409, '已有判定，不能重复派发')
-        return _view(row)
-    cap = session.get(CapturedProduct, c.id)
-    if not cap or cap.payload_sha256 != data['captureVersion']:
-        raise DomainError(409, '请核实采集版本')
-    row.shadow_result = {**result, 'decision':verdict}
-    if not body.match:
-        if body.offerId or body.skuId or body.basis == 'image_and_spec' or (body.sameProduct and body.sameSpec):
-            raise DomainError(422, '不匹配判定冲突')
-        _next_image(session, row, c, scope)
-    else:
-        if not (body.sameProduct and body.sameSpec and body.basis == 'image_and_spec'):
-            raise DomainError(422, '必须先确认同款和具体规格')
-        choices = [s for o in result['offers'] if o['offerId'] == body.offerId
-                   for s in o['skus'] if s['skuId'] == body.skuId]
-        if len(choices) != 1:
-            raise DomainError(409, '选择的商品规格不在本次可代发清单')
-        sku = choices[0]
-        # A preview must belong to the shop that supplied the original quote.
-        if (row.local_shop_id, row.platform_shop_id) not in scope.shops:
-            raise DomainError(409, '原报价店铺未授权')
-        fields = {k:data[k] for k in ('protocol','batch','candidateId','captureVersion','candidateSkuId',
-                                       'expected','imageIndex','skuSpec')}
-        _continue(session, row, scope, dict(fields, operation='preview', region=REGION, searchId=row.id,
-            quotedBy=row.platform_shop_id, offerId=body.offerId, skuId=body.skuId, specId=sku['specId'],
-            unitFen=sku['unitFen'], supplierSpec=sku['spec']))
-    svc.commit()
-    return _view(row)
+    row = _task(svc.session, task_id, scope, c)
+    if (row.shadow_result or {}).get('decision') != body.model_dump(mode='json'):
+        raise DomainError(409, '仅可回读历史判定。请由 AI 选择图搜或报价，业务结果走原匹配通道')
+    return _view(svc.session, row)
+
 
 def quoted_detail(session, candidate_id, version, offer, candidate_sku, choice):
     """Only an explicit, verified single-unit preview can feed the existing AI draft."""
@@ -222,28 +254,19 @@ def received(session, task, terminal, settings):
         task.shadow_result = {**task.shadow_result, 'review':'POOL_CHANGED'}
         observe(session, task, 'review', 'changed')
     elif error:
-        if (error in SHOP_ERRORS and error != 'JC_IDENTITY' and data['operation'] == 'search'
+        if (not data.get('dataOnly') and error in SHOP_ERRORS and error != 'JC_IDENTITY' and data['operation'] == 'search'
                 and len(scope.shops) > 1 and not data.get('skipShop')):
-            # Only an explicitly localized rejection. No account hopping after a challenge or uncertain result.
-            _continue(session, task, scope, dict(data, skipShop=task.platform_shop_id))
+            # Legacy pilots only. New skill calls never dispatch another read on receipt.
+            child = _queue(session, scope, _id(task.id, 'next'), dict(data, skipShop=task.platform_shop_id))
+            task.shadow_result = {**task.shadow_result, 'nextTaskId': child.id}
+            observe(session, child, 'pending')
         else:
             reason = {'JC_AUTH':'expired','JC_SESSION_LOST':'expired','JC_BINDING':'account',
                       'JC_COOLDOWN':'verify','CAPTURE_CHANGED':'changed'}.get(error, 'unconfirmed')
             observe(session, task, 'review', reason)
-    elif data['operation'] == 'search':
-        if task.shadow_result['offers']:
-            observe(session, task, 'judgment')
-        else:
-            try:
-                _next_image(session, task, c, scope)
-            except DomainError:
-                task.shadow_result = {**task.shadow_result, 'review':'IMAGE_CHANGED'}
-                observe(session, task, 'review', 'changed')
-    elif task.shadow_result['priceChanged']:
-        task.shadow_result = {**task.shadow_result, 'review':'PRICE_CHANGED'}
-        observe(session, task, 'review', 'changed')
     else:
-        observe(session, task, 'quoted')
+        # Empty offers, prices and freight are facts. Only an AI/business decision settles sourcing.
+        observe(session, task, 'judgment')
 
 
 def observe(session, row, state, reason=None, *, start=False):
@@ -255,37 +278,41 @@ def observe(session, row, state, reason=None, *, start=False):
         return
     _observe(session, c, SOURCING, dict(jiancent=data['batch'], at=int(time.time()), job=row.id, start=start,
         state=state, step='price' if data['operation']=='preview' else 'search', reason=reason,
-        expected=data['expected'], sku=data['candidateSkuId'], shop=row.platform_shop_id if row.attempt else None))
+        ledger_id=data.get('ledgerTaskId'), attempt=data.get('ledgerAttempt'), query=data.get('readKey'),
+        shop=row.platform_shop_id if row.attempt else None))
 
 
 def project_ledger(session, cid, fact):
-    """Use the ordered, retryable observation outbox. Only this round can accept its late result."""
+    """Project only this read, preserving the AI's claim, progress sequence and decision."""
     task = current(session, SOURCING, 'candidate', cid)
     batch, now, job = fact['jiancent'], fact['at'], fact['job']
+    ledger_id = fact.get('ledger_id')
     if not task:
-        if not fact['start']:
+        if not fact['start'] or (ledger_id and session.get(Task, ledger_id)):
             return
         task = registration(kind=SOURCING, window=None, object_type='candidate', object_id=cid,
             group=fact['group'], origin='execution', now=now, step='search', event=batch)
+        if ledger_id:
+            task.id = ledger_id
         session.add(task)
-    elif task.detail.get('jiancent') != batch:
-        return  # A delayed recovery cannot take over another round.
-    if task.state in ('completed','failed'):
+    elif (ledger_id and task.id != ledger_id) or task.detail.get('jiancent', batch) != batch:
         return
-    task.origin, task.lease_until = 'execution', None
-    items = {**task.detail.get('quotes', {}), fact['sku']:{'job':job,'status':fact['state'],'reason':fact['reason']}}
-    task.detail = {**task.detail, 'jiancent':batch, 'quotes':items,
-                   'sourceJobs':{**task.detail.get('sourceJobs', {}), job:'jiancent'}}
-    pending = [item for item in items.values() if item['status'] == 'review']
-    done = len(items) == fact['expected'] and all(item['status']=='quoted' for item in items.values())
-    state = 'completed' if done else 'review' if pending else 'pending'
-    reason = pending[0]['reason'] if pending else None
-    step = 'judgment' if done or fact['state']=='judgment' or reason == 'no_decision' else fact['step']
-    advance(task, now, state, step, reason,
-            evidence=dict(job=job, shop=fact['shop'], scope='quote', count=len(items)))
-    if done:
-        # This round proves SKU prices/freight, not an approved supplier or a change to a prior decision.
-        task.closed_at, task.result_type = task.finished_at, 'executed'
-        task.detail = {**task.detail, 'outcome':'ready'}
+    elif not fact['start'] and job not in task.detail.get('sourceJobs', {}) and not ledger_id:
+        return
+    if task.state in ('completed', 'failed') or (fact.get('attempt') and task.attempt_id != fact['attempt']):
+        return
+    open_reads = dict(task.detail.get('openReads', {}))
+    if fact['state'] in ('judgment', 'quoted'):
+        open_reads.pop(job, None)
+    else:
+        open_reads[job] = {'step':fact['step'], 'reason':fact['reason'], 'query':fact.get('query')}
+    task.detail = {**task.detail, 'jiancent': batch, 'openReads': open_reads,
+                   'sourceJobs': {**task.detail.get('sourceJobs', {}), job: 'jiancent'}}
+    # No software completion, even for a full set of prices. AI saves the actual business decision.
+    if task.origin != 'external' and not task.batch_id:
+        waiting = next((r for r in open_reads.values() if r['reason']), next(iter(open_reads.values()), {}))
+        state = 'review' if waiting.get('reason') else 'pending'
+        advance(task, now, state, waiting.get('step', 'judgment'), waiting.get('reason'),
+                evidence=dict(job=job, shop=fact['shop'], scope='quote'))
     session.flush()
-    link_execution(session, task, job, 'sourcing')
+    link_execution(session, task, job, 'sourcing', shop_id=fact['shop'])

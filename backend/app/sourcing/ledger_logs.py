@@ -23,10 +23,11 @@ def link_product(session, task, execution_id):
                level='warning' if task.state in ('failed', 'review') else 'info')
 
 
-def link_execution(session, task, execution_id, area):
+def link_execution(session, task, execution_id, area, *, shop_id=None):
     if session.info.get('log_ledger'):
         _stage(session, task.id, task.object_id, task.group_id, 'ledger.observe', execution_id, area,
-               level='warning' if task.state in ('retry', 'review') else 'info')
+               level='warning' if task.state in ('retry', 'review') else 'info',
+               **({'shop_id': shop_id} if shop_id else {}))
 
 
 def selection_executions(session, run_id, items):

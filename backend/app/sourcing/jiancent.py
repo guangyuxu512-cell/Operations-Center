@@ -1,4 +1,5 @@
 """Read-only inquiries. Single-store shadow and bounded, device-authorized pilot."""
+from dataclasses import replace
 from typing import Annotated, Literal
 from urllib.parse import urlsplit
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -75,6 +76,41 @@ class SearchReceipt(Input):
         return self
 
 
+class ObservedSku(Input):
+    itemId: ID | None
+    skuId: ID | None
+    specId: Spec | None
+    spec: Text | None
+    image: Image | None
+    unitFen: Annotated[StrictInt, Field(ge=0)] | None
+    stock: StrictInt | None
+
+
+class ObservedOffer(Input):
+    rank: Annotated[StrictInt, Field(ge=1)]
+    offerId: ID | None
+    title: Text | None
+    image: Image | None
+    supportsDs: StrictBool | None
+    supportsEncryptedOrder: StrictBool | None
+    supportsDouyin: StrictBool | None
+    skus: list[ObservedSku] | None
+
+
+class PageReceipt(Input):
+    operation: Literal['search']
+    dataOnly: StrictBool
+    found: StrictInt
+    offers: list[ObservedOffer]
+
+    @model_validator(mode='after')
+    def complete(self):
+        if (not self.dataOnly or self.found != len(self.offers)
+                or any(o.rank != n for n, o in enumerate(self.offers, 1))):
+            raise ValueError('图搜页行数或顺序不一致')
+        return self
+
+
 class Quote(Input):
     operation: Literal['preview']
     offerId: ID
@@ -98,11 +134,11 @@ def binding(settings):
     return None
 
 
-def claim_scope(settings, device, shop):
+def claim_scope(settings, device, shop, results=None):
     from app.sourcing.jiancent_pool import PROTOCOL, pilot
     if shop == PROTOCOL:
         scope = pilot(settings)
-        return scope if scope and scope.device == device else None
+        return replace(scope, full_page=results == 'page-v1') if scope and scope.device == device else None
     target = binding(settings)
     if target and target[0] == device and target[2] == shop:
         return target[1:]
@@ -118,6 +154,15 @@ def _access(request, principal):
     return target
 
 
+def search_picture(img):
+    try:
+        parsed = urlsplit(image_url(img))
+        return bool(parsed.hostname and parsed.hostname.endswith(('.ecombdimg.com', '.douyinpic.com', '.byteimg.com'))
+                    and not parsed.path.lower().endswith(('.mp4', '.mov', '.m3u8')))
+    except (TypeError, ValueError):
+        return False
+
+
 def image_sequence(product, sku_id):
     sku = next((s for s in product['skus'] if s['skuId'] == sku_id), None)
     if not sku:
@@ -126,14 +171,7 @@ def image_sequence(product, sku_id):
     for img in [sku.get('imageUrl'), *product['mainImages'][:2]]:
         if not img:
             continue
-        try:
-            parsed = urlsplit(image_url(img))
-            if (not (parsed.hostname or '').endswith(('.ecombdimg.com', '.douyinpic.com', '.byteimg.com'))
-                    or parsed.path.lower().endswith(('.mp4', '.mov', '.m3u8'))):
-                continue
-        except (TypeError, ValueError):
-            continue
-        if img not in seen:
+        if img not in seen and search_picture(img):
             seen.add(img)
             yield {'img': img, 'title': product['title'], 'skuSpec': sku['name']}
 
@@ -220,7 +258,8 @@ def accept(session, task, terminal):
                         or not 5 <= len(product_id) <= 30 or type(size) is not int or size < 1):
                     raise ValueError('来源店铺商品池不可核实')
                 pool = dict(productId=product_id, poolSize=size)
-            task.shadow_result = {**SearchReceipt.model_validate(result).model_dump(), **pool}
+            schema = PageReceipt if data.get('dataOnly') else SearchReceipt
+            task.shadow_result = {**schema.model_validate(result).model_dump(), **pool}
         else:
             q = Quote.model_validate(terminal.result)
             if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])
