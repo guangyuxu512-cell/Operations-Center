@@ -231,7 +231,7 @@ def create_job(candidate_id: UUID, body: JobInput, svc: Service,
 
 
 def queue_read(session, candidate, capture, body, source_image_url):
-    """Same deduplication fence for original calls and explicit Jiancent fallback."""
+    """Reuse an identical outstanding sourcing read."""
     existing = session.scalar(select(SourcingJob).where(SourcingJob.candidate_id == candidate.id,
         SourcingJob.capture_sha256 == capture.payload_sha256, SourcingJob.operation == body.operation,
         SourcingJob.offer_id == body.offer_id, SourcingJob.source_sku_id == body.sku_id,

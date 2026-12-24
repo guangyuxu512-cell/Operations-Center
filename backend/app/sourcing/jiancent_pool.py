@@ -19,6 +19,7 @@ class Pilot:
     batch: str
     # Only approved candidate / capture / SKU combinations. Never infer the scope from a group.
     items: dict[str, dict]
+    full_page: bool = False
 
 
 def pilot(settings):
@@ -92,7 +93,7 @@ def assign(session, scope, now):
             RpaTask.page_key.is_not(None)).order_by(RpaTask.page_key.desc()).limit(1))
         ready.append((last.finished_at if last else 0, local, shop, (rotation or 0)))
     for job in pending:
-        if not permitted(scope, job.request):
+        if not permitted(scope, job.request) or (job.request.get('dataOnly') and not scope.full_page):
             continue
         for _, local, shop, rotation in sorted(ready):
             if job.request.get('skipShop') == shop or job.request.get('quotedBy', shop) != shop:

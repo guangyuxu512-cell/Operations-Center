@@ -8,11 +8,12 @@ from app.rpa_queue.models import RpaTask
 from app.selection.models import CapturedProduct
 from app.sourcing.models import SourcingJob
 from app.task_ledger import Task
-from test_jiancent import DIRECT, OFFER, QUOTE, SEARCH, SHOP, SKU, send, site
+from test_jiancent import DIRECT, IMAGE, OFFER, QUOTE, SEARCH, SHOP, SKU, send, site
 
 YES = dict(match=True, sameProduct=True, sameSpec=True, basis='image_and_spec', offerId=OFFER, skuId=SKU)
-NO = dict(match=False, sameProduct=False, sameSpec=False, basis='appearance_differs')
-FOUND = dict(SEARCH, productId='789456', poolSize=2)
+FOUND = dict(SEARCH, dataOnly=True, productId='789456', poolSize=2, offers=[
+    dict(SEARCH['offers'][0], supportsDs=True, supportsDouyin=True, supportsEncryptedOrder=True,
+         skus=[dict(SEARCH['offers'][0]['skus'][0], itemId=OFFER, stock=1)])])
 EMPTY = dict(FOUND, offers=[], found=0)
 
 
@@ -27,7 +28,8 @@ def configure(site, *, both=False, skus=('white',)):
     app.state.settings = replace(app.state.settings, jiancent_shadow_target='', jiancent_pilot=json.dumps(scope))
     sessions = app.state.database.sessions
     sessions.configure(info={**sessions.kw.get('info',{}),'shared_ledger':True})
-    return client, prefix+'/pilot', admin, {**worker, 'X-Jiancent-Shadow-Shop':'pool-v1'}, body, sessions
+    headers = {**worker, 'X-Jiancent-Shadow-Shop':'pool-v1', 'X-Jiancent-Results':'page-v1'}
+    return client, prefix+'/pilot', admin, headers, dict(body,imageUrl=IMAGE), sessions
 
 
 def claim(client, worker):
@@ -42,36 +44,49 @@ def elapsed(sessions):
             r.finished_at = 1
 
 
-def test_no_bare_price_no_duplicate_round(site):
+def test_ai_requests_search_and_preview_without_software_decision(site):
     c, url, admin, w, body, sessions = configure(site)
     def post(**kw):
         return c.post(url,headers=admin,json={**body,**kw})
     assert post(skuId='blue').status_code == 409
-    r = post()
-    assert r.status_code == 202
-    assert post(requestId=str(uuid4())).json() == r.json()
+    assert post(imageUrl=None).status_code == 422
+    assert post(imageUrl=IMAGE+'-unrelated').status_code == 409
+    first = post()
+    assert first.status_code == 202
+    ledger = first.json()['ledgerTaskId']
+    assert ledger and post().json() == first.json()
+    assert post(requestId=str(uuid4())).status_code==409
+    assert post(skuId='blue').status_code == 409
     assert c.post(DIRECT+'/claim',headers=site[3]).status_code == 204
-    task = claim(c,w)
-    assert task['input']['rotation']==0
+    assert c.post(DIRECT+'/claim',headers={**site[3], 'X-Jiancent-Shadow-Shop':'pool-v1'}).status_code==204
+    task=claim(c,w)
+    assert task['input']['rotation']==0 and task['input']['img']==IMAGE
     assert send(c,w,task,dict(status='success',result=FOUND)).status_code==200
-    d = url+'/'+task['task_id']+'/decision'
-    yes = dict(YES,requestId=str(uuid4()))
-    for invalid in [dict(yes,skuId='55555'),dict(yes,sameProduct=False),dict(yes,sameSpec=False),dict(yes,basis='insufficient')]:
-        assert c.post(d,headers=admin,json=invalid).status_code in (409,422)
-    out = c.post(d,headers=admin,json=yes)
-    assert out.status_code == 202
-    assert c.post(d,headers=admin,json=yes).json()==out.json()
-    assert c.post(d,headers=admin,json=dict(NO,requestId=str(uuid4()))).status_code==409
+    d=url+'/'+task['task_id']+'/decision'
+    assert c.post(d,headers=admin,json=dict(YES,requestId=str(uuid4()))).status_code==409
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    source=c.get(url+'/'+task['task_id'],headers=admin).json()
+    assert source['receipt']['offers']==FOUND['offers'] and source['ledgerTaskId']==ledger
+    preview=dict(operation='preview',requestId=str(uuid4()),searchId=task['task_id'],
+                 offerId=OFFER,skuId=SKU,ledgerTaskId=ledger)
+    for invalid in [dict(preview,skuId='55555'),dict(preview,ledgerTaskId=str(uuid4())),
+                    dict(preview,searchId=str(uuid4())),dict(preview,offerId='123456')]:
+        assert c.post(url,headers=admin,json=invalid).status_code in (404,409)
+    out=c.post(url,headers=admin,json=preview)
+    assert out.status_code==202
+    assert c.post(url,headers=admin,json=preview).json()==out.json()
+    assert c.post(url,headers=admin,json=dict(preview,skuId='55555')).status_code==409
     elapsed(sessions)
-    p = claim(c,w)
-    assert p['task_id']==out.json()['receipt']['nextTaskId']
-    assert p['input']['quotedBy']==SHOP
+    p=claim(c,w)
+    assert p['task_id']==out.json()['taskId'] and p['input']['quotedBy']==SHOP
     for _ in range(2):
         assert send(c,w,p,dict(status='success',result=QUOTE)).status_code==200
+    result=c.get(url+'/'+p['task_id'],headers=admin).json()
+    assert result['ledgerTaskId']==ledger and result['receipt']==QUOTE
     with sessions.begin() as s:
         t=s.scalars(select(Task).where(Task.kind=='sourcing')).one()
-        assert t.state=='completed' and t.closed_at and t.detail['quotes']['white']['status']=='quoted'
+        assert (t.id,t.state,t.step,t.closed_at)==(ledger,'pending','judgment',None)
+        assert set(t.detail['sourceJobs'])=={task['task_id'],p['task_id']}
         assert s.query(RpaTask).count()==2
     draft=url.split('/jiancent')[0]+'/ai-draft'
     choice=dict(offerUrl=f'https://detail.1688.com/offer/{OFFER}.html', supplierSkuId=SKU, supplierSpec='白色',
@@ -88,7 +103,7 @@ def test_no_bare_price_no_duplicate_round(site):
     assert 'jiancent_preview' in accepted.text and p['task_id'] in accepted.text
 
 
-@pytest.mark.parametrize('code', ['JC_SHOP_LIMIT','JC_COOLDOWN','JC_TIMEOUT','JC_UNAVAILABLE','JC_IDENTITY','JC_AUTH'])
+@pytest.mark.parametrize('code', ['JC_COOLDOWN','JC_TIMEOUT','JC_UNAVAILABLE','JC_IDENTITY','JC_AUTH'])
 def test_per_shop_limit_vs_ambiguous(site,code):
     c,url,a,w,b,sessions=configure(site,both=True,skus=['white','blue'])
     assert c.post(url,headers=a,json=b).status_code==202
@@ -100,14 +115,41 @@ def test_per_shop_limit_vs_ambiguous(site,code):
     out=c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
     assert 'secret' not in str(out)
     assert out['diagnostic']['shop']==SHOP and out['diagnostic']['taskId']==t['task_id']
-    if code in ('JC_SHOP_LIMIT','JC_AUTH'):
-        second=claim(c,w)
-        assert second['local_shops'][0]['platform_shop_id']=='200000'
-        assert send(c,w,second,failure).status_code==200
+    elapsed(sessions)
+    assert 'nextTaskId' not in out
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
         assert s.scalars(select(Task)).one().state=='review'
-        assert s.query(RpaTask).count()==(2 if code in ('JC_SHOP_LIMIT','JC_AUTH') else 1)
+        assert s.query(RpaTask).count()==1
+
+
+@pytest.mark.parametrize('again', [False, True])
+def test_explicit_shop_limit_one_handoff_same_image_and_ledger(site, again):
+    c,url,a,w,b,sessions=configure(site,both=True)
+    receipt=c.post(url,headers=a,json=b).json()
+    first=claim(c,w)
+    reject=dict(status='failed', error_code='JC_SHOP_LIMIT', error_message='本店次数已达上限')
+    for _ in range(2):
+        assert send(c,w,first,reject).status_code==200
+    next_id=c.get(url+'/'+first['task_id'],headers=a).json()['receipt']['nextTaskId']
+    assert c.post(url,headers=a,json=b).json()['receipt']['nextTaskId']==next_id
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
+    second=claim(c,w)
+    assert second['task_id']==next_id
+    assert second['input']['img']==first['input']['img']==IMAGE
+    assert second['local_shops'][0]['platform_shop_id']=='200000'
+    result=reject if again else dict(status='success',result=EMPTY)
+    for _ in range(2):
+        assert send(c,w,second,result).status_code==200
+    read=c.get(url+'/'+next_id,headers=a).json()
+    assert read['ledgerTaskId']==receipt['ledgerTaskId'] and 'nextTaskId' not in read['receipt']
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    with sessions.begin() as s:
+        t=s.scalars(select(Task)).one()
+        assert t.state==('review' if again else 'pending')
+        assert set(t.detail['openReads'])==({next_id} if again else set())
+        assert set(t.detail['sourceJobs'])=={first['task_id'],next_id}
+        assert s.query(RpaTask).count()==2 and s.query(SourcingJob).count()==0
 
 
 def test_other_active_round_untouched(site):
@@ -122,7 +164,7 @@ def test_other_active_round_untouched(site):
         assert s.scalars(select(Task)).one().detail == {}
 
 
-def test_image_order_and_fallback(site):
+def test_only_ai_picks_the_image_even_when_empty(site):
     c,url,a,w,b,sessions=configure(site)
     imgs=['https://p3-item.ecombdimg.com/%d.jpg'%n for n in range(4)]
     with sessions.begin() as s:
@@ -130,27 +172,131 @@ def test_image_order_and_fallback(site):
         original=x.payload
         x.payload={**x.payload,'mainImages':imgs[1:3],'detailImages':imgs[3:],
                    'skus':[dict(skuId='white',image=imgs[0],specs=[dict(value='白色')])]}
-    assert c.post(url,headers=a,json=b).status_code==202
-    for n in range(3):
+    ledger=None
+    for n in [2,0,3,1]:
+        request=dict(b,imageUrl=imgs[n],requestId=str(uuid4()))
+        reply=c.post(url,headers=a,json=request)
+        assert reply.status_code==202
+        ledger=ledger or reply.json()['ledgerTaskId']
+        assert ledger==reply.json()['ledgerTaskId']
         t=claim(c,w)
-        assert t['input']['img']==imgs[n] and t['input']['rotation']==n
-        data=dict(status='success',result=FOUND if n==1 else EMPTY)
+        assert t['input']['img']==imgs[n]
+        data=dict(status='success',result=EMPTY)
         for _ in range(2):
             assert send(c,w,t,data).status_code==200
-        if n==1:
-            answer=dict(NO,requestId=str(uuid4()))
-            for _ in range(2):
-                assert c.post(url+'/'+t['task_id']+'/decision',headers=a,json=answer).status_code==202
+        receipt=c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
+        assert receipt==EMPTY
+        assert c.post(url,headers=a,json=request).json()['taskId']==t['task_id']
+        assert c.post(url,headers=a,json=dict(request,imageUrl=imgs[(n+1)%4])).status_code==409
         elapsed(sessions)
-    last=c.get(url+'/'+t['task_id'],headers=a).json()
+        assert c.post(DIRECT+'/claim',headers=w).status_code==204
+    with sessions.begin() as s:
+        assert s.query(SourcingJob).count()==0 and s.query(RpaTask).count()==4
+        t=s.scalars(select(Task)).one()
+        assert (t.state,t.step,t.reason,t.closed_at)==('pending','judgment',None,None)
+        assert len(t.detail['sourceJobs'])==4
+        s.get(CapturedProduct,site[5]).payload=original
+
+
+def test_another_image_does_not_resolve_the_unconfirmed_read(site):
+    c,url,a,w,b,sessions=configure(site)
+    alternate='https://p3-item.ecombdimg.com/alternate.jpg'
+    with sessions.begin() as s:
+        record=s.get(CapturedProduct,site[5])
+        record.payload={**record.payload,'mainImages':[IMAGE,alternate]}
+    first=c.post(url,headers=a,json=b).json()
+    original=claim(c,w)
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
+    second=c.post(url,headers=a,json=dict(b,imageUrl=alternate,requestId=str(uuid4()))).json()
+    assert second['ledgerTaskId']==first['ledgerTaskId']
+    failure=dict(status='failed',error_code='JC_TIMEOUT',error_message='智能店长试算未确认')
+    assert send(c,w,original,failure).status_code==200
+    elapsed(sessions)
+    other=claim(c,w)
+    assert other['task_id']==second['taskId']
+    assert send(c,w,other,dict(status='success',result=FOUND)).status_code==200
+    with sessions.begin() as s:
+        row=s.scalars(select(Task)).one()
+        assert row.state=='review' and row.reason=='unconfirmed'
+        assert set(row.detail['openReads'])=={first['taskId']}
+        assert s.query(RpaTask).count()==2 and not s.query(SourcingJob).count()
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
+
+
+def test_old_fallback_reference_is_read_only(site):
+    c,url,a,w,b,sessions=configure(site)
+    c.post(url,headers=a,json=b)
+    t=claim(c,w)
+    data=dict(status='success',result=FOUND)
+    assert send(c,w,t,data).status_code==200
+    old_id = str(uuid4())
+    with sessions.begin() as s:
+        row=s.get(RpaTask,t['task_id'])
+        row.shadow_result = {**row.shadow_result, 'fallbackJobId':old_id}
+    assert send(c,w,t,data).status_code==200
+    receipt=c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
+    assert receipt['fallbackJobId']==old_id and 'imagesExhausted' not in receipt
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+
+
+def test_ai_claim_and_ledger_event_keep_the_same_round(site):
+    from test_ledger_batches import BATCHES, claim as reserve, enable, make_batch, ok, post
+    from test_sourcing_ledger_logs import Recorder, install
+    c,url,a,w,b,sessions=configure(site)
+    enable(c.app)
+    logs=Recorder()
+    install(sessions,logs)
+    parent=ok(c.post(BATCHES,headers=a,json=make_batch(site[6])))['taskId']
+    ticket=reserve(c,a,parent)
+    body=dict(b,ledgerTaskId=ticket['taskId'],attemptId=ticket['attemptId'])
+    for bad in [b,dict(body,ledgerTaskId=str(uuid4())),dict(body,attemptId=str(uuid4()))]:
+        assert c.post(url,headers=a,json=bad).status_code==409
+    task=c.post(url,headers=a,json=body)
+    assert task.status_code==202
+    assert task.json()['ledgerTaskId']==ticket['taskId']
+    job=claim(c,w)
+    for _ in range(2):
+        assert send(c,w,job,dict(status='success',result=EMPTY)).status_code==200
+    with sessions.begin() as s:
+        t=s.get(Task,ticket['taskId'])
+        assert (t.origin,t.state,t.sequence,t.lease_until)==('external','running',ticket['sequence'],ticket['leaseUntil'])
+        assert t.detail['sourceJobs']=={job['task_id']:'jiancent'}
+        assert s.query(Task).count()==2 and s.query(RpaTask).count()==1
+    assert any(x.get('ledger_task_id')==ticket['taskId'] and x.get('task_id')==job['task_id']
+               and x.get('shop_id')==SHOP for _,_,x in logs.rows)
+    assert post(c,a,ticket,outcome='rejected').status_code==200
+    assert c.post(url,headers=a,json=body).json()['taskId']==job['task_id']
+    assert c.post(url,headers=a,json=dict(body,requestId=str(uuid4()))).status_code==409
+    with sessions.begin() as s:
+        assert s.get(Task,ticket['taskId']).detail['outcome']=='rejected'
+        assert s.query(Task).count()==2 and s.query(RpaTask).count()==1
+
+
+def test_report_all_ranks_and_unknowns_do_not_guess_prices(site):
+    c,url,a,w,b,sessions=configure(site)
+    first=FOUND['offers'][0]
+    partial=dict(first,rank=2,offerId=None,title=None,skus=None,supportsDs=None)
+    rows=[dict(first,supportsDs=False,skus=[dict(first['skus'][0],stock=0)]),partial]
+    raw=dict(FOUND,found=2,offers=rows)
+    req=c.post(url,headers=a,json=b).json()
+    job=claim(c,w)
+    assert job['input']['dataOnly'] is True
+    assert send(c,w,job,dict(status='success',result=raw)).status_code==200
+    assert c.get(url+'/'+req['taskId'],headers=a).json()['receipt']==raw
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
+
+
+@pytest.mark.parametrize('bad',[SEARCH,dict(FOUND,found=2),dict(FOUND,dataOnly=False)])
+def test_incomplete_page_is_not_an_empty_or_successful_match(site,bad):
+    c,url,a,w,b,sessions=configure(site)
+    task=c.post(url,headers=a,json=b).json()
+    job=claim(c,w)
+    assert send(c,w,job,dict(status='success',result=dict(bad,productId='789456',poolSize=2))).status_code==200
+    receipt=c.get(url+'/'+task['taskId'],headers=a).json()['receipt']
+    assert receipt['error']=='JC_RECEIPT_INVALID' and 'offers' not in receipt
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
-        job=s.scalars(select(SourcingJob)).one()
-        assert job.id==last['receipt']['fallbackJobId'] and job.state=='queued'
-        assert job.source_image_url==imgs[0] and job.source_sku_id=='white'
-        assert s.scalars(select(Task)).one().state=='pending'
-        s.delete(job)
-        s.get(CapturedProduct,site[5]).payload=original
+        assert s.scalars(select(Task)).one().state=='review'
 
 
 def test_ledger_outage_and_recovery(site,monkeypatch):
@@ -188,6 +334,7 @@ def test_lease_expiry_late_evidence(site):
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
         assert s.scalars(select(Task)).one().state=='review'
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).status_code==409
     assert send(c,w,t,dict(status='success',result=FOUND)).status_code==200
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
