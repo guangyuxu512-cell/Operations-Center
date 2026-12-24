@@ -137,7 +137,7 @@ def binding(settings):
 def claim_scope(settings, device, shop, results=None):
     from app.sourcing.jiancent_pool import PROTOCOL, pilot
     if shop == PROTOCOL:
-        scope = pilot(settings)
+        scope = pilot(settings, background=True)
         return replace(scope, full_page=results == 'page-v1') if scope and scope.device == device else None
     target = binding(settings)
     if target and target[0] == device and target[2] == shop:
