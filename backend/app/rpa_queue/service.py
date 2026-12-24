@@ -66,7 +66,7 @@ def enqueue(session: Session, *, kind: str, dispatch_id: str, device_id: str,
 
 
 def _gap(previous: RpaTask, current: RpaTask) -> int:
-    next_page = (current.kind != 'jiancent' and previous.pace_scope is not None and previous.pace_scope == current.pace_scope
+    next_page = (previous.pace_scope is not None and previous.pace_scope == current.pace_scope
                  and previous.page_key is not None and current.page_key is not None
                  and previous.page_key != current.page_key)
     lower, upper = (3, 6) if next_page else (30, 60)
@@ -188,15 +188,13 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
                                                           RpaTask.state == 'running').limit(1))
         if running is not None:
             continue
-        previous = session.scalar(select(RpaTask).where(RpaTask.platform_shop_id == task.platform_shop_id,
-            RpaTask.state == 'done', RpaTask.finished_at.is_not(None))
-            .order_by(RpaTask.finished_at.desc(), RpaTask.id.desc()).limit(1))
-        if previous is not None and previous.kind == 'jiancent' and task.kind != 'jiancent':
+        # AI schedules Jiancent reads. They neither inherit nor reset the other skills' pacing.
+        if task.kind != 'jiancent':
             previous = session.scalar(select(RpaTask).where(RpaTask.platform_shop_id == task.platform_shop_id,
                 RpaTask.kind != 'jiancent', RpaTask.state == 'done', RpaTask.finished_at.is_not(None))
                 .order_by(RpaTask.finished_at.desc(), RpaTask.id.desc()).limit(1))
-        if previous is not None and now < previous.finished_at + _gap(previous, task):
-            continue
+            if previous is not None and now < previous.finished_at + _gap(previous, task):
+                continue
         if task.pace_scope == recheck.RECHECK:
             if recheck.outstanding(session, task) is None:
                 continue

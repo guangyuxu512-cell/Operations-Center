@@ -107,8 +107,6 @@ def test_preview_validates_parent_and_fen(site, changed):
     assert send(client, worker, first, {'status': 'success', 'result': SEARCH}).status_code == 200
     assert client.post(url, headers=admin, json=dict(request, skuId='99999')).status_code == 409
     assert client.post(url, headers=admin, json=dict(request, unitFen=1)).status_code == 422
-    with client.app.state.database.sessions.begin() as s:
-        s.get(RpaTask, tid).finished_at = 1
     second = client.post(url, headers=admin, json=request).json()['taskId']
     claim = client.post(DIRECT + '/claim', headers=worker).json()
     assert claim['task_id'] == second and claim['input']['specId'] == 'abc'

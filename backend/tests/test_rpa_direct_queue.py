@@ -211,6 +211,28 @@ def test_store_and_selection_share_one_shop_execution_slot(context):
         assert claim(session, device, 'a' * 64, now=101) is None
 
 
+def test_jiancent_neither_inherits_nor_resets_live_shop_pacing(context):
+    _client, app, device, _token, first_id = _prepared(context)
+    sessions = app.state.database.sessions
+    with sessions.begin() as session:
+        first = session.get(RpaTask, first_id)
+        first.state, first.finished_at = 'done', 100
+        read_id = enqueue(session, kind='jiancent', dispatch_id=str(uuid4()), device_id=device,
+                          local_shop_id='local-a', platform_shop_id='123', request={'operation': 'search'}).id
+    with sessions.begin() as session:
+        read = claim(session, device, 'a' * 64, now=101, workstation=True, jiancent_shop=('local-a', '123'))
+        assert read['task_id'] == read_id
+        task = session.get(RpaTask, read_id)
+        task.state, task.finished_at = 'done', 102
+        store = enqueue(session, kind='store', dispatch_id=str(uuid4()), device_id=device,
+                        local_shop_id='local-a', platform_shop_id='123', request={'operation': 'list'}).id
+    with sessions.begin() as session:
+        assert claim(session, device, 'a' * 64, now=103) is None
+        # Even if the read took nearly a minute, only the original selection clock matters.
+        session.get(RpaTask, read_id).finished_at = 159
+        assert claim(session, device, 'a' * 64, now=160)['task_id'] == store
+
+
 def test_busy_shop_backlog_does_not_block_another_shop(context):
     _client, app, device, _token, first_id = _prepared(context)
     with app.state.database.sessions.begin() as session:

@@ -83,13 +83,11 @@ def permitted(scope, data):
 def assign(session, scope, now):
     """Allocate at claim, not enqueue. Persisted counters survive client and server restarts."""
     if session.get_bind().dialect.name == 'postgresql':
-        got = session.scalar(text('SELECT pg_try_advisory_xact_lock(hashtextextended(:device, 0))'),
-                             {'device': 'jiancent:' + scope.device})
-        if not got:
-            return None
+        # Serialize only the claim transaction. The next caller sees the remaining
+        # free shops as soon as the assignment commits, before execution starts.
+        session.execute(text('SELECT pg_advisory_xact_lock(hashtextextended(:device, 0))'),
+                        {'device': 'jiancent:' + scope.device})
     base = (RpaTask.device_id == scope.device, RpaTask.kind == 'jiancent')
-    if session.scalar(select(RpaTask.id).where(*base, RpaTask.state == 'running').limit(1)):
-        return None
     # Fetch in chunks without hiding eligible work behind a backlog of pinned quotes.
     pending = session.scalars(select(RpaTask).where(*base, RpaTask.state == 'pending_jc',
         RpaTask.pace_scope == scope.batch).order_by(RpaTask.created_at, RpaTask.id)
@@ -97,7 +95,6 @@ def assign(session, scope, now):
     first = next(pending, None)
     if first is None:
         return None
-    from app.rpa_queue.service import _gap
     ready = []
     # A device-wide verification or ambiguous rate response pauses every lane on this device.
     recent = session.execute(select(RpaTask.platform_shop_id, RpaTask.shadow_result['error'].as_string()).where(
@@ -113,14 +110,13 @@ def assign(session, scope, now):
                 RpaTask.platform_shop_id == shop, RpaTask.state.in_(
                     ['running', 'pending', 'pending_v2', 'pending_v3', 'pending_wh'])).limit(1)):
             continue
-        last = session.scalar(select(RpaTask).where(RpaTask.platform_shop_id == shop,
+        # Last use ranks free shops. Only a real cooldown or occupied shop blocks a read.
+        last = session.scalar(select(RpaTask.finished_at).where(RpaTask.platform_shop_id == shop,
             RpaTask.state == 'done', RpaTask.finished_at.is_not(None))
-            .order_by(RpaTask.finished_at.desc(), RpaTask.id.desc()).limit(1))
-        if last and now < last.finished_at + _gap(last, first):
-            continue
+            .order_by(RpaTask.finished_at.desc()).limit(1))
         rotation = session.scalar(select(RpaTask.page_key).where(*base, RpaTask.platform_shop_id == shop,
             RpaTask.page_key.is_not(None)).order_by(RpaTask.page_key.desc()).limit(1))
-        ready.append((last.finished_at if last else 0, local, shop, (rotation or 0)))
+        ready.append((last or 0, local, shop, rotation or 0))
     if not ready:
         return None
     for job in chain((first,), pending):

@@ -77,7 +77,6 @@ def test_ai_requests_search_and_preview_without_software_decision(site):
     assert out.status_code==202
     assert c.post(url,headers=admin,json=preview).json()==out.json()
     assert c.post(url,headers=admin,json=dict(preview,skuId='55555')).status_code==409
-    elapsed(sessions)
     p=claim(c,w)
     assert p['task_id']==out.json()['taskId'] and p['input']['quotedBy']==SHOP
     for _ in range(2):
@@ -189,7 +188,6 @@ def test_only_ai_picks_the_image_even_when_empty(site):
         assert receipt==EMPTY
         assert c.post(url,headers=a,json=request).json()['taskId']==t['task_id']
         assert c.post(url,headers=a,json=dict(request,imageUrl=imgs[(n+1)%4])).status_code==409
-        elapsed(sessions)
         assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
         assert s.query(SourcingJob).count()==0 and s.query(RpaTask).count()==4
@@ -212,7 +210,6 @@ def test_another_image_does_not_resolve_the_unconfirmed_read(site):
     assert second['ledgerTaskId']==first['ledgerTaskId']
     failure=dict(status='failed',error_code='JC_TIMEOUT',error_message='智能店长试算未确认')
     assert send(c,w,original,failure).status_code==200
-    elapsed(sessions)
     other=claim(c,w)
     assert other['task_id']==second['taskId']
     assert send(c,w,other,dict(status='success',result=FOUND)).status_code==200
@@ -447,7 +444,6 @@ def test_confirmed_price_reread_keeps_claim_shop_and_original_ledger(site):
     assert c.post(url,headers=a,json=dict(b,**ids)).status_code==202
     search=claim(c,w)
     assert send(c,w,search,dict(status='success',result=FOUND)).status_code==200
-    elapsed(sessions)
     price=dict(operation='preview',requestId=str(uuid4()),searchId=search['task_id'],offerId=OFFER,skuId=SKU,**ids)
     first=c.post(url,headers=a,json=price).json()
     job=claim(c,w)
@@ -529,7 +525,6 @@ def test_existing_30_item_config_replays_on_one_ledger_per_candidate(site):
         assert task['task_id']==first.json()['taskId']
         for _ in range(2):
             assert send(c,w,task,dict(status='success',result=EMPTY)).status_code==200
-        elapsed(sessions)
     with sessions.begin() as s:
         rows=s.scalars(select(Task).where(Task.kind=='sourcing')).all()
         assert len(rows)==len(seen)==len({t.object_id for t in rows})==s.query(RpaTask).count()==30
@@ -542,6 +537,58 @@ def use_authorized(c):
     pool = json.loads(cfg.jiancent_pilot)
     del pool['items']
     c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(dict(pool, scope='authorized')))
+
+
+@pytest.mark.parametrize('two_shops', [False, True])
+def test_ready_on_receipt_and_only_busy_shop_waits(site, monkeypatch, two_shops):
+    from types import SimpleNamespace
+    from app.rpa_queue import api, service
+    clock = SimpleNamespace(time=lambda: 1_900_000_000)
+    monkeypatch.setattr(api, 'time', clock)
+    monkeypatch.setattr(service, 'time', clock)
+    c, url, admin, w, body, sessions = configure(site, both=two_shops)
+    use_authorized(c)
+    ids = [site[5], *more_captures(c, admin, sessions, site[5], site[6], 2)]
+    requests = []
+    for cid in ids:
+        response = c.post(url.replace(site[5], cid), headers=admin, json=dict(body, requestId=str(uuid4())))
+        assert response.status_code == 202
+        requests.append(response.json()['taskId'])
+    first = claim(c, w)
+    if two_shops:
+        second = claim(c, w)
+        assert first['local_shops'] != second['local_shops']
+    assert c.post(DIRECT + '/claim', headers=w).status_code == 204
+    success = dict(status='success', result=EMPTY)
+    assert send(c, w, first, success).status_code == 200
+    again = claim(c, w)
+    assert again['local_shops'] == first['local_shops']
+    assert again['input']['rotation'] == 1
+    assert send(c, w, first, success).status_code == 200
+    assert c.post(DIRECT + '/claim', headers=w).status_code == 204
+    assert send(c, w, again, success).status_code == 200
+    if not two_shops:
+        second = claim(c, w)
+    assert send(c, w, second, success).status_code == 200
+    assert {first['task_id'], second['task_id'], again['task_id']} == set(requests)
+    with sessions.begin() as s:
+        assert s.query(RpaTask).filter_by(state='done', attempt=1, finished_at=clock.time()).count() == 3
+        assert s.query(Task).filter_by(kind='sourcing').count() == 3
+
+
+def test_device_cooldown_still_blocks_pending_search(site):
+    c, url, admin, w, body, sessions = configure(site, both=True)
+    use_authorized(c)
+    assert c.post(url, headers=admin, json=body).status_code == 202
+    task = claim(c, w)
+    cid = next(more_captures(c, admin, sessions, site[5], site[6], 1))
+    pending = c.post(url.replace(site[5], cid), headers=admin, json=dict(body, requestId=str(uuid4())))
+    assert pending.status_code == 202
+    failure = dict(status='failed', error_code='JC_COOLDOWN', error_message='需要验证')
+    assert send(c, w, task, failure).status_code == 200
+    assert c.post(DIRECT + '/claim', headers=w).status_code == 204
+    elapsed(sessions)
+    assert claim(c, w)['task_id'] == pending.json()['taskId']
 
 
 def test_resume_60_without_manifest_including_first_unsent_review(site):
@@ -581,7 +628,6 @@ def test_resume_60_without_manifest_including_first_unsent_review(site):
         assert c.get(link+'/'+job['task_id'], headers=bot).json()['receipt']['offers'] == []
         assert post(c, bot, item, outcome='no_source').status_code == 200
         seen.add(cid)
-        elapsed(sessions)
     assert seen == ids and ok(c.get(BATCHES+'/'+parent, headers=bot))['finished'] == 60
     with sessions.begin() as s:
         assert s.query(Task).filter_by(kind='sourcing', object_type='candidate').count() == 60
@@ -637,6 +683,38 @@ def test_authorized_skill_requires_real_permissions_and_explicit_config(site):
     for changes in [dict(device=str(uuid4())), dict(batch=str(uuid4()))]:
         c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(dict(pool, scope='authorized', **changes)))
         assert c.get(link, headers=bot).status_code == 404
+
+
+def test_postgres_one_claim_wave_fills_distinct_idle_shops(sourcing_database_url):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.rpa_queue.service import claim as take
+    from app.sourcing.jiancent_pool import Pilot
+    from app.sourcing.jiancent_route import _queue
+
+    engine = create_engine(sourcing_database_url)
+    scope = Pilot(str(uuid4()), (('one', SHOP), ('two', '200000')), str(uuid4()), None, True)
+    start = Barrier(4)
+
+    def request(_):
+        with Session(engine) as s, s.begin():
+            s.connection()
+            start.wait(timeout=10)
+            return take(s, scope.device, 'a' * 64, now=2000, workstation=True, jiancent_shop=scope)
+
+    try:
+        with Session(engine) as s, s.begin():
+            for _ in range(4):
+                _queue(s, scope, str(uuid4()), dict(protocol='pool-v1', batch=scope.batch,
+                       operation='search', dataOnly=True, candidateId=str(uuid4())))
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            tasks = [t for t in pool.map(request, range(4)) if t]
+        assert len(tasks) == len({t['task_id'] for t in tasks}) == 2
+        assert {t['local_shops'][0]['platform_shop_id'] for t in tasks} == {SHOP, '200000'}
+    finally:
+        engine.dispose()
 
 
 def test_postgres_busy_receipt_and_queue_beyond_30(sourcing_database_url):
