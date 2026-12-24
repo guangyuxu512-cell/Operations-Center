@@ -122,7 +122,8 @@ def test_other_active_round_untouched(site):
         assert s.scalars(select(Task)).one().detail == {}
 
 
-def test_image_order_and_fallback(site):
+@pytest.mark.parametrize('last_found', [False, True], ids=['empty', 'declined'])
+def test_image_order_stops_without_1688(site, last_found):
     c,url,a,w,b,sessions=configure(site)
     imgs=['https://p3-item.ecombdimg.com/%d.jpg'%n for n in range(4)]
     with sessions.begin() as s:
@@ -130,27 +131,53 @@ def test_image_order_and_fallback(site):
         original=x.payload
         x.payload={**x.payload,'mainImages':imgs[1:3],'detailImages':imgs[3:],
                    'skus':[dict(skuId='white',image=imgs[0],specs=[dict(value='白色')])]}
-    assert c.post(url,headers=a,json=b).status_code==202
+    first = c.post(url,headers=a,json=b)
+    assert first.status_code == 202
     for n in range(3):
         t=claim(c,w)
         assert t['input']['img']==imgs[n] and t['input']['rotation']==n
-        data=dict(status='success',result=FOUND if n==1 else EMPTY)
+        found = n == 1 or (n == 2 and last_found)
+        data=dict(status='success',result=FOUND if found else EMPTY)
         for _ in range(2):
             assert send(c,w,t,data).status_code==200
-        if n==1:
+        if found:
+            receipt = c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
+            assert receipt['offers'] == FOUND['offers']
+            assert 'decision' not in receipt and 'nextTaskId' not in receipt
             answer=dict(NO,requestId=str(uuid4()))
             for _ in range(2):
                 assert c.post(url+'/'+t['task_id']+'/decision',headers=a,json=answer).status_code==202
         elapsed(sessions)
-    last=c.get(url+'/'+t['task_id'],headers=a).json()
+    last=c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
+    assert last['imagesExhausted'] is True
+    assert 'fallbackJobId' not in last and 'nextTaskId' not in last
+    assert last['offers'] == data['result']['offers']
+    if last_found:
+        assert last['decision'] == dict(answer, offerId=None, skuId=None)
+    assert c.post(url,headers=a,json=dict(b,requestId=str(uuid4()))).json()['taskId']==first.json()['taskId']
     assert c.post(DIRECT+'/claim',headers=w).status_code==204
     with sessions.begin() as s:
-        job=s.scalars(select(SourcingJob)).one()
-        assert job.id==last['receipt']['fallbackJobId'] and job.state=='queued'
-        assert job.source_image_url==imgs[0] and job.source_sku_id=='white'
-        assert s.scalars(select(Task)).one().state=='pending'
-        s.delete(job)
+        assert s.query(SourcingJob).count() == 0
+        assert s.query(RpaTask).count() == 3
+        task = s.scalars(select(Task)).one()
+        assert (task.state,task.step,task.reason) == ('review','judgment','no_decision')
         s.get(CapturedProduct,site[5]).payload=original
+
+
+def test_old_fallback_reference_is_read_only(site):
+    c,url,a,w,b,sessions=configure(site)
+    c.post(url,headers=a,json=b)
+    t=claim(c,w)
+    data=dict(status='success',result=FOUND)
+    assert send(c,w,t,data).status_code==200
+    old_id = str(uuid4())
+    with sessions.begin() as s:
+        row=s.get(RpaTask,t['task_id'])
+        row.shadow_result = {**row.shadow_result, 'fallbackJobId':old_id}
+    assert send(c,w,t,data).status_code==200
+    receipt=c.get(url+'/'+t['task_id'],headers=a).json()['receipt']
+    assert receipt['fallbackJobId']==old_id and 'imagesExhausted' not in receipt
+    assert c.post(DIRECT+'/claim',headers=w).status_code==204
 
 
 def test_ledger_outage_and_recovery(site,monkeypatch):

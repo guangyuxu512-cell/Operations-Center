@@ -17,7 +17,7 @@ from app.selection.api import Service
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
-from app.sourcing.captured_product import project, search_image
+from app.sourcing.captured_product import project
 from app.sourcing.jiancent import Actor, ID, REGION, Search, image_sequence
 from app.sourcing.jiancent_pool import PROTOCOL, SHOP_ERRORS, permitted, pilot
 from app.sourcing.ledger_logs import link_execution
@@ -117,7 +117,6 @@ def _continue(session, row, scope, data):
 
 
 def _next_image(session, row, c, scope):
-    from app.sourcing.jobs import JobInput, queue_read
     data = row.request
     sku = data['candidateSkuId']
     cap = session.get(CapturedProduct, c.id)
@@ -130,16 +129,10 @@ def _next_image(session, row, c, scope):
         request.pop('skipShop', None)
         _continue(session, row, scope, request)
         return
-    # Only definitive empty results or an explicit negative AI decision enter the original queue.
     if not images:
         raise DomainError(409, '采集版本已变化')
-    image = images[0]['img']
-    use_sku = next((s.get('imageUrl') == image for s in project(session, c)['product']['skus'] if s['skuId'] == sku), False)
-    body = JobInput(operation='search', skuId=sku if use_sku else None, imageUrl=image)
-    source = search_image(session, c, body.sku_id, image)
-    job = queue_read(session, c, cap, body, source)
-    row.shadow_result = {**row.shadow_result, 'fallbackJobId': job.id}
-    observe(session, row, 'legacy')
+    row.shadow_result = {**row.shadow_result, 'imagesExhausted': True}
+    observe(session, row, 'review', 'no_decision')
 
 
 @router.post('/{task_id}/decision', status_code=202)
@@ -286,8 +279,9 @@ def project_ledger(session, cid, fact):
     pending = [item for item in items.values() if item['status'] == 'review']
     done = len(items) == fact['expected'] and all(item['status']=='quoted' for item in items.values())
     state = 'completed' if done else 'review' if pending else 'pending'
-    step = 'judgment' if done or fact['state']=='judgment' else fact['step']
-    advance(task, now, state, step, pending[0]['reason'] if pending else None,
+    reason = pending[0]['reason'] if pending else None
+    step = 'judgment' if done or fact['state']=='judgment' or reason == 'no_decision' else fact['step']
+    advance(task, now, state, step, reason,
             evidence=dict(job=job, shop=fact['shop'], scope='quote', count=len(items)))
     if done:
         # This round proves SKU prices/freight, not an approved supplier or a change to a prior decision.
