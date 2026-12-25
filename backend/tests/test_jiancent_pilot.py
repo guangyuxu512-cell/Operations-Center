@@ -832,13 +832,13 @@ def test_postgres_direct_pool_indexes_with_history(sourcing_database_url):
             connection.execute(text('ANALYZE ops_rpa_tasks'))
             queries = {
                 'last': ("SELECT finished_at FROM ops_rpa_tasks WHERE platform_shop_id=:shop AND state='done' "
-                         "AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1"),
+                         "AND attempt>0 AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1"),
                 'active': ("SELECT count(*) FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
                            "AND platform_shop_id=:shop AND state='running'"),
                 'rotation': ("SELECT page_key FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
                              "AND platform_shop_id=:shop AND page_key IS NOT NULL ORDER BY page_key DESC LIMIT 1"),
                 'cooldown': ("SELECT platform_shop_id FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
-                             "AND state='done' AND finished_at>198200"),
+                             "AND state='done' AND attempt>0 AND finished_at>198200"),
             }
             for label, query in queries.items():
                 document = connection.execute(text('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + query),
@@ -924,7 +924,9 @@ def test_pool_readonly_four_shops_and_scoped_reader(site):
                                   shops=[dict(slot=i, state='ready', cooldownUntil=None) for i in range(1, 5)])
     finally:
         event.remove(bind, 'before_cursor_execute', observe_sql)
-    assert len(sql) == 4
+    # Each call adds one device primary-key lookup, never one query per shop.
+    assert len(sql) == 6
+    assert sum('FROM OPS_JIANCENT_POOL' in q and 'WHERE OPS_JIANCENT_POOL.DEVICE_ID =' in q for q in sql) == 2
     assert all(q.startswith('SELECT') and 'FOR UPDATE' not in q and 'ADVISORY' not in q for q in sql)
     with sessions.begin() as s:
         assert s.query(Task).count() == s.query(RpaTask).count() == 0

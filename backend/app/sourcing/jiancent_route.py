@@ -23,7 +23,7 @@ from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import project
 from app.sourcing.jiancent import Actor, ID, REGION, Preview, Search, search_picture
-from app.sourcing.jiancent_pool import PROTOCOL, SHOP_ERRORS, permitted, pilot
+from app.sourcing.jiancent_pool import PROTOCOL, SHOP_ERRORS, live, permitted, pilot
 from app.sourcing.ledger_logs import link_execution
 from app.task_ledger import Task, advance, current, registration
 
@@ -54,7 +54,7 @@ def _candidate(svc, principal, candidate_id, request, *, write=False):
     c = svc.candidate(principal, str(candidate_id), lock=write, snapshot=not write)
     if scope.items is not None and c.id not in scope.items:
         raise DomainError(403, '商品不在本次小批中')
-    return c, scope
+    return c, live(svc.session, scope, int(time.time()))
 
 
 def _task(session, task_id, scope, candidate):
@@ -127,7 +127,8 @@ def _preview(session, c, scope, body, version):
         raise DomainError(409, '规格不属于原图搜回执')
     sku = choices[0]
     return dict(candidateSkuId=data['candidateSkuId'], skuSpec=data['skuSpec'], searchId=parent.id,
-                quotedBy=parent.platform_shop_id, offerId=body.offerId, skuId=body.skuId, specId=sku['specId'],
+                quotedLocal=parent.local_shop_id, quotedBy=parent.platform_shop_id,
+                offerId=body.offerId, skuId=body.skuId, specId=sku['specId'],
                 region=REGION, unitFen=sku['unitFen'], supplierSpec=sku['spec'])
 
 
@@ -210,6 +211,8 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
             raise DomainError(409, '请求编号已用于其他内容')
         return _view(session, _task(session, existing.id, scope, c))
 
+    if not scope.shops:
+        raise DomainError(503, '暂无已核验的智能店长店铺，请检查工作站登录')
     cap = session.get(CapturedProduct, c.id)
     if not cap:
         raise DomainError(409, '候选商品缺少采集资料')
@@ -316,15 +319,19 @@ def received(session, task, terminal, settings):
     ledger = session.get(Task, data['ledgerTaskId']) if data.get('ledgerTaskId') else None
     if ledger and task.id in ledger.detail.get('readRetries', {}):
         return  # Keep late evidence on the old read without reopening it or dispatching again.
-    if (not scope or not permitted(scope, data) or task.device_id != scope.device or
-            (task.local_shop_id, task.platform_shop_id) not in scope.shops):
+    # A logout can retire a shop for new reads, not discard a receipt already claimed by it.
+    assigned = scope and (data.get('verifiedPool') or (task.local_shop_id, task.platform_shop_id) in scope.shops)
+    if scope:
+        scope = live(session, scope, int(time.time()))
+    if not assigned or not permitted(scope, data) or task.device_id != scope.device:
         task.shadow_result = {**task.shadow_result, 'review':'POOL_CHANGED'}
         observe(session, task, 'review', 'changed')
     elif error:
         # Only a definitive shop-local refusal can move the same image once.
         # Quotes are pinned to their source shop. Ambiguous and device limits stop here.
         retry = error == 'JC_SHOP_LIMIT' if data.get('dataOnly') else error in SHOP_ERRORS and error != 'JC_IDENTITY'
-        if retry and data['operation'] == 'search' and len(scope.shops) > 1 and not data.get('skipShop'):
+        other = any(shop != task.platform_shop_id for _, shop in scope.shops)
+        if retry and data['operation'] == 'search' and other and not data.get('skipShop'):
             child = _queue(session, scope, _id(task.id, 'next'),
                            dict(data, skipShop=task.platform_shop_id, replaces=task.id))
             task.shadow_result = {**task.shadow_result, 'nextTaskId': child.id}

@@ -90,6 +90,16 @@ class CenterClient:
         except ValueError:
             raise CenterError('CENTER_RESPONSE_INVALID', True) from None
 
+    async def workstation_bindings(self, device_id: str) -> set[tuple[str, str]]:
+        inventory = await self._request('GET', f'/api/v1/devices/{device_id}/local-shops',
+                                        query={'executor_kind': 'workstation'})
+        if (not isinstance(inventory, dict) or inventory.get('available') is not True or
+                not isinstance(inventory.get('shops'), list)):
+            raise CenterError('INVENTORY_UNAVAILABLE', True)
+        return {(s['local_shop_id'], s['platform_shop_id']) for s in inventory['shops']
+                if isinstance(s, dict) and s.get('platform') == 'douyin'
+                and isinstance(s.get('local_shop_id'), str) and isinstance(s.get('platform_shop_id'), str)}
+
     async def mapped_shops(self, *, include_unavailable: bool = True, skill_id: str = SKILL_ID,
                            require_compass: bool = True, minimum_worker=(0, 5, 9)) -> list[MappedShop]:
         if self.settings.direct_rpa_enabled:
