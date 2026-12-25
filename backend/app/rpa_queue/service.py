@@ -111,7 +111,8 @@ expire_marketing_leases = expire_write_leases
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
           allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
           allow_warehouse: bool = False, workstation: bool = False,
-          jiancent_shop: tuple[str, str] | jiancent_pool.Pilot | None = None) -> dict | None:
+          jiancent_shop: tuple[str, str] | jiancent_pool.Pilot | None = None,
+          jiancent_direct: bool = False) -> dict | None:
     if allow_gift and not allow_marketing:
         raise ValueError('gift capability requires marketing capability')
     if allow_single and not allow_gift:
@@ -172,7 +173,7 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
     # Do not let an earlier comparison block a live job, including work for another capability.
     if workstation and isinstance(jiancent_shop, jiancent_pool.Pilot) and not candidates:
         if jiancent_shop.device == device_id:
-            selected = jiancent_pool.assign(session, jiancent_shop, now)
+            selected = jiancent_pool.assign(session, jiancent_shop, now, direct=jiancent_direct)
             if selected:
                 candidates.append(selected)
     elif workstation and jiancent_shop and not candidates:
@@ -185,8 +186,9 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             .order_by(RpaTask.created_at, RpaTask.id).limit(1).with_for_update(skip_locked=True)))
     for task in candidates:
         running = session.scalar(select(RpaTask.id).where(RpaTask.platform_shop_id == task.platform_shop_id,
-                                                          RpaTask.state == 'running').limit(1))
-        if running is not None:
+            RpaTask.state == 'running', or_(RpaTask.kind != 'jiancent',
+                func.coalesce(RpaTask.request['executorMode'].as_string(), '') != 'direct-v1')).limit(1))
+        if running is not None and not (task.kind == 'jiancent' and jiancent_direct):
             continue
         # AI schedules Jiancent reads. They neither inherit nor reset the other skills' pacing.
         if task.kind != 'jiancent':
@@ -203,6 +205,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
             if run is None or run.state not in ('queued', 'running'):
                 raise QueueConflict(f'{task.kind} run is no longer available')
             run.state, run.updated_at = 'running', now
+        if task.kind == 'jiancent' and jiancent_direct:
+            task.request = {**task.request, 'executorMode':'direct-v1'}
         task.state, task.attempt, task.credential_hash = 'running', task.attempt + 1, credential_hash
         task.lease_until, task.updated_at = now + LEASE_SECONDS, now
         try:

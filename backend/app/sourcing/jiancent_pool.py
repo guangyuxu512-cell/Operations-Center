@@ -5,7 +5,7 @@ import json
 import re
 from uuid import UUID
 
-from sqlalchemy import select, text
+from sqlalchemy import func, or_, select, text
 from app.rpa_queue.models import RpaTask
 from app.selection.service import DomainError
 
@@ -80,21 +80,29 @@ def permitted(scope, data):
     return bool(item and item['version'] == data['captureVersion'] and data['candidateSkuId'] in item['skus'])
 
 
-def availability(session, scope, now):
+def availability(session, scope, now, *, direct=False):
     """A read-only snapshot. Only assign() can reserve a shop for a particular request."""
     recent = session.execute(select(RpaTask.platform_shop_id, RpaTask.finished_at,
-        RpaTask.shadow_result['error'].as_string()).where(RpaTask.device_id == scope.device,
+        RpaTask.shadow_result['error'].as_string(), RpaTask.request['executorMode'].as_string()).where(RpaTask.device_id == scope.device,
         RpaTask.kind == 'jiancent', RpaTask.state == 'done', RpaTask.finished_at > now - PAUSE))
     device_until = 0
     paused = {}
-    for shop, finished, code in recent:
+    for shop, finished, code, mode in recent:
+        # Direct reads report the platform response to the AI. Do not apply the
+        # legacy, fixed 30-minute wait to later requests without a platform time.
+        if mode == 'direct-v1':
+            continue
         if code == 'JC_COOLDOWN':
             device_until = max(device_until, finished + PAUSE)
         elif code in SHOP_ERRORS:
             paused[shop] = max(paused.get(shop, 0), finished + PAUSE)
-    busy = set(session.scalars(select(RpaTask.platform_shop_id).where(
+    busy_query = select(RpaTask.platform_shop_id).where(
         RpaTask.platform_shop_id.in_([shop for _, shop in scope.shops]),
-        RpaTask.state.in_(['running', 'pending', 'pending_v2', 'pending_v3', 'pending_wh'])).distinct()))
+        RpaTask.state.in_(['running', 'pending', 'pending_v2', 'pending_v3', 'pending_wh']))
+    if direct:
+        busy_query = busy_query.where(or_(RpaTask.kind != 'jiancent',
+            func.coalesce(RpaTask.request['executorMode'].as_string(), '') != 'direct-v1'))
+    busy = set(session.scalars(busy_query.distinct()))
     slots = []
     for index, (_, shop) in enumerate(scope.shops, 1):
         until = max(device_until, paused.get(shop, 0))
@@ -103,7 +111,7 @@ def availability(session, scope, now):
     return slots
 
 
-def assign(session, scope, now):
+def assign(session, scope, now, *, direct=False):
     """Allocate at claim, not enqueue. Persisted counters survive client and server restarts."""
     if session.get_bind().dialect.name == 'postgresql':
         # Serialize only the claim transaction. The next caller sees the remaining
@@ -119,7 +127,7 @@ def assign(session, scope, now):
     if first is None:
         return None
     ready = []
-    slots = availability(session, scope, now)
+    slots = availability(session, scope, now, direct=direct)
     for (local, shop), slot in zip(scope.shops, slots):
         if slot['state'] != 'ready':
             continue
@@ -127,15 +135,17 @@ def assign(session, scope, now):
         last = session.scalar(select(RpaTask.finished_at).where(RpaTask.platform_shop_id == shop,
             RpaTask.state == 'done', RpaTask.finished_at.is_not(None))
             .order_by(RpaTask.finished_at.desc()).limit(1))
+        active = session.scalar(select(func.count()).select_from(RpaTask).where(*base,
+            RpaTask.platform_shop_id == shop, RpaTask.state == 'running')) if direct else 0
         rotation = session.scalar(select(RpaTask.page_key).where(*base, RpaTask.platform_shop_id == shop,
             RpaTask.page_key.is_not(None)).order_by(RpaTask.page_key.desc()).limit(1))
-        ready.append((last or 0, local, shop, rotation or 0))
+        ready.append((active, last or 0, rotation or 0, local, shop))
     if not ready:
         return None
     for job in chain((first,), pending):
         if not permitted(scope, job.request) or (job.request.get('dataOnly') and not scope.full_page):
             continue
-        for _, local, shop, rotation in sorted(ready):
+        for _, _, rotation, local, shop in sorted(ready):
             if job.request.get('skipShop') == shop or job.request.get('quotedBy', shop) != shop:
                 continue
             job.local_shop_id, job.platform_shop_id = local, shop

@@ -18,8 +18,11 @@ class RpaTask(Base):
         Index('ix_ops_rpa_jc_cursor', 'device_id', 'kind', 'platform_shop_id', 'page_key'),
         Index('ix_ops_rpa_state_lease', 'state', 'lease_until'),
         Index('ix_ops_rpa_shop_recent', 'platform_shop_id', 'finished_at'),
-        Index('uq_ops_rpa_running_shop', 'platform_shop_id', unique=True,
-              sqlite_where=text("state = 'running'"), postgresql_where=text("state = 'running'")),
+        Index('uq_ops_rpa_running_write_shop', 'platform_shop_id', unique=True,
+              sqlite_where=text("state = 'running' AND (kind <> 'jiancent' OR "
+                                "coalesce(request ->> 'executorMode', '') <> 'direct-v1')"),
+              postgresql_where=text("state = 'running' AND (kind <> 'jiancent' OR "
+                                    "coalesce(request ->> 'executorMode', '') <> 'direct-v1')")),
     )
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True)

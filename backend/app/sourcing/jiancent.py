@@ -23,7 +23,7 @@ router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing/jiancent',
 REGION = {'code': '445202', 'province': '广东省', 'city': '揭阳市', 'area': '榕城区'}
 ID = Annotated[StrictStr, Field(pattern=r'^[0-9]{5,30}$')]
 Spec = Annotated[StrictStr, Field(pattern=r'^[a-zA-Z0-9_-]{1,128}$')]
-Price = Annotated[StrictInt, Field(gt=0, le=9999999999)]
+Price = Annotated[StrictInt, Field(ge=0, le=9999999999)]
 Actor = Annotated[Principal, Depends(require_permission('candidate.source'))]
 
 

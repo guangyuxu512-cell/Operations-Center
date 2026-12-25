@@ -576,6 +576,59 @@ def test_ready_on_receipt_and_only_busy_shop_waits(site, monkeypatch, two_shops)
         assert s.query(Task).filter_by(kind='sourcing').count() == 3
 
 
+def test_direct_reads_share_four_shops_without_restricting_ai(site):
+    c, url, admin, w, body, sessions = configure(site, both=True)
+    use_authorized(c)
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    pool['shops'].extend([{'local':'third', 'platform':'300000'}, {'local':'fourth', 'platform':'400000'}])
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(pool))
+    ids = [site[5], *more_captures(c, admin, sessions, site[5], site[6], 11)]
+    requests = []
+    for cid in ids:
+        request = dict(body, requestId=str(uuid4()))
+        result = c.post(url.replace(site[5], cid), headers=admin, json=request)
+        assert result.status_code == 202
+        assert c.post(url.replace(site[5], cid), headers=admin, json=request).json() == result.json()
+        requests.append(result.json())
+    direct = {**w, 'X-Jiancent-Mode':'direct-v1'}
+    claimed = [claim(c, direct) for _ in ids]
+    assert len({t['task_id'] for t in claimed}) == len(ids)
+    assert len({t['local_shops'][0]['platform_shop_id'] for t in claimed[:4]}) == 4
+    assert sorted([sum(t['local_shops'][0]['platform_shop_id'] == shop for t in claimed)
+                   for shop in (SHOP,'200000','300000','400000')]) == [3,3,3,3]
+    assert c.get(POOL, headers=admin).json()['readyCount'] == 4
+    for task in claimed:
+        terminal = dict(status='success', result=EMPTY)
+        assert send(c, direct, task, terminal).status_code == 200
+        assert send(c, direct, task, terminal).status_code == 200
+    with sessions.begin() as s:
+        assert s.query(Task).filter_by(kind='sourcing').count() == len(ids)
+        assert s.query(RpaTask).filter_by(kind='jiancent', state='done', attempt=1).count() == len(ids)
+        assert len({r['ledgerTaskId'] for r in requests}) == len(ids)
+
+
+def test_zero_supplier_cost_is_reported_as_a_fact():
+    from app.sourcing.jiancent import Quote
+    value = Quote(operation='preview', offerId=OFFER, skuId=SKU, specId='a01', region='445202',
+                  quantity=1, unitFen=0, shippingFen=250, totalFen=250, priceChanged=False)
+    assert value.unitFen == 0 and value.shippingFen == 250
+
+
+@pytest.mark.parametrize('error, ready', [('JC_IDENTITY', 2), ('JC_AUTH', 2),
+                                          ('JC_SHOP_LIMIT', 2), ('JC_COOLDOWN', 2)])
+def test_direct_recovery_does_not_pause_unrelated_shops(site, error, ready):
+    c, url, admin, w, body, sessions = configure(site, both=True)
+    use_authorized(c)
+    assert c.post(url, headers=admin, json=body).status_code == 202
+    direct = {**w, 'X-Jiancent-Mode':'direct-v1'}
+    task = claim(c, direct)
+    assert send(c, direct, task, dict(status='failed', error_code=error, error_message='')).status_code == 200
+    pool = c.get(POOL, headers=admin).json()
+    assert pool['readyCount'] == ready
+    assert pool['shops'][1]['state'] == 'ready'
+
+
 def test_device_cooldown_still_blocks_pending_search(site):
     c, url, admin, w, body, sessions = configure(site, both=True)
     use_authorized(c)
@@ -713,6 +766,92 @@ def test_postgres_one_claim_wave_fills_distinct_idle_shops(sourcing_database_url
             tasks = [t for t in pool.map(request, range(4)) if t]
         assert len(tasks) == len({t['task_id'] for t in tasks}) == 2
         assert {t['local_shops'][0]['platform_shop_id'] for t in tasks} == {SHOP, '200000'}
+    finally:
+        engine.dispose()
+
+
+def test_postgres_direct_wave_balances_without_duplicate_claims(sourcing_database_url):
+    from collections import Counter
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from app.rpa_queue.service import claim as take
+    from app.sourcing.jiancent_pool import Pilot
+    from app.sourcing.jiancent_route import _queue
+
+    engine = create_engine(sourcing_database_url, pool_size=12, max_overflow=0)
+    scope = Pilot(str(uuid4()), (('one', SHOP), ('two', '200000'), ('three', '300000'), ('four', '400000')),
+                  str(uuid4()), None, True)
+    start = Barrier(12)
+
+    def request(_):
+        with Session(engine) as s, s.begin():
+            s.connection()
+            start.wait(timeout=15)
+            return take(s, scope.device, 'a' * 64, now=2000, workstation=True,
+                        jiancent_shop=scope, jiancent_direct=True)
+
+    try:
+        with Session(engine) as s, s.begin():
+            for _ in range(12):
+                _queue(s, scope, str(uuid4()), dict(protocol='pool-v1', batch=scope.batch,
+                       operation='search', dataOnly=True, candidateId=str(uuid4())))
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            tasks = list(pool.map(request, range(12)))
+        assert all(tasks) and len({t['task_id'] for t in tasks}) == 12
+        assert sorted(Counter(t['local_shops'][0]['platform_shop_id'] for t in tasks).values()) == [3,3,3,3]
+        for shop in (SHOP, '200000', '300000', '400000'):
+            assert sorted(t['input']['rotation'] for t in tasks
+                          if t['local_shops'][0]['platform_shop_id'] == shop) == [0,1,2]
+    finally:
+        engine.dispose()
+
+
+def test_postgres_direct_pool_indexes_with_history(sourcing_database_url):
+    import json
+    from sqlalchemy import create_engine, text
+
+    engine = create_engine(sourcing_database_url)
+    device = str(uuid4())
+
+    def nodes(plan):
+        yield plan
+        for child in plan.get('Plans', []):
+            yield from nodes(child)
+
+    try:
+        with engine.begin() as connection:
+            connection.execute(text("""INSERT INTO ops_rpa_tasks
+                (id,kind,dispatch_id,device_id,local_shop_id,platform_shop_id,skill_id,request,
+                 state,attempt,created_at,updated_at,finished_at,page_key)
+                SELECT md5('id'||g), 'jiancent', md5('dispatch'||g), :device, 'local',
+                       CASE g%4 WHEN 0 THEN '100001' WHEN 1 THEN '200000' WHEN 2 THEN '300000' ELSE '400000' END,
+                       'douyin.jiancent', '{}', 'done', 1, g, g, g, g
+                FROM generate_series(1,100000) g"""), {'device':device})
+            connection.execute(text('ANALYZE ops_rpa_tasks'))
+            queries = {
+                'last': ("SELECT finished_at FROM ops_rpa_tasks WHERE platform_shop_id=:shop AND state='done' "
+                         "AND finished_at IS NOT NULL ORDER BY finished_at DESC LIMIT 1"),
+                'active': ("SELECT count(*) FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
+                           "AND platform_shop_id=:shop AND state='running'"),
+                'rotation': ("SELECT page_key FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
+                             "AND platform_shop_id=:shop AND page_key IS NOT NULL ORDER BY page_key DESC LIMIT 1"),
+                'cooldown': ("SELECT platform_shop_id FROM ops_rpa_tasks WHERE device_id=:device AND kind='jiancent' "
+                             "AND state='done' AND finished_at>198200"),
+            }
+            for label, query in queries.items():
+                document = connection.execute(text('EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' + query),
+                                              {'device':device, 'shop':SHOP}).scalar_one()
+                if isinstance(document, str):
+                    document = json.loads(document)
+                plan = document[0]['Plan']
+                all_nodes = list(nodes(plan))
+                assert not any(n['Node Type'] == 'Seq Scan' and n.get('Relation Name') == 'ops_rpa_tasks'
+                               for n in all_nodes), (label, plan)
+                print('DIRECT_PLAN', label, 'ms', round(document[0]['Execution Time'], 3),
+                      'rows', plan['Actual Rows'], 'indexes',
+                      [n['Index Name'] for n in all_nodes if 'Index Name' in n])
     finally:
         engine.dispose()
 
