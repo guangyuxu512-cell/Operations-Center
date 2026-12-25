@@ -1,4 +1,5 @@
 import asyncio
+import time
 from typing import Annotated
 from uuid import UUID
 
@@ -10,7 +11,7 @@ from app.security.access import require_permission
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
 from app.selection.models import Candidate, CapturedProduct
-from app.sourcing import service
+from app.sourcing import jiancent_pool, service
 from app.sourcing.ai_draft import DraftInput, SalePriceInput, read as read_ai_draft, save as save_ai_draft, set_sale_price
 from app.sourcing.transfer import TransferInput, transfer as transfer_product
 from app.sourcing.schemas import MatchEdit, MatchInput, MatchSelection, OfferInput
@@ -25,6 +26,20 @@ router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['s
 lookup_router = APIRouter(prefix='/api/v1/sourcing', tags=['sourcing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
+
+
+@lookup_router.get('/jiancent/pool')
+def shop_pool(request: Request, response: Response, svc: Service, principal: Writer):
+    if not principal.has('collection.read'):
+        raise DomainError(403, '需要采集结果读取权限')
+    scope = jiancent_pool.pilot(request.app.state.settings)
+    if not scope:
+        raise DomainError(503, '智能店长店铺池未启用或配置无效')
+    response.headers['Cache-Control'] = 'no-store'
+    now = int(time.time())
+    shops = jiancent_pool.availability(svc.session, scope, now)
+    return dict(asOf=now, shopCount=len(shops), readyCount=sum(s['state'] == 'ready' for s in shops),
+                shops=shops)
 
 
 @router.post('/skus/delete')

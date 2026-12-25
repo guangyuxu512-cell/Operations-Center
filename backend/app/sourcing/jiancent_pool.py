@@ -80,6 +80,29 @@ def permitted(scope, data):
     return bool(item and item['version'] == data['captureVersion'] and data['candidateSkuId'] in item['skus'])
 
 
+def availability(session, scope, now):
+    """A read-only snapshot. Only assign() can reserve a shop for a particular request."""
+    recent = session.execute(select(RpaTask.platform_shop_id, RpaTask.finished_at,
+        RpaTask.shadow_result['error'].as_string()).where(RpaTask.device_id == scope.device,
+        RpaTask.kind == 'jiancent', RpaTask.state == 'done', RpaTask.finished_at > now - PAUSE))
+    device_until = 0
+    paused = {}
+    for shop, finished, code in recent:
+        if code == 'JC_COOLDOWN':
+            device_until = max(device_until, finished + PAUSE)
+        elif code in SHOP_ERRORS:
+            paused[shop] = max(paused.get(shop, 0), finished + PAUSE)
+    busy = set(session.scalars(select(RpaTask.platform_shop_id).where(
+        RpaTask.platform_shop_id.in_([shop for _, shop in scope.shops]),
+        RpaTask.state.in_(['running', 'pending', 'pending_v2', 'pending_v3', 'pending_wh'])).distinct()))
+    slots = []
+    for index, (_, shop) in enumerate(scope.shops, 1):
+        until = max(device_until, paused.get(shop, 0))
+        state = 'cooldown' if until else 'busy' if shop in busy else 'ready'
+        slots.append(dict(slot=index, state=state, cooldownUntil=until or None))
+    return slots
+
+
 def assign(session, scope, now):
     """Allocate at claim, not enqueue. Persisted counters survive client and server restarts."""
     if session.get_bind().dialect.name == 'postgresql':
@@ -96,19 +119,9 @@ def assign(session, scope, now):
     if first is None:
         return None
     ready = []
-    # A device-wide verification or ambiguous rate response pauses every lane on this device.
-    recent = session.execute(select(RpaTask.platform_shop_id, RpaTask.shadow_result['error'].as_string()).where(
-        *base, RpaTask.state == 'done', RpaTask.finished_at > now - PAUSE))
-    paused = set()
-    for shop, code in recent:
-        if code == 'JC_COOLDOWN':
-            return None
-        if code in SHOP_ERRORS:
-            paused.add(shop)
-    for local, shop in scope.shops:
-        if shop in paused or session.scalar(select(RpaTask.id).where(
-                RpaTask.platform_shop_id == shop, RpaTask.state.in_(
-                    ['running', 'pending', 'pending_v2', 'pending_v3', 'pending_wh'])).limit(1)):
+    slots = availability(session, scope, now)
+    for (local, shop), slot in zip(scope.shops, slots):
+        if slot['state'] != 'ready':
             continue
         # Last use ranks free shops. Only a real cooldown or occupied shop blocks a read.
         last = session.scalar(select(RpaTask.finished_at).where(RpaTask.platform_shop_id == shop,

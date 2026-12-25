@@ -750,3 +750,68 @@ def test_postgres_busy_receipt_and_queue_beyond_30(sourcing_database_url):
             assert _confirmed_retry(SimpleNamespace(session=s),scope,active,body,query,2000)=='no_result'
     finally:
         engine.dispose()
+
+
+POOL = '/api/v1/sourcing/jiancent/pool'
+
+
+def test_pool_readonly_four_shops_and_scoped_reader(site):
+    from test_ledger_options import access
+    from sqlalchemy import event
+
+    c, url, a, w, b, sessions = configure(site, both=True)
+    use_authorized(c)
+    cfg = c.app.state.settings
+    data = json.loads(cfg.jiancent_pilot)
+    data['shops'] += [dict(local='third', platform='300003'), dict(local='fourth', platform='400004')]
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(data))
+    assert c.get(POOL).status_code == 401
+    for perms in (['collection.read'], ['candidate.source']):
+        assert c.get(POOL, headers=access(c, a, [site[6]], perms)).status_code == 403
+    bot = access(c, a, [site[6]], ['candidate.source', 'collection.read'])
+    sql = []
+
+    def observe_sql(_, __, statement, *args):
+        sql.append(statement.strip().upper())
+
+    bind = sessions.kw['bind']
+    event.listen(bind, 'before_cursor_execute', observe_sql)
+    try:
+        for _ in range(2):
+            r = c.get(POOL, headers=bot)
+            assert r.status_code == 200 and r.headers['cache-control'] == 'no-store'
+            result = r.json()
+            assert result == dict(asOf=result['asOf'], shopCount=4, readyCount=4,
+                                  shops=[dict(slot=i, state='ready', cooldownUntil=None) for i in range(1, 5)])
+    finally:
+        event.remove(bind, 'before_cursor_execute', observe_sql)
+    assert len(sql) == 4
+    assert all(q.startswith('SELECT') and 'FOR UPDATE' not in q and 'ADVISORY' not in q for q in sql)
+    with sessions.begin() as s:
+        assert s.query(Task).count() == s.query(RpaTask).count() == 0
+    for val in ('', '{', json.dumps(dict(data, shops=data['shops']*2))):
+        c.app.state.settings = replace(cfg, jiancent_pilot=val)
+        assert c.get(POOL, headers=bot).status_code == 503
+
+
+@pytest.mark.parametrize('failure,ready', [('JC_IDENTITY', 1), ('JC_COOLDOWN', 0), ('JC_BUSY', 2)])
+def test_pool_agrees_with_allocator_and_cooldown_expiry(site, failure, ready):
+    c, url, a, w, b, sessions = configure(site, both=True)
+    use_authorized(c)
+    assert c.post(url, headers=a, json=b).status_code == 202
+    assert c.get(POOL, headers=a).json()['readyCount'] == 2
+    running = claim(c, w)
+    live = c.get(POOL, headers=a).json()
+    assert live['readyCount'] == 1 and live['shops'][0]['state'] == 'busy'
+    assert send(c, w, running, dict(status='failed', error_code=failure, error_message='')).status_code == 200
+    snap = c.get(POOL, headers=a).json()
+    assert snap['readyCount'] == ready
+    assert sum(s['state'] == 'cooldown' and s['cooldownUntil'] > snap['asOf'] for s in snap['shops']) == 2-ready
+    cid, = more_captures(c, a, sessions, site[5], site[6], 1)
+    assert c.post(url.replace(site[5], cid), headers=a, json=dict(b, requestId=str(uuid4()))).status_code == 202
+    response = c.post(DIRECT+'/claim', headers=w)
+    assert response.status_code == (200 if ready else 204)
+    if ready:
+        assert response.json()['local_shops'][0]['platform_shop_id'] == '200000'
+    elapsed(sessions)
+    assert c.get(POOL, headers=a).json()['readyCount'] == (1 if ready else 2)
