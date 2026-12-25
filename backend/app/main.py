@@ -80,6 +80,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise RuntimeError('Worker 选品连接未配置')
             if not 1 <= settings.shop_interval_seconds <= 3600:
                 raise RuntimeError('店铺请求间隔配置无效')
+        # The temporary cutover replica serves the same routes without owning scheduled work.
+        if os.getenv('OPS_HTTP_ONLY') == '1':
+            try:
+                yield
+            finally:
+                app.state.database.engine.dispose()
+            return
+        if settings.selection_enabled:
             dispatcher = asyncio.create_task(run_forever(app), name='operations-selection-dispatcher')
             if settings.local_schedule_enabled:
                 local_schedule = asyncio.create_task(run_selection_schedules(app), name='operations-selection-scheduler')
