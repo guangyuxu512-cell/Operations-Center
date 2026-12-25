@@ -49,3 +49,18 @@ AI 控制普通请求的提交间隔。运营中心收到上一件回执后，�
 ## 验收和回退
 
 运行 `python -m pytest backend/tests/test_jiancent.py backend/tests/test_jiancent_migration.py backend/tests/test_rpa_direct_queue.py`。部署时先升级接收端，再升级工作站，最后按需开放单店。回退时先停新试算请求，确认试算无在途和待交回执后关闭两端试算配置。保留已登记任务和结果，旧版回退不降库。有试算数据时迁移拒绝删除结果列。无需变更原 1688 流程。
+
+### MUSE 只读查看智能店长店铺池
+
+用原找货源令牌请求 GET /operations/api/v1/sourcing/jiancent/pool，需要 candidate.source 和 collection.read。无需商品编号和请求体，不派单，不占用店铺，不写账本。
+
+示例为两家店，其中一家在忙。
+
+~~~json
+{"asOf":1800000000,"shopCount":2,"readyCount":1,"shops":[{"slot":1,"state":"ready","cooldownUntil":null},{"slot":2,"state":"busy","cooldownUntil":null}]}
+~~~
+
+- shopCount 为当前配置的店数。readyCount 为此刻运营中心可分配**新图搜**的店数。只供观察，不用它卡住提交，也不需要 AI 手工分配店铺。
+- slot 是本次清单内的顺序号，不能作为抖店编号、商品编号或派单参数。ready 表示排队规则允许，busy 表示店铺有其他任务，cooldown 表示暂时冷却。asOf 和 cooldownUntil 使用 Unix 秒。
+- 不会探测平台登录或服务授权。具体能否搜索以实际请求回执为准。已返回的图搜要在原店查价和运费。
+- 401 表示未认证，403 表示权限不足，503 表示池未启用或配置异常。遇到异常保留原任务编号，先查已有回执。

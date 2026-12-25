@@ -36,7 +36,7 @@ def match_read(row: SourceMatch, supplier_sku_image_url=None):
 
 
 def workspace(svc: SelectionService, principal: Principal, candidate_id: str):
-    candidate = svc.candidate(principal, candidate_id, shared=True)
+    candidate = svc.candidate(principal, candidate_id, snapshot=True)
     offers = svc.session.scalars(select(SourceOffer).where(SourceOffer.candidate_id == candidate.id)
                                  .order_by(SourceOffer.created_at, SourceOffer.id)).all()
     matches = svc.session.scalars(select(SourceMatch).where(SourceMatch.candidate_id == candidate.id)

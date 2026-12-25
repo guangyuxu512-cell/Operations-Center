@@ -11,9 +11,10 @@ from uuid import UUID
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
-from sqlalchemy import select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy import select, text
+from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.orm import Session
+from starlette.concurrency import run_in_threadpool
 
 from app.selection.models import SelectionDispatch
 
@@ -101,6 +102,24 @@ def _session(request: Request):
         yield session
 
 
+async def worker_transaction(session: Session, operation, *args, **kwargs):
+    """Run the whole synchronous transaction off the event loop, including commit."""
+    def write():
+        try:
+            with session.begin():
+                if session.get_bind().dialect.name == 'postgresql':
+                    # Bound a contended lock below the workstation's 15s HTTP deadline.
+                    session.execute(text("SET LOCAL lock_timeout = '5s'"))
+                return operation(session, *args, **kwargs)
+        except OperationalError as exc:
+            if getattr(exc.orig, 'sqlstate', None) in ('55P03', '40P01'):
+                # 409 would discard the workstation's durable receipt. 503 retains it.
+                raise HTTPException(503, '任务记录忙，请稍后重试原请求') from None
+            raise
+
+    return await run_in_threadpool(write)
+
+
 def apply_selection_result(session: Session, task_id: UUID, device_id: UUID, context: dict,
                            terminal: Terminal, digest: str) -> None:
     """Apply a verified receipt; the caller owns the encompassing transaction."""
@@ -172,10 +191,8 @@ async def receive_selection_result(task_id: UUID, request: Request, response: Re
     context = await _context(request, task_id, authorization, device_id)
     digest = sha256(body).hexdigest()
     try:
-        apply_selection_result(session, task_id, device_id, context, terminal, digest)
-        session.commit()
+        await worker_transaction(session, apply_selection_result, task_id, device_id, context, terminal, digest)
     except IntegrityError:
-        session.rollback()
         raise HTTPException(409, '选品任务已关联其他回执') from None
     response.headers['Cache-Control'] = 'no-store'
     return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}

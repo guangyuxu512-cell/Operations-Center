@@ -113,7 +113,7 @@ def _promotion(svc, candidate, context):
 
 def read(svc, principal, candidate_id):
     _require_read(principal)
-    candidate = svc.candidate(principal, candidate_id, shared=True)
+    candidate = svc.candidate(principal, candidate_id, snapshot=True)
     context = _context(svc.session, candidate)
     promo = _promotion(svc, candidate, context)
     skus = []

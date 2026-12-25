@@ -45,13 +45,13 @@ def _id(*parts):
     return str(uuid5(NAMESPACE_URL, json.dumps(['jc-v1', *parts], separators=(',', ':'))))
 
 
-def _locked(svc, principal, candidate_id, request):
+def _candidate(svc, principal, candidate_id, request, *, write=False):
     scope = pilot(request.app.state.settings)
     if not scope:
         raise DomainError(404, '智能店长查询未启用')
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
-    c = svc.candidate(principal, str(candidate_id), lock=True)
+    c = svc.candidate(principal, str(candidate_id), lock=write, snapshot=not write)
     if scope.items is not None and c.id not in scope.items:
         raise DomainError(403, '商品不在本次小批中')
     return c, scope
@@ -197,7 +197,7 @@ def _confirmed_retry(svc, scope, active, body, query, now):
 
 @router.post('', status_code=202)
 def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Request, svc: Service, principal: Actor):
-    c, scope = _locked(svc, principal, candidate_id, request)
+    c, scope = _candidate(svc, principal, candidate_id, request, write=True)
     session = svc.session
     ref = _id(scope.batch, c.id, 'read', str(body.requestId))
     if isinstance(body, PictureSearch) and not body.imageUrl:
@@ -257,14 +257,14 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
 
 @router.get('/{task_id}')
 def read(candidate_id: UUID, task_id: UUID, request: Request, svc: Service, principal: Actor):
-    c, scope = _locked(svc, principal, candidate_id, request)
+    c, scope = _candidate(svc, principal, candidate_id, request)
     return _view(svc.session, _task(svc.session, task_id, scope, c))
 
 
 @router.post('/{task_id}/decision', status_code=202)
 def decide(candidate_id: UUID, task_id: UUID, body: Decision, request: Request, svc: Service, principal: Actor):
     # An old client may have lost its ACK. It cannot start another read or replay a decision.
-    c, scope = _locked(svc, principal, candidate_id, request)
+    c, scope = _candidate(svc, principal, candidate_id, request)
     row = _task(svc.session, task_id, scope, c)
     if (row.shadow_result or {}).get('decision') != body.model_dump(mode='json'):
         raise DomainError(409, '仅可回读历史判定。请由 AI 选择图搜或报价，业务结果走原匹配通道')

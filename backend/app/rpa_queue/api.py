@@ -18,7 +18,7 @@ from app.rpa_queue import recheck
 from app.sourcing import jiancent
 from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
-from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result
+from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result, worker_transaction
 from app.store_products.worker_delivery import apply_store_result
 from app.marketing.delivery import apply_marketing_result
 from app.warehouse.delivery import apply_warehouse_result
@@ -120,13 +120,12 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version in ('2', '3')
     single = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '3'
     warehouse = capability == 'douyin.merchant_products' and capability_version == '2'
-    task = claim_task(session, str(device_id), digest,
+    task = await worker_transaction(session, claim_task, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
                       allow_gift=gift, allow_single=single, allow_warehouse=warehouse,
                       workstation=executor == 'workstation',
                       jiancent_shop=jiancent.claim_scope(request.app.state.settings, str(device_id), jiancent_shop,
                                                         request.headers.get('X-Jiancent-Results')))
-    session.commit()
     response.headers['Cache-Control'] = 'no-store'
     if gift or warehouse:
         response.headers['X-Operations-Capability-Version'] = capability_version
@@ -140,8 +139,7 @@ async def renew(task_id: UUID, response: Response, session: Annotated[Session, D
                 attempt: str | None = Header(default=None, alias='X-Operations-Attempt')):
     device_id, _, digest = _identity(authorization, device)
     try:
-        until = renew_task(session, str(task_id), str(device_id), digest, _attempt(attempt))
-        session.commit()
+        until = await worker_transaction(session, renew_task, str(task_id), str(device_id), digest, _attempt(attempt))
     except QueueConflict:
         raise HTTPException(409, '任务已失效') from None
     response.headers['Cache-Control'] = 'no-store'
@@ -167,81 +165,83 @@ async def receive(task_id: UUID, request: Request, response: Response,
         raise HTTPException(422, '结果格式无效') from None
     digest = hashlib.sha256(body).hexdigest()
     try:
-        attempt_number = _attempt(attempt)
-        # Serialize duplicate receipts, even when the task has since been
-        # reassigned or a newer attempt is already running.
-        task = session.scalar(select(RpaTask).where(RpaTask.id == str(task_id)).with_for_update())
-        receipt = session.get(RpaRetryReceipt, (str(task_id), attempt_number))
-        if receipt is not None:
-            if (receipt.device_id != str(device_id)
-                    or not hmac.compare_digest(receipt.credential_hash, credential_hash)
-                    or not hmac.compare_digest(receipt.payload_sha256, digest)):
-                raise HTTPException(409, '结果与已有回执不一致')
-        else:
-            task = current(session, str(task_id), str(device_id), credential_hash, attempt_number,
-                           allow_done=True, allow_expired=True)
-        if receipt is not None:
-            pass
-        elif task.payload_sha256 is not None:
-            if task.payload_sha256 != digest:
-                raise HTTPException(409, '结果与已有回执不一致')
-        elif task.kind == 'jiancent':
-            jiancent.accept(session, task, terminal)
-            task.state, task.payload_sha256 = 'done', digest
-            task.finished_at = task.updated_at = int(time.time())
-            if task.request.get('protocol') == 'pool-v1':
-                from app.sourcing.jiancent_route import received
-                received(session, task, terminal, request.app.state.settings)
-        elif task.pace_scope == recheck.RECHECK:
-            now = int(time.time())
-            session.add(RpaRetryReceipt(task_id=task.id, attempt=attempt_number, device_id=task.device_id,
-                credential_hash=credential_hash, payload_sha256=digest, created_at=now))
-            recheck.accept(session, task, terminal, now)
-        elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
-              and task.kind != 'warehouse'
-              and not (task.kind == 'marketing'
-                       and task.request.get('operation') in ('add', 'create', 'remove'))):
-            # No platform request has occurred. Keep the same dispatch and
-            # shop; remember this receipt before safely making it claimable.
-            now = int(time.time())
-            delay = min(300, 15 * (2 ** min(attempt_number - 1, 5)))
-            session.add(RpaRetryReceipt(task_id=str(task_id), attempt=attempt_number,
-                device_id=str(device_id), credential_hash=credential_hash,
-                payload_sha256=digest, created_at=now))
-            task.state = pending_state(task.kind, task.request)
-            task.credential_hash, task.lease_until, task.updated_at = None, now + delay, now
-        else:
-            context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
-                       'product_id': task.request.get('product_id'),
-                       'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
-            if task.kind == 'selection':
-                apply_selection_result(session, task_id, device_id, context, terminal, digest)
-            elif task.kind == 'store':
-                apply_store_result(session, task_id, device_id, context, terminal, digest)
-            elif task.kind in ('marketing', 'warehouse'):
-                # A late original receipt and its verification take the same
-                # locks in the same order. Never reopen a settled run.
-                previous = (session.get(RpaTask, recheck.recheck_id(task), with_for_update=True)
-                            if task.state == 'done' else None)
-                run = recheck.locked_run(session, task)
-                if not (task.state == 'done' and run and run.state == 'resolved'):
-                    started = run.updated_at if run else None
-                    apply = apply_marketing_result if task.kind == 'marketing' else apply_warehouse_result
-                    apply(session, device_id, context, terminal)
-                    if run and run.state == 'unknown':
-                        recheck.schedule(session, task, run, started, int(time.time()),
-                                         terminal=terminal, previous=previous)
-                    elif previous and previous.state == 'done':
-                        previous.lease_until = None
-            else:
-                raise HTTPException(409, '任务类型无效')
-            task.state, task.payload_sha256 = 'done', digest
-            task.finished_at = task.updated_at = int(time.time())
-        session.commit()
+        await worker_transaction(session, _save_receipt, task_id, device_id, credential_hash,
+                                 _attempt(attempt), terminal, digest, request.app.state.settings)
     except QueueConflict:
         raise HTTPException(409, '任务已失效') from None
     except IntegrityError:
-        session.rollback()
         raise HTTPException(409, '任务回执冲突') from None
     response.headers['Cache-Control'] = 'no-store'
     return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}
+
+
+def _save_receipt(session, task_id, device_id, credential_hash, attempt_number, terminal, digest, settings):
+    # Serialize duplicate receipts, even when the task has since been
+    # reassigned or a newer attempt is already running.
+    task = session.scalar(select(RpaTask).where(RpaTask.id == str(task_id)).with_for_update())
+    receipt = session.get(RpaRetryReceipt, (str(task_id), attempt_number))
+    if receipt is not None:
+        if (receipt.device_id != str(device_id)
+                or not hmac.compare_digest(receipt.credential_hash, credential_hash)
+                or not hmac.compare_digest(receipt.payload_sha256, digest)):
+            raise HTTPException(409, '结果与已有回执不一致')
+    else:
+        task = current(session, str(task_id), str(device_id), credential_hash, attempt_number,
+                       allow_done=True, allow_expired=True)
+    if receipt is not None:
+        pass
+    elif task.payload_sha256 is not None:
+        if task.payload_sha256 != digest:
+            raise HTTPException(409, '结果与已有回执不一致')
+    elif task.kind == 'jiancent':
+        jiancent.accept(session, task, terminal)
+        task.state, task.payload_sha256 = 'done', digest
+        task.finished_at = task.updated_at = int(time.time())
+        if task.request.get('protocol') == 'pool-v1':
+            from app.sourcing.jiancent_route import received
+            received(session, task, terminal, settings)
+    elif task.pace_scope == recheck.RECHECK:
+        now = int(time.time())
+        session.add(RpaRetryReceipt(task_id=task.id, attempt=attempt_number, device_id=task.device_id,
+            credential_hash=credential_hash, payload_sha256=digest, created_at=now))
+        recheck.accept(session, task, terminal, now)
+    elif (terminal.status == 'failed' and terminal.error_code == 'SIGNER_UNAVAILABLE'
+          and task.kind != 'warehouse'
+          and not (task.kind == 'marketing'
+                   and task.request.get('operation') in ('add', 'create', 'remove'))):
+        # No platform request has occurred. Keep the same dispatch and
+        # shop; remember this receipt before safely making it claimable.
+        now = int(time.time())
+        delay = min(300, 15 * (2 ** min(attempt_number - 1, 5)))
+        session.add(RpaRetryReceipt(task_id=str(task_id), attempt=attempt_number,
+            device_id=str(device_id), credential_hash=credential_hash,
+            payload_sha256=digest, created_at=now))
+        task.state = pending_state(task.kind, task.request)
+        task.credential_hash, task.lease_until, task.updated_at = None, now + delay, now
+    else:
+        context = {'correlation_id': task.dispatch_id, 'operation': task.request.get('operation'),
+                   'product_id': task.request.get('product_id'),
+                   'local_shop_id': task.local_shop_id, 'platform_shop_id': task.platform_shop_id}
+        if task.kind == 'selection':
+            apply_selection_result(session, task_id, device_id, context, terminal, digest)
+        elif task.kind == 'store':
+            apply_store_result(session, task_id, device_id, context, terminal, digest)
+        elif task.kind in ('marketing', 'warehouse'):
+            # A late original receipt and its verification take the same
+            # locks in the same order. Never reopen a settled run.
+            previous = (session.get(RpaTask, recheck.recheck_id(task), with_for_update=True)
+                        if task.state == 'done' else None)
+            run = recheck.locked_run(session, task)
+            if not (task.state == 'done' and run and run.state == 'resolved'):
+                started = run.updated_at if run else None
+                apply = apply_marketing_result if task.kind == 'marketing' else apply_warehouse_result
+                apply(session, device_id, context, terminal)
+                if run and run.state == 'unknown':
+                    recheck.schedule(session, task, run, started, int(time.time()),
+                                     terminal=terminal, previous=previous)
+                elif previous and previous.state == 'done':
+                    previous.lease_until = None
+        else:
+            raise HTTPException(409, '任务类型无效')
+        task.state, task.payload_sha256 = 'done', digest
+        task.finished_at = task.updated_at = int(time.time())

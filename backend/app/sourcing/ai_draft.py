@@ -217,7 +217,7 @@ def _choice_shipping(detail, choice):
 
 
 def read(svc, principal, candidate_id):
-    candidate = svc.candidate(principal, candidate_id, shared=True)
+    candidate = svc.candidate(principal, candidate_id, snapshot=True)
     # This read is also used immediately after a write commits.  Another
     # request may have changed the selected matches in the meantime, so the
     # session's identity map must not reuse pre-commit objects.
