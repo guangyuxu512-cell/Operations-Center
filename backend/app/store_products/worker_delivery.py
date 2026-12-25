@@ -8,7 +8,7 @@ from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.selection.worker_delivery import Terminal, _context, _reject_sensitive_keys, _session
+from app.selection.worker_delivery import Terminal, _context, _reject_sensitive_keys, _session, worker_transaction
 from app.store_products.models import StoreDispatch, StoreSync
 from app.store_products.schemas import MerchantResult
 from app.store_products.service import SKILL_ID, accept_page, fail_dispatch
@@ -74,7 +74,6 @@ async def receive_store_products(task_id: UUID, request: Request, response: Resp
         raise HTTPException(422, '商品结果格式无效') from None
     context = await _context(request, task_id, authorization, device_id, skill_id=SKILL_ID, operations=('list',))
     digest = sha256(body).hexdigest()
-    apply_store_result(session, task_id, device_id, context, terminal, digest)
-    session.commit()
+    await worker_transaction(session, apply_store_result, task_id, device_id, context, terminal, digest)
     response.headers['Cache-Control'] = 'no-store'
     return {'task_id': str(task_id), 'accepted': True, 'payload_sha256': digest}

@@ -815,3 +815,98 @@ def test_pool_agrees_with_allocator_and_cooldown_expiry(site, failure, ready):
         assert response.json()['local_shops'][0]['platform_shop_id'] == '200000'
     elapsed(sessions)
     assert c.get(POOL, headers=a).json()['readyCount'] == (1 if ready else 2)
+
+
+def test_postgres_snapshot_pages_and_retry_same_receipt(tmp_path, sourcing_database_url, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    import secrets
+    import httpx
+    from fastapi.testclient import TestClient
+    from sqlalchemy import text
+    from app.config import Settings
+    from app.main import create_app
+    from app.security.scoped_tokens import MASTER
+    from app.selection.models import Candidate, Group, NativeCollectionJob
+    from app.selection.service import SelectionService
+    from app.sourcing import ai_draft, jiancent_route, product_pricing, service
+    from test_ledger_options import access
+
+    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+                        admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40))
+    app = create_app(settings)
+    device, cid = str(uuid4()), str(uuid4())
+    app.state.center_transport = httpx.MockTransport(lambda _: httpx.Response(
+        200, headers={'cache-control':'no-store'}, json={'device_id':device, 'device_enabled':True}))
+    with TestClient(app) as c:
+        app.state.settings = replace(settings, native_workstation_operations_enabled=True,
+                                     direct_rpa_enabled=True, center_origin='https://center.test')
+        admin = {'Authorization':'Bearer '+settings.admin_token}
+        worker = {'X-Device-ID':device, 'Authorization':'Bearer '+secrets.token_urlsafe(40),
+                  'X-Executor-Kind':'workstation', 'X-Workstation-Instance':str(uuid4()),
+                  'X-Workstation-Generation':'1'}
+        sessions = app.state.database.sessions
+        with sessions.begin() as s:
+            group = s.scalar(select(Group.id))
+            s.add(Candidate(id=cid, platform='douyin', product_id='123456789', category_path=[],
+                            group_id=group, selected_at=1, updated_at=1))
+            s.flush()
+            sub = str(uuid4())
+            s.add(NativeCollectionJob(id=sub, candidate_id=cid, task_id=uuid4().hex,
+                state='completed', item_status='saved', created_at=1, updated_at=1))
+            s.flush()
+            s.add(CapturedProduct(candidate_id=cid, submission_id=sub, payload_sha256='a'*64,
+                  captured_at=1, payload={'productId':'123456789','title':'测试','mainImages':[IMAGE],
+                  'skus':[{'skuId':'white','specs':[{'value':'白色'}]}]}))
+        prefix = f'/api/v1/candidates/{cid}/sourcing/jiancent'
+        c, url, a, w, body, _ = configure((c, prefix, admin, worker, dict(operation='search',
+            skuId='white', requestId=str(uuid4())), cid, group))
+        use_authorized(c)
+        bot = access(c, a, [group], ['candidate.source', 'collection.read'])
+        ledger = c.post(url, headers=bot, json=body).json()['ledgerTaskId']
+        first = claim(c, w)
+        assert send(c, w, first, dict(status='success', result=FOUND)).status_code == 200
+        data = dict(operation='preview', requestId=str(uuid4()), searchId=first['task_id'],
+                    offerId=OFFER, skuId=SKU, ledgerTaskId=ledger)
+        rid = c.post(url, headers=bot, json=data).json()['taskId']
+        job = claim(c, w)
+        assert job['task_id'] == rid
+        for page in (service.workspace, ai_draft.read, product_pricing.read):
+            with sessions() as reader, sessions.begin() as writer:
+                page(SelectionService(reader), MASTER, cid)
+                assert reader.scalar(text('SHOW transaction_read_only')) == 'on'
+                assert writer.get(Candidate, cid, with_for_update={'nowait':True})
+        receipt = dict(status='success', result=QUOTE)
+        waiting = Event()
+        original = jiancent_route.received
+
+        def signal(*args):
+            waiting.set()
+            return original(*args)
+
+        monkeypatch.setattr(jiancent_route, 'received', signal)
+        with ThreadPoolExecutor(max_workers=2) as pool, sessions.begin() as busy:
+            busy.get(Candidate, cid, with_for_update=True)
+            pending = pool.submit(send, c, w, job, receipt)
+            assert waiting.wait(3)
+            assert pool.submit(c.get, '/health').result(timeout=3).status_code == 200
+            assert not pending.done()
+            assert pending.result(timeout=8).status_code == 503
+            assert busy.get(RpaTask, rid).state == 'running'
+        with sessions() as reader:
+            request = type('Request', (), {'app':app})()
+            read = lambda: jiancent_route.read(cid, rid, request, SelectionService(reader), MASTER)
+            assert read()['state'] == 'running'
+            assert send(c, w, job, receipt).status_code == 200
+            assert read()['state'] == 'running'
+        assert send(c, w, job, receipt).status_code == 200
+        assert c.get(url+'/'+rid, headers=bot).json()['receipt'] == QUOTE
+        assert c.post(url, headers=bot, json=data).json()['taskId'] == rid
+        with sessions.begin() as s:
+            assert s.get(RpaTask, rid).attempt == 1 and s.query(RpaTask).count() == 2
+            assert s.query(Task).count() == 1 and s.get(Task, ledger).detail['openReads'] == {}
+            other = str(uuid4())
+            s.add(Group(id=other, name='其他', name_key='其他', purpose='custom', created_at=1))
+            s.flush()
+            s.get(Candidate, cid).group_id = other
+        assert c.get(url+'/'+rid, headers=bot).status_code == 404

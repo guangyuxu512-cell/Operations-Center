@@ -198,12 +198,16 @@ class SelectionService:
             raise DomainError(404, "分组不存在")
         return row
 
-    def candidate(self, principal: Principal, candidate_id: str, *, lock: bool = False, shared: bool = False) -> Candidate:
+    def candidate(self, principal: Principal, candidate_id: str, *, lock: bool = False, snapshot: bool = False) -> Candidate:
         statement = select(Candidate).where(Candidate.id == candidate_id)
         if lock:
             statement = statement.with_for_update().execution_options(populate_existing=True)
-        elif shared:
-            statement = statement.with_for_update(read=True).execution_options(populate_existing=True)
+        elif snapshot:
+            # A page can read several tables. Keep one consistent view without blocking
+            # receipts. Never change the isolation of a caller's existing transaction.
+            if not self.session.in_transaction() and self.session.get_bind().dialect.name == 'postgresql':
+                self.session.execute(text('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY'))
+            statement = statement.execution_options(populate_existing=True)
         row = self.session.scalar(statement)
         if row is None or not accessible(principal, row.group_id):
             raise DomainError(404, "候选商品不存在")
