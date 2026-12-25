@@ -1,5 +1,5 @@
 """Persist only non-sensitive dispatch metadata and fenced receipts."""
-from sqlalchemy import CheckConstraint, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
+from sqlalchemy import BigInteger, CheckConstraint, ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.selection.models import Base
@@ -44,6 +44,18 @@ class RpaTask(Base):
     created_at: Mapped[int] = mapped_column(Integer, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
     finished_at: Mapped[int | None] = mapped_column(Integer)
+
+
+class JiancentPoolSnapshot(Base):
+    """Latest verified shop pairs only. No credentials, task data, names or history."""
+    __tablename__ = 'ops_jiancent_pool'
+    device_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    batch_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    instance_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    shops: Mapped[list] = mapped_column(JSON, nullable=False)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 
 class RpaRetryReceipt(Base):

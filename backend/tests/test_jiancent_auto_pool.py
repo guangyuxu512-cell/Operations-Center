@@ -1,0 +1,168 @@
+"""Synthetic device inventory only. No platform or real store connections."""
+import importlib
+import json
+import secrets
+import time
+from dataclasses import replace
+from uuid import uuid4
+
+import httpx
+import pytest
+from alembic.migration import MigrationContext
+from alembic.operations import Operations
+from sqlalchemy import create_engine, inspect
+
+from app.rpa_queue.models import JiancentPoolSnapshot, RpaTask
+from app.task_ledger import Task
+from test_jiancent import DIRECT, OFFER, QUOTE, SHOP, SKU, send, site
+from test_jiancent_pilot import EMPTY, FOUND, POOL, claim, configure, more_captures, use_authorized
+from test_sourcing_postgres import sourcing_database_url
+
+
+REPORT = DIRECT + '/jiancent/pool'
+SHOPS = [dict(local='local', platform=SHOP)] + [dict(local=f'shop-{i}', platform=f'{i}00000') for i in range(2, 6)]
+
+
+def setup(site):
+    c, url, admin, w, body, sessions = configure(site)
+    use_authorized(c)
+    c.app.state.settings = replace(c.app.state.settings, center_token=secrets.token_urlsafe(40))
+    device = w['X-Device-ID']
+
+    def center(r):
+        if r.url.path == '/api/v1/workstations/identity':
+            return httpx.Response(200, headers={'cache-control': 'no-store'},
+                json={'device_id': device, 'device_enabled': True})
+        assert r.url.path == f'/api/v1/devices/{device}/local-shops'
+        assert r.url.params['executor_kind'] == 'workstation'
+        return httpx.Response(200, json=dict(available=True, shops=[dict(platform='douyin',
+            local_shop_id=s['local'], platform_shop_id=s['platform']) for s in SHOPS]))
+
+    c.app.state.center_transport = httpx.MockTransport(center)
+    return c, url, admin, {**w, 'X-Jiancent-Mode': 'direct-v1'}, body, sessions
+
+
+def report(c, w, sequence, shops):
+    return c.post(REPORT, headers=w, json=dict(sequence=sequence, shops=shops))
+
+
+def live(w, seq):
+    return {**w, 'X-Jiancent-Shadow-Shop':'pool-v2', 'X-Jiancent-Pool-Sequence':str(seq)}
+
+
+def test_verified_only_empty_expired_restart_and_wrong_device(site):
+    c, url, a, w, body, sessions = setup(site)
+    assert c.get(POOL, headers=a).json()['shopCount'] == 1  # original client
+    assert report(c, {}, 1, []).status_code == 401
+    assert report(c, {**w, 'X-Device-ID':str(uuid4())}, 1, []).status_code == 403
+    assert report(c, w, 1, [SHOPS[0]]*2).status_code == 422
+    assert report(c, w, 1, [dict(SHOPS[0], extra='no')]).status_code == 422
+    data = report(c, w, 1, SHOPS + [dict(local='unbound',platform='555555')]).json()
+    assert data == dict(sequence=1,shopCount=5)
+    assert c.get(POOL, headers=a).json()['readyCount'] == 5
+    assert report(c, w, 2, []).json()['shopCount'] == 0
+    assert report(c, w, 1, SHOPS).status_code == 409
+    assert report(c, {**w, 'X-Workstation-Instance':str(uuid4())}, 3, SHOPS).status_code == 409
+    assert c.get(POOL, headers=a).json()['readyCount'] == 0
+    assert c.post(url, headers=a, json=body).status_code == 503
+    with sessions.begin() as s:
+        assert s.query(RpaTask).count() == s.query(Task).count() == 0
+    new = {**w, 'X-Workstation-Instance':str(uuid4()), 'X-Workstation-Generation':'2'}
+    assert report(c, new, 1, SHOPS[1:]).json()['shopCount'] == 4
+    assert report(c, w, 3, SHOPS).status_code == 409
+    assert c.post(url,headers=a,json=body).status_code == 202
+    assert c.post(DIRECT+'/claim',headers=w).status_code == 204
+    assert c.post(DIRECT+'/claim',headers=live(w,1)).status_code == 204
+    with sessions.begin() as s:
+        s.get(JiancentPoolSnapshot,w['X-Device-ID']).updated_at = int(time.time()) - 91
+    assert c.get(POOL,headers=a).json()['shopCount'] == 0
+    assert c.post(DIRECT+'/claim',headers=live(new,1)).status_code == 204
+    assert report(c, new, 2, [SHOPS[4]]).json()['shopCount'] == 1
+    assert c.post(DIRECT+'/claim',headers=live(new,1)).status_code == 204
+    assert claim(c,live(new,2))['local_shops'][0]['platform_shop_id'] == SHOPS[4]['platform']
+
+
+def test_new_shop_quote_and_logout_do_not_discard_or_duplicate_receipts(site):
+    c, url, a, w, body, sessions = setup(site)
+    cfg = c.app.state.settings
+    pool = json.loads(cfg.jiancent_pilot)
+    del pool['shops']
+    c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(pool))
+    assert report(c,w,1,[SHOPS[4]]).json()['shopCount'] == 1
+    first = c.post(url,headers=a,json=body).json()
+    job = claim(c,live(w,1))
+    assert job['local_shops'][0]['platform_shop_id'] == SHOPS[4]['platform']
+    assert report(c,w,2,[]).status_code == 200
+    assert send(c,w,job,dict(status='success',result=FOUND)).status_code == 200
+    assert c.post(url,headers=a,json=body).json()['taskId'] == job['task_id']
+    preview = dict(operation='preview',requestId=str(uuid4()),searchId=job['task_id'],
+                   offerId=OFFER,skuId=SKU,ledgerTaskId=first['ledgerTaskId'])
+    assert report(c,w,3,SHOPS[:4]).status_code == 200
+    assert c.post(url,headers=a,json=preview).status_code == 409
+    assert report(c,w,4,SHOPS).status_code == 200
+    assert c.post(url,headers=a,json=preview).status_code == 202
+    quote = claim(c,live(w,4))
+    assert job['local_shops'] == quote['local_shops']
+    for _ in range(2):
+        assert send(c,w,quote,dict(status='success',result=QUOTE)).status_code == 200
+    view = c.get(url+'/'+quote['task_id'],headers=a).json()
+    assert view['receipt'] == QUOTE and view['ledgerTaskId'] == first['ledgerTaskId']
+    with sessions.begin() as s:
+        assert s.query(Task).filter_by(kind='sourcing').count() == 1
+        assert s.query(RpaTask).filter_by(kind='jiancent',state='done').count() == 2
+
+
+def test_queued_quote_after_logout_never_switches_shops_and_is_retryable(site):
+    c, url, a, w, body, sessions = setup(site)
+    assert report(c,w,1,[SHOPS[4]]).status_code == 200
+    first = c.post(url,headers=a,json=body).json()
+    job = claim(c,live(w,1))
+    assert send(c,w,job,dict(status='success',result=FOUND)).status_code == 200
+    preview = dict(operation='preview',requestId=str(uuid4()),searchId=job['task_id'],
+                   offerId=OFFER,skuId=SKU,ledgerTaskId=first['ledgerTaskId'])
+    pending = c.post(url,headers=a,json=preview).json()
+    assert report(c,w,2,SHOPS[:4]).status_code == 200
+    assert c.post(DIRECT+'/claim',headers=live(w,2)).status_code == 204
+    with sessions.begin() as s:
+        old = s.get(RpaTask,pending['taskId'])
+        assert old.state == 'done' and old.attempt == 0 and old.shadow_result['review'] == 'POOL_CHANGED'
+    assert report(c,w,3,SHOPS).status_code == 200
+    assert c.get(POOL,headers=a).json()['readyCount'] == len(SHOPS)
+    again = c.post(url,headers=a,json=dict(preview,requestId=str(uuid4())))
+    assert again.status_code == 202 and again.json()['ledgerTaskId'] == first['ledgerTaskId']
+    assert claim(c,live(w,3))['local_shops'] == job['local_shops']
+
+
+def test_four_dynamic_shops_and_fifth_without_operator_configuration(site):
+    c, url, a, w, body, sessions = setup(site)
+    assert report(c,w,1,SHOPS[:4]).json()['shopCount'] == 4
+    ids = [site[5], *more_captures(c,a,sessions,site[5],site[6],4)]
+    for cid in ids:
+        assert c.post(url.replace(site[5],cid),headers=a,json=dict(body,requestId=str(uuid4()))).status_code == 202
+    work = [claim(c,live(w,1)) for _ in range(4)]
+    assert len({j['local_shops'][0]['platform_shop_id'] for j in work}) == 4
+    assert report(c,w,2,SHOPS).json()['shopCount'] == 5
+    work.append(claim(c,live(w,2)))
+    assert work[-1]['local_shops'][0]['platform_shop_id'] == SHOPS[4]['platform']
+    for job in work:
+        assert send(c,w,job,dict(status='success',result=EMPTY)).status_code == 200
+    with sessions.begin() as s:
+        assert s.query(Task).filter_by(kind='sourcing').count() == 5
+        assert s.query(RpaTask).filter_by(kind='jiancent',state='done',attempt=1).count() == 5
+
+
+def test_postgres_pool_migration_with_empty_and_live_state(sourcing_database_url):
+    engine = create_engine(sourcing_database_url)
+    module = importlib.import_module('migrations.versions.0054_jiancent_pool')
+    try:
+        with engine.begin() as conn, Operations.context(MigrationContext.configure(conn)):
+            module.downgrade()
+            assert 'ops_jiancent_pool' not in inspect(conn).get_table_names()
+            module.upgrade()
+            assert inspect(conn).get_pk_constraint('ops_jiancent_pool')['constrained_columns'] == ['device_id']
+            conn.execute(JiancentPoolSnapshot.__table__.insert().values(device_id=str(uuid4()), batch_id=str(uuid4()),
+                instance_id=str(uuid4()), generation=1, sequence=1, shops=[], updated_at=1))
+            with pytest.raises(RuntimeError, match='keep the live'):
+                module.downgrade()
+    finally:
+        engine.dispose()

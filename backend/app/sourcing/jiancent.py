@@ -134,11 +134,18 @@ def binding(settings):
     return None
 
 
-def claim_scope(settings, device, shop, results=None):
-    from app.sourcing.jiancent_pool import PROTOCOL, pilot
-    if shop == PROTOCOL:
+def claim_scope(settings, device, shop, results=None, workstation=None, sequence=None):
+    from app.sourcing.jiancent_pool import LIVE, PROTOCOL, pilot
+    if shop in (PROTOCOL, LIVE):
         scope = pilot(settings, background=True)
-        return replace(scope, full_page=results == 'page-v1') if scope and scope.device == device else None
+        if not scope or scope.device != device:
+            return None
+        if shop == LIVE:
+            if (not workstation or scope.items is not None or not sequence or
+                    not sequence.isascii() or not sequence.isdigit() or len(sequence) > 16):
+                return None
+            scope = replace(scope, snapshot=(str(workstation[0]), workstation[1], int(sequence)))
+        return replace(scope, full_page=results == 'page-v1')
     target = binding(settings)
     if target and target[0] == device and target[2] == shop:
         return target[1:]

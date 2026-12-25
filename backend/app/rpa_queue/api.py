@@ -9,13 +9,15 @@ from uuid import UUID
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
-from pydantic import ValidationError
+from pydantic import Field, ValidationError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.rpa_queue import recheck
-from app.sourcing import jiancent
+from app.sourcing import jiancent, jiancent_pool
+from app.selection.center_client import CenterClient, CenterError
+from app.selection.schemas import Input
 from app.rpa_queue.models import RpaRetryReceipt, RpaTask
 from app.rpa_queue.service import QueueConflict, claim as claim_task, current, pending_state, renew as renew_task
 from app.selection.worker_delivery import Terminal, _reject_sensitive_keys, _safe_origin, _session, apply_selection_result, worker_transaction
@@ -73,6 +75,59 @@ async def _authenticate(request: Request, device_id: UUID, token: str, *,
         raise HTTPException(503, '设备身份暂不可用') from None
 
 
+def _workstation(instance, generation):
+    try:
+        if not generation or not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) > 2**63 - 1:
+            raise ValueError
+        return (UUID(instance or ''), int(generation))
+    except (ValueError, TypeError):
+        raise HTTPException(422, '工作站实例无效') from None
+
+
+class VerifiedShop(Input):
+    local: str = Field(pattern=r'^[\w-]{1,160}$')
+    platform: jiancent.ID
+
+
+class VerifiedPool(Input):
+    sequence: int = Field(strict=True, ge=1, le=2**53 - 1)
+    shops: list[VerifiedShop]
+
+
+@router.post('/jiancent/pool')
+async def report_pool(request: Request, response: Response, session: Annotated[Session, Depends(_session)]):
+    settings = request.app.state.settings
+    headers = request.headers
+    device, token, _ = _identity(headers.get('Authorization'), headers.get('X-Device-ID'))
+    scope = jiancent_pool.pilot(settings, background=True)
+    if not scope or scope.items is not None:
+        raise HTTPException(404, '当前未启用工作站动态店铺池')
+    if scope.device != str(device) or headers.get('X-Executor-Kind') != 'workstation':
+        raise HTTPException(403, '设备未获授权')
+    binding = _workstation(headers.get('X-Workstation-Instance'), headers.get('X-Workstation-Generation'))
+    await _authenticate(request, device, token, workstation=binding)
+    try:
+        report = VerifiedPool.model_validate(await request.json())
+    except (ValueError, TypeError):
+        raise HTTPException(422, '店铺池快照无效') from None
+    pairs = [(s.local, s.platform) for s in report.shops]
+    if len({a for a, _ in pairs}) != len(pairs) or len({b for _, b in pairs}) != len(pairs):
+        raise HTTPException(422, '店铺绑定重复')
+    if pairs:
+        center = CenterClient(settings, transport=getattr(request.app.state, 'center_transport', None))
+        try:
+            inventory = await center.workstation_bindings(scope.device)
+        except CenterError:
+            raise HTTPException(503, '暂无法核对工作站绑定') from None
+        pairs = [pair for pair in pairs if pair in inventory]
+    accepted = await worker_transaction(session, jiancent_pool.publish, scope, str(binding[0]),
+                                        binding[1], report.sequence, pairs, int(time.time()))
+    if not accepted:
+        raise HTTPException(409, '工作站快照已过期')
+    response.headers['Cache-Control'] = 'no-store'
+    return dict(sequence=report.sequence, shopCount=len(pairs))
+
+
 @router.post('/claim')
 async def claim(request: Request, response: Response, session: Annotated[Session, Depends(_session)],
                 authorization: str | None = Header(default=None),
@@ -103,12 +158,7 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     if executor == 'workstation':
         if not request.app.state.settings.native_workstation_operations_enabled:
             return Response(status_code=204, headers={'Cache-Control': 'no-store'})
-        try:
-            if not generation or not re.fullmatch(r'[1-9][0-9]{0,18}', generation) or int(generation) > 2**63 - 1:
-                raise ValueError
-            workstation = (UUID(instance or ''), int(generation))
-        except (ValueError, TypeError):
-            raise HTTPException(422, '工作站实例无效') from None
+        workstation = _workstation(instance, generation)
     elif instance is not None or generation is not None:
         raise HTTPException(422, '工作站实例无效')
     await _authenticate(request, device_id, token, workstation=workstation)
@@ -126,7 +176,8 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                       workstation=executor == 'workstation',
                       jiancent_direct=executor == 'workstation' and request.headers.get('X-Jiancent-Mode') == 'direct-v1',
                       jiancent_shop=jiancent.claim_scope(request.app.state.settings, str(device_id), jiancent_shop,
-                                                        request.headers.get('X-Jiancent-Results')))
+                                                        request.headers.get('X-Jiancent-Results'), workstation,
+                                                        request.headers.get('X-Jiancent-Pool-Sequence')))
     response.headers['Cache-Control'] = 'no-store'
     if gift or warehouse:
         response.headers['X-Operations-Capability-Version'] = capability_version

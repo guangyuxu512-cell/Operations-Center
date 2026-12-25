@@ -37,6 +37,7 @@ def shop_pool(request: Request, response: Response, svc: Service, principal: Wri
         raise DomainError(503, '智能店长店铺池未启用或配置无效')
     response.headers['Cache-Control'] = 'no-store'
     now = int(time.time())
+    scope = jiancent_pool.live(svc.session, scope, now)
     shops = jiancent_pool.availability(svc.session, scope, now, direct=True)
     return dict(asOf=now, shopCount=len(shops), readyCount=sum(s['state'] == 'ready' for s in shops),
                 shops=shops)
