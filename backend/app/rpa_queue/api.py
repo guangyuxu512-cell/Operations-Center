@@ -124,6 +124,7 @@ async def claim(request: Request, response: Response, session: Annotated[Session
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
                       allow_gift=gift, allow_single=single, allow_warehouse=warehouse,
                       workstation=executor == 'workstation',
+                      jiancent_direct=executor == 'workstation' and request.headers.get('X-Jiancent-Mode') == 'direct-v1',
                       jiancent_shop=jiancent.claim_scope(request.app.state.settings, str(device_id), jiancent_shop,
                                                         request.headers.get('X-Jiancent-Results')))
     response.headers['Cache-Control'] = 'no-store'
