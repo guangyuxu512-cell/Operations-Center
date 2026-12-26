@@ -29,12 +29,15 @@ SKILL_ID = 'douyin.marketing'
 
 
 def _gift_available(shop):
-    version = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-dev\.(\d+))?', shop.workstation_version or '')
+    version = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-(dev|mac)\.(\d+))?', shop.workstation_version or '')
     if not version or not _supported_worker(shop.skill_version, (2, 0, 0)):
         return False
     base = tuple(map(int, version.group(1, 2, 3)))
-    return base > (0, 6, 0) or (base == (0, 6, 0) and
-        (version.group(4) is None or int(version.group(4)) >= 113))
+    # The first native Mac executor shipped in mac.3. Channel build numbers are independent.
+    if base != (0, 6, 0) or version.group(4) is None:
+        return base >= (0, 6, 0)
+    minimum = 3 if version.group(4) == 'mac' else 113
+    return int(version.group(5)) >= minimum
 
 
 def _single_available(shop):
