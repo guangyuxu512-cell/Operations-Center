@@ -86,6 +86,33 @@ def test_gift_is_device_bound_idempotent_and_old_workstation_cannot_claim(contex
     assert client.get('/api/v1/marketing/runs/' + first.json()['runId'], headers=admin).json()['state'] == 'succeeded'
 
 
+@pytest.mark.parametrize('version,skill,gift,create,single', [
+    ('0.6.0-mac.3', '3.2.0', True, True, True),
+    ('0.6.0-mac.4', '3.0.0', True, False, True),
+    ('0.6.0-mac.3', '2.0.0', True, False, False),
+    ('0.6.0-mac.3', '1.0.0', False, False, False),
+    ('0.6.0-mac.2', '3.2.0', False, False, False),
+    ('0.5.9-mac.5', '3.2.0', False, False, False),
+    ('0.6.0-mac.3x', '3.2.0', False, False, False),
+    ('0.6.0-other.113', '3.2.0', False, False, False),
+    ('0.6.0-dev.112', '3.2.0', False, False, False),
+    ('0.6.0-dev.113', '3.2.0', True, True, True),
+    ('0.6.0', '3.2.0', True, True, True),
+])
+def test_marketing_version_and_skill_together(context, monkeypatch, version, skill, gift, create, single):
+    client, _app, admin, _device, body = prepared(context, monkeypatch, version=version, skill=skill)
+    shop = client.get('/api/v1/marketing/shops', headers=admin).json()['shops'][0]
+    assert (shop['newcomerGiftAvailable'], shop['newcomerGiftCreateAvailable'],
+            shop['singleDiscountAvailable']) == (gift, create, single)
+    for kind, available in [('newcomer_gift', gift), ('single_discount', single)]:
+        query = {k: body[k] for k in ('deviceId', 'localShopId', 'platformShopId')}
+        query.update(operation='list', promotionType=kind, requestKey=str(uuid4()))
+        reply = client.post('/api/v1/marketing/runs', headers=admin, json=query)
+        assert reply.status_code == (202 if available else 409)
+        if available:
+            assert reply.json()['deviceId'] == body['deviceId']
+
+
 @pytest.mark.parametrize('skill,version', [('1.0.0', '0.6.0-dev.113'), ('2.0.0', '0.6.0-dev.112')])
 def test_unsupported_workstation_cannot_submit_gift(context, monkeypatch, skill, version):
     client, _app, admin, _device, body = prepared(context, monkeypatch, skill=skill, version=version)
