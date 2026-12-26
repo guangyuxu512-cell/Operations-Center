@@ -57,10 +57,18 @@ def _candidate(svc, principal, candidate_id, request, *, write=False):
     return c, live(svc.session, scope, int(time.time()))
 
 
+def _visible_read(row, scope):
+    # Only completed, verified reads from the explicitly named handoff peer
+    # can follow a handoff. Claiming and accepting receipts remain device-bound.
+    return (row.kind == 'jiancent' and permitted(scope, row.request) and
+            (row.device_id == scope.device or (
+                scope.peer_device is not None and row.device_id == scope.peer_device and
+                row.state == 'done' and row.request.get('verifiedPool') is True)))
+
+
 def _task(session, task_id, scope, candidate):
     row = session.get(RpaTask, str(task_id))
-    if (not row or row.kind != 'jiancent' or row.device_id != scope.device or
-            row.request['candidateId'] != candidate.id or not permitted(scope, row.request)):
+    if (not row or not _visible_read(row, scope) or row.request['candidateId'] != candidate.id):
         raise DomainError(404, '找货源任务不存在')
     return row
 
@@ -116,9 +124,14 @@ def _preview(session, c, scope, body, version):
     data, receipt = parent.request, parent.shadow_result or {}
     if data['captureVersion'] != version:
         raise DomainError(409, '采集版本已变化，请用当前商品资料重新图搜')
+    local = parent.local_shop_id
+    if parent.device_id != scope.device:
+        # The platform shop ID is stable. Never use the other machine's local ID.
+        local = next((key for key, shop in scope.shops
+                      if scope.snapshot and shop == parent.platform_shop_id), None)
     if (parent.state != 'done' or data['operation'] != 'search' or receipt.get('error') or
             receipt.get('review') or receipt.get('fallbackJobId') or receipt.get('decision') or
-            (parent.local_shop_id, parent.platform_shop_id) not in scope.shops):
+            (local, parent.platform_shop_id) not in scope.shops):
         raise DomainError(409, '请核对原图搜任务、回执及店铺授权')
     choices = [s for o in receipt.get('offers', ()) if o['offerId'] == body.offerId
                for s in (o['skus'] or ()) if s['skuId'] == body.skuId]
@@ -127,7 +140,7 @@ def _preview(session, c, scope, body, version):
         raise DomainError(409, '规格不属于原图搜回执')
     sku = choices[0]
     return dict(candidateSkuId=data['candidateSkuId'], skuSpec=data['skuSpec'], searchId=parent.id,
-                quotedLocal=parent.local_shop_id, quotedBy=parent.platform_shop_id,
+                quotedLocal=local, quotedBy=parent.platform_shop_id,
                 offerId=body.offerId, skuId=body.skuId, specId=sku['specId'],
                 region=REGION, unitFen=sku['unitFen'], supplierSpec=sku['spec'])
 
@@ -177,7 +190,7 @@ def _confirmed_retry(svc, scope, active, body, query, now):
     entry = reads[old_id]
     if old:
         data, result = old.request, old.shadow_result or {}
-        if (old.kind != 'jiancent' or old.device_id != scope.device or not permitted(scope, data)
+        if (not _visible_read(old, scope)
                 or data.get('ledgerTaskId') != active.id or data.get('readKey') != query
                 or data.get('candidateId') != active.object_id or data.get('requestId') == str(body.requestId)
                 or old.state != 'done' or entry['reason'] != 'unconfirmed' or not result.get('error')

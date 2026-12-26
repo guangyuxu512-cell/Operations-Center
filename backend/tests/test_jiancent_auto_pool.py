@@ -82,6 +82,71 @@ def test_verified_only_empty_expired_restart_and_wrong_device(site):
     assert claim(c,live(new,2))['local_shops'][0]['platform_shop_id'] == SHOPS[4]['platform']
 
 
+def test_handoff_keeps_read_history_and_quotes_with_original_platform_shop(site):
+    c, url, admin, win, body, sessions = setup(site)
+    assert report(c, win, 1, SHOPS[:1]).json()['shopCount'] == 1
+    first = c.post(url, headers=admin, json=body).json()
+    job = claim(c, live(win, 1))
+    assert send(c, win, job, dict(status='success', result=FOUND)).status_code == 200
+    read_url = url + '/' + job['task_id']
+    quote = dict(operation='preview', requestId=str(uuid4()), searchId=job['task_id'],
+                 offerId=OFFER, skuId=SKU, ledgerTaskId=first['ledgerTaskId'])
+    cfg = c.app.state.settings
+    orig = json.loads(cfg.jiancent_pilot)
+    mac = {**win, 'X-Device-ID':str(uuid4()), 'X-Workstation-Instance':str(uuid4())}
+    new = dict(local='mac-other-window', platform=SHOPS[0]['platform'])
+
+    def center(r):
+        if r.url.path == '/api/v1/workstations/identity':
+            return httpx.Response(200, headers={'cache-control':'no-store'},
+                                  json={'device_id':mac['X-Device-ID'], 'device_enabled':True})
+        assert r.url.path == f"/api/v1/devices/{mac['X-Device-ID']}/local-shops"
+        return httpx.Response(200, json=dict(available=True, shops=[dict(platform='douyin',
+            local_shop_id=new['local'], platform_shop_id=new['platform'])]))
+
+    def route(primary, peer, **changes):
+        c.app.state.settings = replace(cfg, jiancent_pilot=json.dumps(
+            dict(orig, device=primary['X-Device-ID'], peerDevice=peer['X-Device-ID'], **changes)))
+
+    c.app.state.center_transport = httpx.MockTransport(center)
+    assert report(c, mac, 1, [new]).status_code == 403
+    route(win, mac)
+    assert report(c, mac, 1, [new, SHOPS[1]]).json()['shopCount'] == 1
+    with sessions.begin() as session:
+        assert session.get(JiancentPoolSnapshot, win['X-Device-ID']).shops == [['local', SHOP]]
+        assert session.get(JiancentPoolSnapshot, mac['X-Device-ID']).shops == [[new['local'], SHOP]]
+    route(mac, {'X-Device-ID':str(uuid4())})
+    assert c.get(read_url, headers=admin).status_code == 404
+    route(mac, win, batch=str(uuid4()))
+    assert c.get(read_url, headers=admin).status_code == 404
+    route(mac, win)
+    assert c.get(read_url, headers=admin).json()['receipt'] == FOUND
+    assert c.post(url, headers=admin, json=body).json()['taskId'] == job['task_id']
+    assert report(c, mac, 2, []).status_code == 200
+    assert c.post(url, headers=admin, json=quote).status_code == 503
+    new['platform'] = SHOPS[1]['platform']
+    assert report(c, mac, 3, [new]).status_code == 200
+    assert c.post(url, headers=admin, json=quote).status_code == 409
+    new['platform'] = SHOP
+    assert report(c, mac, 4, [new]).status_code == 200
+    assert c.post(url, headers=admin, json=quote).status_code == 202
+    route(win, mac)
+    assert c.post(DIRECT+'/claim', headers=live(mac, 4)).status_code == 204
+    route(mac, win)
+    child = claim(c, live(mac, 4))
+    assert child['local_shops'][0]['local_shop_id'] == new['local']
+    assert child['local_shops'][0]['platform_shop_id'] == SHOP
+    for _ in range(2):
+        assert send(c, mac, child, dict(status='success', result=QUOTE)).status_code == 200
+    assert c.post(url, headers=admin, json=quote).json()['taskId'] == child['task_id']
+    route(win, mac)
+    viewed = c.get(url+'/'+child['task_id'], headers=admin).json()
+    assert viewed['receipt'] == QUOTE and viewed['ledgerTaskId'] == first['ledgerTaskId']
+    with sessions.begin() as session:
+        assert session.query(RpaTask).filter_by(kind='jiancent').count() == 2
+        assert session.query(Task).count() == 1
+
+
 def test_new_shop_quote_and_logout_do_not_discard_or_duplicate_receipts(site):
     c, url, a, w, body, sessions = setup(site)
     cfg = c.app.state.settings

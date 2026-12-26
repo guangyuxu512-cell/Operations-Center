@@ -25,6 +25,7 @@ class Pilot:
     items: dict[str, dict] | None
     full_page: bool = False
     snapshot: tuple[str, int, int] | None = None
+    peer_device: str | None = None
 
 
 def pilot(settings, *, background=False):
@@ -65,7 +66,13 @@ def pilot(settings, *, background=False):
                     any(not isinstance(k, str) or not 1 <= len(k) <= 200 for k in skus) or
                     len(set(skus)) != len(skus)):
                 return None
-        return Pilot(str(UUID(raw['device'])), shops, str(UUID(raw['batch'])), items)
+        device = str(UUID(raw['device']))
+        peer = raw.get('peerDevice')
+        if peer is not None:
+            peer = str(UUID(peer))
+            if peer == device or items is not None:
+                return None
+        return Pilot(device, shops, str(UUID(raw['batch'])), items, peer_device=peer)
     except DomainError:
         if background:  # A bad pool must not interrupt unrelated workstation claims.
             return None
