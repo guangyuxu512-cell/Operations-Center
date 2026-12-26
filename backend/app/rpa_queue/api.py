@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import re
 import time
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Annotated
 from uuid import UUID
@@ -102,8 +103,12 @@ async def report_pool(request: Request, response: Response, session: Annotated[S
     scope = jiancent_pool.pilot(settings, background=True)
     if not scope or scope.items is not None:
         raise HTTPException(404, '当前未启用工作站动态店铺池')
-    if scope.device != str(device) or headers.get('X-Executor-Kind') != 'workstation':
+    if str(device) not in (scope.device, scope.peer_device) or headers.get('X-Executor-Kind') != 'workstation':
         raise HTTPException(403, '设备未获授权')
+    # Keep the standby inventory fresh under its own device ID. The claim path
+    # still uses the single primary specified in settings.
+    if str(device) == scope.peer_device:
+        scope = replace(scope, device=str(device), shops=(), peer_device=None)
     binding = _workstation(headers.get('X-Workstation-Instance'), headers.get('X-Workstation-Generation'))
     await _authenticate(request, device, token, workstation=binding)
     try:
