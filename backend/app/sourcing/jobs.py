@@ -1,6 +1,4 @@
 """Small task bridge between AI and local 1688 account workers."""
-import hashlib
-import json
 import re
 import time
 from decimal import Decimal
@@ -14,6 +12,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.exc import IntegrityError
 
 from app.security.access import require_api_access, require_permission
+from app.reporting.events import digest as result_digest
 from app.security.scoped_tokens import Principal
 from app.selection.api import Service
 from app.selection.capture_links import public_copy
@@ -32,7 +31,7 @@ MAX_ATTEMPTS = 3
 PRESENCE_SECONDS = 90
 VERIFICATION_RETRY_DELAY = 60
 VERIFICATION_ERRORS = frozenset({'VERIFICATION_REQUIRED', 'SESSION_EXPIRED'})
-WAITABLE_ERRORS = VERIFICATION_ERRORS | {'NO_AVAILABLE_ACCOUNT'}
+WAITABLE_ERRORS = VERIFICATION_ERRORS | {'NO_AVAILABLE_ACCOUNT', 'DETAIL_RATE_LIMITED'}
 
 
 class JobInput(Input):
@@ -369,11 +368,14 @@ def report(job_id: UUID, body: ResultInput, request: Request, svc: Service,
         raise DomainError(422, '货源结果格式无效') from None
     if job.operation == 'detail' and result is not None and result.get('offerId') != job.offer_id:
         raise DomainError(409, '货源结果与任务不一致')
-    digest = hashlib.sha256(json.dumps({'status':body.status, 'result':result, 'errorCode':body.error_code},
-        ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    digest = result_digest({'status':body.status, 'result':result, 'errorCode':body.error_code})
     if job.state in ('success', 'failed', 'waiting'):
         if job.result_sha256 != digest:
             raise DomainError(409, '重复回传结果不一致')
+        if job.operation == 'detail' and job.state == 'failed' and job.error_code == 'DETAIL_PLATFORM_REJECTED':
+            # Only the exact acknowledged receipt may reproject an old missing price result.
+            observe_result(svc.session, job)
+            svc.commit()
         return {'acknowledged':True}
     capture = svc.session.get(CapturedProduct, candidate.id)
     if capture is None or capture.payload_sha256 != job.capture_sha256:
@@ -388,6 +390,8 @@ def report(job_id: UUID, body: ResultInput, request: Request, svc: Service,
         job.attempts = max(0, job.attempts - 1)
     job.state, job.result, job.error_code, job.result_sha256, job.updated_at = state, result, body.error_code, digest, now
     observe_result(svc.session, job)
+    if 'ledger_task_id' not in request.state.log_context and job.error_code == 'DETAIL_PLATFORM_REJECTED':
+        request.state.log_context = result_context(svc.session, job)
     log_result(svc.session, request.state.log_context, job)
     svc.commit()
     return {'acknowledged':True}

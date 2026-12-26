@@ -19,6 +19,22 @@ SCOPE = (*IDENTITY, Task.origin != 'external')
 INTERVAL = 10
 log = logging.getLogger(__name__)
 
+# Only an authenticated result for a detail read can close the price step.
+# An unusable account, inconsistent page or challenge is not a negative sourcing decision.
+DETAIL_FAILURES = {
+    'DETAIL_PLATFORM_REJECTED': ('failed', 'platform_rejected'),
+    'DETAIL_OFFER_UNAVAILABLE': ('failed', 'offer_unavailable'),
+    'PLATFORM_REQUEST_TIMEOUT': ('failed', 'network'),
+    'DETAIL_RETRY_UNAVAILABLE': ('review', 'account'),
+    'DETAIL_RATE_LIMITED': ('review', 'rate_limited'),
+    'DETAIL_ACCESS_DENIED': ('review', 'access_denied'),
+    'VERIFICATION_REQUIRED': ('review', 'verify'),
+    'SESSION_EXPIRED': ('review', 'expired'),
+    'BROWSER_UNAVAILABLE': ('review', 'unconfirmed'),
+    'ACCOUNT_IDENTITY_MISMATCH': ('review', 'conflict'),
+    'DETAIL_RESPONSE_INVALID': ('review', 'conflict'),
+}
+
 
 def _batched(candidate_id):
     prior = aliased(Task)
@@ -190,8 +206,13 @@ def reconcile(session, rules, now, baseline):
         else:
             _transition(task, now, rules.get(gid), changed=changed)
     session.flush()
+    # A closed price attempt does not become a new intake on every tick.
+    prior = aliased(Task)
+    failed_here = select(prior.id).where(prior.kind == KIND, prior.source_scope == SOURCE,
+        prior.object_type == 'candidate', prior.object_id == Candidate.id, prior.shop_id == '',
+        prior.group_id == Candidate.group_id, prior.state == 'failed', prior.step == 'price').exists()
     missing = session.execute(select(Candidate.id, Candidate.group_id, Task.id).outerjoin(Task, member)
-        .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id)),
+        .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id), ~failed_here),
             and_(Task.origin == 'external', Task.batch_id.is_(None))))
         .limit(500).with_for_update(of=Candidate, skip_locked=True)).all()
     for cid, gid, existing in missing:
@@ -212,7 +233,8 @@ def _jobs(session, groups, since, *, result=None):
     recent = and_(job.worker_token_id.is_not(None), job.updated_at >= since)
     query = (select(Task.id.label('ledger_id'), Task.detail['sourceJobs'].label('links'),
                     job.id, job.operation, job.offer_id, job.state, job.attempts, job.updated_at,
-                    job.error_code, job.lease_until, job.worker_token_id.is_not(None).label('claimed'))
+                    job.error_code, job.lease_until, job.worker_token_id.is_not(None).label('claimed'),
+                    job.result_sha256.is_not(None).label('receipt'))
              .join(Task, Task.object_id == job.candidate_id)
              .join(CapturedProduct, CapturedProduct.candidate_id == job.candidate_id)
              .where(*SCOPE, Task.closed_at.is_(None), Task.state != 'completed',
@@ -233,7 +255,7 @@ def _jobs(session, groups, since, *, result=None):
     return by_task
 
 
-def _execution(task, jobs, now):
+def _execution(session, task, jobs, now):
     running = [j for j in jobs if j.state == 'running']
     live = [j for j in running if j.claimed and (j.lease_until or 0) > now
             and now - AGENT_FRESH_SECONDS < j.updated_at <= now]
@@ -250,22 +272,73 @@ def _execution(task, jobs, now):
     elif running:
         state, reason = 'review', 'unconfirmed'
     elif job.state == 'waiting':
-        state, reason = 'retry', {'SESSION_EXPIRED': 'expired', 'VERIFICATION_REQUIRED': 'verify'}.get(
+        state, reason = 'retry', {'SESSION_EXPIRED': 'expired', 'VERIFICATION_REQUIRED': 'verify',
+                                  'DETAIL_RATE_LIMITED': 'rate_limited'}.get(
             job.error_code, 'account')
     elif job.state == 'failed':
         state, reason = 'review', 'changed' if job.error_code == 'CAPTURE_CHANGED' else 'collection_failed'
+        if (job.operation == 'detail' and job.claimed and job.receipt and job.error_code in DETAIL_FAILURES
+                and task.detail.get('sourceJobs', {}).get(job.id) == 'detail'):
+            state, reason = DETAIL_FAILURES[job.error_code]
+            evidence['errorCode'] = job.error_code
+            # A different offer can already have a useful result outside the sampling window.
+            siblings = [key for key, op in task.detail['sourceJobs'].items() if op == 'detail' and key != job.id]
+            if state == 'failed' and siblings and session.scalar(select(SourcingJob.id).where(
+                    SourcingJob.candidate_id == task.object_id, SourcingJob.id.in_(siblings),
+                    SourcingJob.state == 'success', SourcingJob.worker_token_id.is_not(None),
+                    SourcingJob.result_sha256.is_not(None)).limit(1)):
+                state, reason = 'review', 'partial'
     else:
         state = 'retry' if job.state == 'queued' and job.attempts else 'pending'
     step = 'judgment' if job.state == 'success' else ('search' if job.operation == 'search' else 'price')
     advance(task, max(j.updated_at for j in jobs), state, step, reason,
             evidence=evidence, retries=max(0, job.attempts - 1))
+    if task.state == 'failed' and task.finished_at is not None:
+        from app.ledger_batches import finish
+        task.closed_at = task.finished_at
+        task.result_type = 'executed'
+        finish(session, task, task.finished_at)
 
 
 def apply_result(session, task, job):
     # A completed search cannot hide another offer still running or waiting on this task.
     rows = _jobs(session, (), 0, result=job).get(task.id, ())
     if any(row.id == job.id for row in rows):
-        _execution(task, rows, int(time.time()))
+        _execution(session, task, rows, int(time.time()))
+
+
+def result_task(session, job, *, bind=True):
+    """Repair only a uniquely attributable, previously unlinked baseline rejection."""
+    task = (current(session, KIND, 'candidate', job.candidate_id) if bind else session.scalar(
+        select(Task).where(*IDENTITY, Task.object_id == job.candidate_id, Task.closed_at.is_(None))))
+    if not task or task.state in ('completed', 'failed'):
+        return
+    links = task.detail.get('sourceJobs', {})
+    if links.get(job.id) == job.operation:
+        return task
+    if (links or task.origin != 'baseline' or task.batch_id or task.left_at is None
+            or (task.state, task.step, task.reason) != ('review', 'moved', 'no_decision')
+            or task.detail.get('evidence', {}).get('job') not in (None, job.id)
+            or job.operation != 'detail' or job.state != 'failed' or job.error_code != 'DETAIL_PLATFORM_REJECTED'
+            or not job.result_sha256 or not job.worker_token_id or not job.lease_id or not job.offer_id
+            or not (task.created_at <= task.left_at <= job.created_at <= job.updated_at)
+            or (task.progress_at or 0) > job.created_at):
+        return
+    capture = session.get(CapturedProduct, job.candidate_id)
+    if not capture or capture.payload_sha256 != job.capture_sha256:
+        return
+    if session.scalar(select(Task.id).where(*IDENTITY, Task.object_id == job.candidate_id,
+            Task.id != task.id, or_(Task.closed_at >= job.created_at,
+                Task.detail['sourceJobs'][job.id].as_string().is_not(None))).limit(1)):
+        return
+    if session.scalar(select(SourcingJob.id).where(SourcingJob.candidate_id == job.candidate_id,
+            SourcingJob.created_at >= task.created_at, SourcingJob.id != job.id).limit(1)):
+        return
+    if bind:
+        from app.sourcing.ledger_logs import bind_job
+        bind_job(session, task, job)
+        session.flush()
+    return task
 
 
 def observe_result(session, job):
@@ -275,8 +348,8 @@ def observe_result(session, job):
     reference = dict(kind=KIND, candidate=job.candidate_id, job=job.id, execution=job.id,
                      start=False, at=job.created_at)
     with shadow_write(session, retry=reference):
-        task = current(session, KIND, 'candidate', job.candidate_id)
-        if task and task.state != 'completed' and task.detail.get('sourceJobs', {}).get(job.id) == job.operation:
+        task = result_task(session, job)
+        if task:
             apply_result(session, task, job)
 
 
@@ -342,7 +415,7 @@ def sample(session, groups, snapshot, now, since):
     for task in session.scalars(query.order_by(Task.id).with_for_update(skip_locked=True)):
         cid = task.object_id
         if task.id in jobs:
-            _execution(task, jobs[task.id], now)
+            _execution(session, task, jobs[task.id], now)
         elif cid in visitors:
             _visitor(task, visitors[cid], snapshot.observedAt)
         elif task.state == 'running':
