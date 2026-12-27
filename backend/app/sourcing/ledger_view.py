@@ -109,7 +109,7 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
     from app.ledger_api import visible
     status = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
     query = select(Task, Group.name, status).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
-        principal.has('group.read'))).where(Task.object_type != 'batch', visible(request.app.state.settings, principal))
+        principal.has('group.read'))).where(Task.object_type != 'batch', visible(request.app.state.settings, principal, task_id=taskId))
     if batchId:
         query = query.where(Task.batch_id == str(batchId))
     if platformProductId or platformShopId:

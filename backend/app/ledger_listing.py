@@ -1,4 +1,6 @@
 """Read-only listing observations; no business retry, movement or platform client."""
+import hashlib
+import json
 import time
 from typing import Annotated, Literal
 from uuid import UUID
@@ -66,12 +68,47 @@ def lock(session, item):
     begin_write(session, digest(['listing', item.source, item.shopId, item.objectId]))
 
 
-def enrollment(policy, item):
+def feed(policy, source, since):
+    """Only the dedicated product service consumes the authenticated relay feed.
+    Window/partner-specific reporters keep their existing narrower contract.
+    """
+    if not since or not policy.listingSince or policy.listingReporter == 'master':
+        return None
+    grants = [g for g in policy.grants if g.principal == policy.listingReporter
+              and g.kind == 'listing' and g.source == source]
+    if len(grants) == 1 and not (grants[0].windowId or grants[0].partnerId or grants[0].window):
+        return grants[0]
+
+
+def reader(policy, principal, since):
+    return bool(since and principal.token_id == policy.listingReporter and not principal.master
+                and principal.groups is None and not principal.ancestors
+                and principal.permissions == {'ledger.report', 'ledger.read'})
+
+
+def feed_grant(policy, principal, body, since):
+    if not reader(policy, principal, since) or body.startedAt < since:
+        return None
+    grant = feed(policy, body.source, since)
+    if not grant:
+        return None
+    # The product service checks the original worker/library/shop scope at
+    # trace/ledger. Its event digest includes the entire normalized receipt.
+    data = body.model_dump(mode='json', exclude={'eventId'})
+    canonical = json.dumps(data, sort_keys=True, separators=(',', ':')).encode()
+    if hashlib.sha256(canonical).hexdigest() != body.eventId:
+        raise DomainError(409, '上架回执内容与原事件不一致')
+    return grant.model_copy(update=dict(shops=(body.shopId,), groups=(), allGroups=True, windowId=body.workerId))
+
+
+def enrollment(policy, item, shop_since=None):
     if policy.listingSince and any(
             g.principal == policy.listingReporter and g.kind == 'listing' and g.source == item.source
             and item.shopId in g.shops and (g.allGroups or item.groupId in g.groups)
             and (not g.windowId or g.windowId == item.windowId) for g in policy.grants):
         return policy.listingSince
+    if feed(policy, item.source, shop_since):
+        return max(shop_since, policy.listingSince)
 
 
 def _scope(item):

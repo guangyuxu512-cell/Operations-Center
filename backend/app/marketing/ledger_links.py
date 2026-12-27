@@ -106,10 +106,12 @@ def fields(detail):
     return {'requestKey':detail['promotionRequestKey'], **{k:detail[k] for k in keys if k in detail}}
 
 
-def follow_links(session, after, shops, since):
+def follow_links(session, after, shops, since, business_since=None):
     # The leading NULL in the library index selects only missing links. Never replay marketing.
-    query = select(Task).where(text(SCOPE), text(LIBRARY + ' IS NULL'),
-        Task.shop_id.in_(shops), Task.created_at >= since)
+    covered = Task.shop_id.in_(shops)
+    if business_since:
+        covered = or_(covered, Task.created_at >= business_since)
+    query = select(Task).where(text(SCOPE), text(LIBRARY + ' IS NULL'), covered, Task.created_at >= since)
     if after:
         query = query.where(Task.id > after)
     batch = session.scalars(query.order_by(Task.id).limit(100).with_for_update(skip_locked=True)).all()

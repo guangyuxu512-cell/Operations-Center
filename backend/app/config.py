@@ -56,6 +56,7 @@ class Settings:
     marketing_shop_scope: bool = False
     ledger_daily: bool = False
     ledger_policy_file: Path | None = None
+    ledger_shop_since: int | None = None
 
 
 def settings_from_environment() -> Settings:
@@ -88,6 +89,7 @@ def settings_from_environment() -> Settings:
         ledger_candidate_actions=os.environ.get('OPS_LEDGER_CANDIDATE_ACTIONS') == '1',
         marketing_shop_scope=os.environ.get('OPS_MARKETING_SHOP_SCOPE') == '1',
         ledger_daily=os.environ.get('OPS_LEDGER_DAILY') == '1',
+        ledger_shop_since=int(os.environ.get('OPS_LEDGER_SHOP_SINCE') or 0) or None,
         ledger_policy_file=Path(os.environ['OPS_LEDGER_POLICY_FILE']) if os.environ.get('OPS_LEDGER_POLICY_FILE') else None,
         sourcing_ledger_groups=tuple(dict.fromkeys(g.strip() for g in
             os.environ.get('OPS_LEDGER_SOURCING_GROUPS', '').split(',') if g.strip())),

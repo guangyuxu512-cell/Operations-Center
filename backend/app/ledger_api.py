@@ -86,15 +86,22 @@ def _policy(settings, principal):
     return policy, grants, choices
 
 
-def visible(settings, principal):
+def visible(settings, principal, *, task_id=None):
     if principal.master:
         return true()
     if not principal.has('ledger.read'):
         raise DomainError(403, '没有账本读取权限')
-    _, grants, choices = _policy(settings, principal)
+    policy, grants, choices = _policy(settings, principal)
     dynamic = and_(Task.source_scope == SOURCE, Task.object_type == 'candidate', Task.shop_id == '',
                    or_(Task.kind.in_(list(choices)), Task.kind.in_(select(TaskType.kind)))) if choices else false()
     ranges = [dynamic]
+    # The mirror reads back a single committed receipt by ID. No general
+    # cross-shop list, manual write or summary capability follows from it.
+    since = settings.ledger_shop_since
+    if task_id and listing.reader(policy, principal, since):
+        sources = [g.source for g in grants if listing.feed(policy, g.source, since)]
+        ranges.append(and_(Task.id == str(task_id), Task.kind == 'listing', Task.origin == 'receipt',
+                           Task.source_scope.in_(sources), Task.detail['receiptId'].as_string().is_not(None)))
     for g in grants:
         criteria = [Task.kind == g.kind, Task.source_scope == g.source,
                     Task.shop_id.in_(g.shops or ('',))]
@@ -348,16 +355,22 @@ def listing_receipt(body: listing.Receipt, request: Request, svc: Service, princ
     if (not policy.listingSince or policy.listingReporter != ('master' if principal.master else principal.token_id)
             or not principal.has('ledger.read')):
         raise DomainError(403, '未授权上架回执来源')
-    scoped = [g for g in grants if g.kind == 'listing' and g.source == body.source and body.shopId in g.shops
-              and (g.allGroups or body.groupId in g.groups) and (not g.windowId or g.windowId == body.workerId)]
-    if len(scoped) != 1 or not accessible(principal, str(body.groupId)):
-        raise DomainError(403, '上架回执超出窗口、店铺或分组权限')
-    grant = scoped[0]
-    rule, _, _ = _authority(session, settings, principal, 'listing', body.source, str(body.groupId),
-                             body.shopId, worker=grant.windowId)
+    grant = listing.feed_grant(policy, principal, body, settings.ledger_shop_since)
+    if grant:
+        rule = policy.template('listing')
+    else:
+        scoped = [g for g in grants if g.kind == 'listing' and g.source == body.source and body.shopId in g.shops
+                  and (g.allGroups or body.groupId in g.groups) and (not g.windowId or g.windowId == body.workerId)]
+        if len(scoped) != 1 or not accessible(principal, str(body.groupId)):
+            raise DomainError(403, '上架回执超出窗口、店铺或分组权限')
+        grant = scoped[0]
+        rule, _, _ = _authority(session, settings, principal, 'listing', body.source, str(body.groupId),
+                                 body.shopId, worker=grant.windowId)
     listing.lock(session, body)
     key, sha, prior = _receipt(session, body, context=['listing-receipt', body.source])
-    task = listing.apply(session, body, rule, grant, policy.listingSince, prior, principal)
+    # Keep identity reads from flushing a partial receipt before the atomic ACK.
+    with session.no_autoflush:
+        task = listing.apply(session, body, rule, grant, policy.listingSince, prior, principal)
     request.state.log_context = dict(ledger_task_id=task.id, attempt_id=task.attempt_id,
                                      shop_id=task.shop_id, group_id=task.group_id)
     if prior:
@@ -374,7 +387,8 @@ def register(body: Register, request: Request, svc: Service, principal: Reporter
     if not gid and body.requestKey is None:
         raise DomainError(422, '请提供任务所在分组')
     settings = request.app.state.settings
-    listing_enabled = body.kind == 'listing' and listing.enrollment(_policy(settings, principal)[0], body)
+    listing_enabled = body.kind == 'listing' and listing.enrollment(
+        _policy(settings, principal)[0], body, settings.ledger_shop_since)
     if listing_enabled:
         listing.lock(session, body)
     if types.custom(body.kind):
