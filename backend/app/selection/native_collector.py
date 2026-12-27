@@ -461,4 +461,7 @@ def sync(service: SelectionService, principal: Principal, body: NativeWorkerSync
         session.rollback()
         raise DomainError(409, '采集任务同步冲突，请重试') from None
     # The client checks its local ID; tasks and history keep the canonical server ID.
-    return {'browserId':body.browser_id, 'task':task, 'acknowledged':[report.task_id for report in body.reports]}
+    result = {'browserId':body.browser_id, 'task':task, 'acknowledged':[report.task_id for report in body.reports]}
+    if extension_version and worker.browser_id != body.browser_id:
+        result['canonicalBrowserId'] = worker.browser_id
+    return result

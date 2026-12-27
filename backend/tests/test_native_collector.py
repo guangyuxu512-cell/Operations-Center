@@ -239,8 +239,9 @@ def test_recovered_local_identity_keeps_window_and_task_history(tmp_path):
             db.get(CollectionWorker,old['browserId']).last_seen = int(time.time())-100
         restored = worker_payload()
         restored['name'] = 'restored'
-        response = client.post(sync_url,headers=token,json=restored)
+        response = client.post(sync_url,headers={**token, 'X-Collector-Version':'0.4.8'},json=restored)
         assert response.status_code == 200 and response.json()['browserId'] == restored['browserId']
+        assert response.json()['canonicalBrowserId'] == old['browserId']
         windows = client.get('/api/v1/collection/windows',headers=admin).json()['items']
         assert {w['browserId'] for w in windows} == {old['browserId'],other['browserId']}
         assert next(w for w in windows if w['browserId']==old['browserId'])['name'] == 'restored'
