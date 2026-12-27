@@ -8,6 +8,7 @@ from app.security.access import require_api_access, require_permission
 from app.security.scoped_tokens import Principal
 from sqlalchemy import select
 
+from app.selection import collector_logs
 from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, CollectionOptions, DirectRunSubmission, GroupCreate, GroupRename, LedgerBinding, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
 from app.selection.category_catalog import catalog
@@ -177,6 +178,13 @@ def submit_attribute_backfill(body: AttributeBackfillBatch, request: Request, sv
         raise DomainError(503, '运营中心采集尚未启用')
     return attribute_backfill.enqueue(svc, principal, [str(value) for value in body.candidate_ids],
                                       browser_id=body.browser_id, retry=body.retry)
+
+
+@router.post('/collection/worker/logs')
+def collector_observation(body: collector_logs.Observation, request: Request, svc: Service,
+                          principal: Annotated[Principal, Depends(require_api_access)]):
+    log = getattr(request.app.state, 'log_agent', None)
+    return collector_logs.submit(svc.session, principal, body, log if hasattr(log, 'collector') else None)
 
 
 @router.post('/collection/worker/sync')
