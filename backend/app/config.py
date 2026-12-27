@@ -30,6 +30,7 @@ class Settings:
     local_schedule_enabled: bool = False
     shop_interval_seconds: int = 30
     shop_interval_max_seconds: int = 60
+    compass_device_id: str | None = None
     compass_basic_shop_interval_seconds: int = 30
     compass_basic_device_limit: int = 5
     compass_basic_permission_codes: tuple[str, ...] = ()
@@ -65,6 +66,11 @@ def settings_from_environment() -> Settings:
                              if code.strip())
     if any(re.fullmatch(r'[A-Za-z0-9_.-]{1,64}', code) is None for code in permission_codes):
         raise ValueError('invalid verified Compass permission code')
+    compass_device = os.environ.get('OPS_COMPASS_DEVICE_ID', '').strip()
+    try:
+        compass_device_id = str(UUID(compass_device)) if compass_device else None
+    except ValueError:
+        raise ValueError('invalid Compass workstation device') from None
     native_devices_raw = os.environ.get('OPS_NATIVE_WORKSTATION_ONLY_DEVICES', '').strip()
     try:
         native_devices = tuple(str(UUID(value.strip())) for value in native_devices_raw.split(',')) if native_devices_raw else ()
@@ -101,6 +107,7 @@ def settings_from_environment() -> Settings:
         direct_rpa_enabled=os.environ.get("OPS_DIRECT_RPA_ENABLED") == "1",
         native_workstation_operations_enabled=os.environ.get("OPS_NATIVE_WORKSTATION_OPERATIONS_ENABLED") == "1",
         native_workstation_only_devices=native_devices,
+        compass_device_id=compass_device_id,
         jiancent_shadow_target=os.environ.get('OPS_JIANCENT_SHADOW_TARGET', '').strip(),
         jiancent_pilot=os.environ.get('OPS_JIANCENT_PILOT', '').strip(),
         local_schedule_enabled=os.environ.get("OPS_LOCAL_SCHEDULE_ENABLED") == "1",

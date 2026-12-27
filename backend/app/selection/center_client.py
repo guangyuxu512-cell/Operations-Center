@@ -127,7 +127,11 @@ class CenterClient:
                 device_id = str(UUID(device['device_id']))
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            if not self.settings.native_workstation_operations_enabled:
+            if skill_id == SKILL_ID and self.settings.compass_device_id:
+                if device_id != self.settings.compass_device_id or not self.settings.native_workstation_operations_enabled:
+                    continue
+                kinds = ('workstation',)
+            elif not self.settings.native_workstation_operations_enabled:
                 kinds = ('worker',)
             elif device_id in self.settings.native_workstation_only_devices:
                 kinds = ('workstation',)
