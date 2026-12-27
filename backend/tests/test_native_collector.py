@@ -239,8 +239,9 @@ def test_recovered_local_identity_keeps_window_and_task_history(tmp_path):
             db.get(CollectionWorker,old['browserId']).last_seen = int(time.time())-100
         restored = worker_payload()
         restored['name'] = 'restored'
-        response = client.post(sync_url,headers=token,json=restored)
+        response = client.post(sync_url,headers={**token, 'X-Collector-Version':'0.4.8'},json=restored)
         assert response.status_code == 200 and response.json()['browserId'] == restored['browserId']
+        assert response.json()['canonicalBrowserId'] == old['browserId']
         windows = client.get('/api/v1/collection/windows',headers=admin).json()['items']
         assert {w['browserId'] for w in windows} == {old['browserId'],other['browserId']}
         assert next(w for w in windows if w['browserId']==old['browserId'])['name'] == 'restored'
@@ -387,3 +388,45 @@ def test_native_migration_preserves_existing_rows_and_refuses_to_delete_captures
         assert connection.scalar(text('SELECT count(*) FROM ops_captured_products')) == 1
         assert connection.scalar(text('SELECT count(*) FROM ops_collection_submissions')) == 1
     engine.dispose()
+
+
+def test_plugin_observations_need_own_window_and_task_without_advancing_it(tmp_path):
+    from datetime import datetime, timezone
+    from types import SimpleNamespace
+
+    app, admin = make_app(tmp_path)
+    with TestClient(app) as client:
+        one = issue(client, admin, '采集 A', ['collection.worker'])
+        two = issue(client, admin, '采集 B', ['collection.worker'])
+        group = client.get('/api/v1/groups', headers=admin).json()['groups'][0]['groupId']
+        candidate = client.post('/api/v1/candidates', headers=admin,
+                                json={'productId':'3839700432112975915', 'groupId':group}).json()['candidateId']
+        url = f'/api/v1/candidates/{candidate}/collection'
+        task = client.post(url, headers=admin).json()['taskId']
+        window, other = worker_payload(), worker_payload()
+        sync = '/api/v1/collection/worker/sync'
+        assert client.post(sync, headers=one, json=window).json()['task']['taskId'] == task
+        assert client.post(sync, headers=two, json=other).json()['task'] is None
+        entry = dict(eventId=str(uuid4()), browserId=window['browserId'], version='0.4.8', step='capture',
+                     result='start', taskId=task, candidateId=candidate, occurredAt=datetime.now(timezone.utc).isoformat())
+        def send(headers=one, **changes):
+            return client.post('/api/v1/collection/worker/logs', headers=headers, json={**entry, **changes})
+        before = client.get(url, headers=admin).json()
+        assert send().status_code == 503
+        logs = []
+        app.state.log_agent = SimpleNamespace(collector=lambda **row: logs.append(row) or True)
+        assert send(two).status_code == 403
+        assert send(two, browserId=other['browserId']).status_code == 409
+        assert send(taskId=uuid4().hex).status_code == 409
+        assert send(candidateId=str(uuid4())).status_code == 409
+        assert send(step='receipt', result='ack').status_code == 409
+        assert send(ledgerTaskId=str(uuid4())).status_code == 422
+        assert send(message='arbitrary').status_code == 422
+        assert send().json() == send().json() == {'eventId': entry['eventId']}
+        assert len(logs) == 2 and logs[0] == logs[1] and logs[0]['task_id'].hex == task
+        assert client.get(url, headers=admin).json() == before
+        report = dict(taskId=task,status='saved',message='ok',capture=sample_capture('3839700432112975915'))
+        assert task in client.post(sync,headers=one,json={**window,'reports':[report]}).json()['acknowledged']
+        assert send(eventId=str(uuid4()), step='receipt', result='ack').status_code == 200
+        assert send(eventId=str(uuid4()), step='session', result='ok', taskId=None, candidateId=None).status_code == 200
+        assert 'task_id' not in logs[-1] and logs[-2]['object_id'] == candidate
