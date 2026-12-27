@@ -171,7 +171,8 @@ def recent_runs(session: Session, limit: int = 30, allowed_groups=None) -> dict:
 def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
                 preferred: tuple[str, str] | None = None, excluded_platform_ids=(),
                 basic: bool = False, device_limit: int = 5, interval_max: int | None = None,
-                run_id: str | None = None, page_no: int | None = None) -> EligibleShop | None:
+                run_id: str | None = None, page_no: int | None = None,
+                loads: dict[str, int] | None = None) -> EligibleShop | None:
     now = int(time.time())
     active = session.execute(select(SelectionDispatch.device_id, SelectionDispatch.operation).where(
         SelectionDispatch.state.in_(ACTIVE_DISPATCH_STATES))).all()
@@ -210,7 +211,9 @@ def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
                and shop.platform_shop_id not in excluded_platform_ids
                and now >= ready_at(shop.platform_shop_id)
                and (preferred is None or (shop.device_id, shop.local_shop_id) == preferred)]
-    return min(choices, key=lambda s: (ready_at(s.platform_shop_id), s.device_id, s.local_shop_id),
+    loads = loads or {}
+    return min(choices, key=lambda s: (loads.get(s.platform_shop_id, 0), ready_at(s.platform_shop_id),
+                                       s.device_id, s.local_shop_id),
                default=None)
 
 
@@ -285,10 +288,10 @@ async def create_categories(session: Session, settings: Settings, *, platform_sh
         return categories_result(session, cached.id)
     if shop is None:
         raise DomainError(503, '可用店铺正在执行任务，请稍后重试')
-    return categories_result(session, _dispatch_categories(session, settings, shop).id)
+    return categories_result(session, dispatch_categories(session, settings, shop).id)
 
 
-def _dispatch_categories(session, settings, shop):
+def dispatch_categories(session, settings, shop):
     try:
         return new_dispatch(session, shop, 'categories', {}, direct=settings.direct_rpa_enabled)
     except DomainError as error:
@@ -312,7 +315,7 @@ def refresh_missing_categories(session, settings, routes):
             item.update(state='busy', reason='WAITING_FOR_WORKER')
             continue
         try:
-            row = _dispatch_categories(session, settings, ready)
+            row = dispatch_categories(session, settings, ready)
         except DomainError as error:
             if error.status != 409:
                 raise

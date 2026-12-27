@@ -58,7 +58,7 @@ def usable_tree(row):
         return None
 
 
-def _matches(conditions, tree):
+def matches_category(conditions, tree):
     try:
         validate_category_path(conditions, tree.platform_shop_id, tree)
     except SelectionMappingError:
@@ -82,7 +82,7 @@ def plan_coverage(session, principal, trees, statuses):
             entry['state'] = 'invalid'
             continue
         shop_id = conditions.platform_shop_id
-        matches = [key for key, tree in trees.items() if _matches(conditions, tree)]
+        matches = [key for key, tree in trees.items() if matches_category(conditions, tree)]
         status = statuses.get(shop_id, 'unavailable')
         if shop_id in trees:
             status = 'matched' if shop_id in matches else 'not_visible'

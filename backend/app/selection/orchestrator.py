@@ -1,5 +1,6 @@
 """Advance persisted selection runs using bounded, task-scoped Worker requests."""
 import asyncio
+from collections import Counter
 from datetime import UTC, date, datetime
 import logging
 import time
@@ -7,10 +8,12 @@ from uuid import uuid4
 
 from sqlalchemy import or_, select
 
-from app.selection.category_catalog import category_tree, latest_response, usable_tree
+from app.selection.category_catalog import active_query, category_tree, latest_response, matches_category, usable_tree
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
-from app.selection.execution import ACTIVE_DISPATCH_STATES, choose_shop, new_dispatch, submit_creating_dispatches
-from app.selection.models import SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
+from app.selection.execution import (ACTIVE_DISPATCH_STATES, choose_shop, dispatch_categories, new_dispatch,
+                                     submit_creating_dispatches)
+from app.selection.models import (SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem,
+                                  SelectionRun, SelectionScheduleRun)
 from app.selection.request_mapping import SelectionMappingError, prepare_selection, validate_category_path
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
@@ -90,14 +93,69 @@ def _ensure_categories(session, settings, run, shop):
         else:
             new_dispatch(session, shop, 'categories', {}, run.id, direct=settings.direct_rpa_enabled)
         return
+    _use_categories(session, run, shop, cached, now)
+
+
+def _use_categories(session, run, shop, cached, now, *, routed_from=None):
+    request = {'operation': 'categories', 'sourceQueryId': cached.id}
+    if routed_from:
+        # Persist routing and the verified tree together. Never edit the schedule/strategy.
+        request.update(routedFromShopId=routed_from, routeReason='CATEGORY_NOT_VISIBLE')
+        run.conditions = {**run.conditions, 'platformShopId': shop.platform_shop_id}
     session.add(SelectionDispatch(id=str(uuid4()), run_id=run.id, device_id=shop.device_id,
         local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='categories',
-        request={'operation': 'categories', 'sourceQueryId': cached.id}, state='success', result=cached.result,
+        request=request, state='success', result=cached.result,
         created_at=now, updated_at=now))
     run.state, run.error_code, run.updated_at = 'running', None, now
     from app.reporting.events import selection_status
     selection_status(session, run)
     session.commit()
+
+
+def _route_scheduled(session, settings, run, conditions, shops):
+    """Only a confirmed path mismatch before the first rank can change a scheduled run."""
+    original = conditions.platform_shop_id
+    if not original or not session.scalar(select(SelectionScheduleRun.id).where(
+            SelectionScheduleRun.submission_key == run.submission_key,
+            SelectionScheduleRun.operations_run_id == run.id, SelectionScheduleRun.state == 'sent')):
+        return False
+
+    if not shops:
+        return True  # No current inventory. Wait for the selected workstation to reconnect.
+    now = int(time.time())
+    matched, missing = {}, []
+    refreshing = False
+    for shop in shops:
+        if shop.platform_shop_id == original:
+            continue
+        if active_query(session, shop):
+            refreshing = True
+            continue
+        latest = latest_response(session, shop, now)
+        if latest is None:
+            missing.append(shop)
+            continue
+        tree = usable_tree(latest)
+        if tree and matches_category(conditions, tree):
+            matched[shop] = latest
+
+    if not matched:
+        if refreshing:
+            return True
+        if not missing:
+            return False
+    # Include reservations by earlier runs that haven't dispatched their first page yet.
+    loads = Counter(session.scalars(select(SelectionRun.conditions['platformShopId'].as_string())
+                                    .where(SelectionRun.state.in_(('queued', 'running')))))
+    chosen = choose_shop(session, list(matched) or missing, loads=loads,
+                         interval=settings.shop_interval_seconds, interval_max=settings.shop_interval_max_seconds,
+                         device_limit=settings.compass_basic_device_limit)
+    if chosen is not None:
+        if matched:
+            _use_categories(session, run, chosen, matched[chosen], now, routed_from=original)
+        else:
+            dispatch_categories(session, settings, chosen)
+    return True
 
 
 def _shop_for_step(shops, step):
@@ -153,15 +211,15 @@ def _advance(session, settings, run_id, shops):
         _ensure_categories(session, settings, run, shop)
         return
     category_step = successful[-1]
-    try:
-        data = category_step.result['data']
-        tree = category_tree(category_step.platform_shop_id, data)
-        validate_category_path(conditions, category_step.platform_shop_id, tree)
-        category_names = _category_names(data['nodes'])
-    except (KeyError, TypeError, ValueError, SelectionMappingError):
+    tree = usable_tree(category_step)
+    if tree is None or not matches_category(conditions, tree):
+        before_rank = not any(step.operation == 'rank' for step in steps)
+        if tree and before_rank and _route_scheduled(session, settings, run, conditions, shops):
+            return
         _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
         session.commit()
         return
+    category_names = _category_names(category_step.result['data']['nodes'])
 
     # Consume each Worker result once; results are not automatically added to the candidate pool.
     for step in steps:
