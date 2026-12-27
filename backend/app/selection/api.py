@@ -10,7 +10,11 @@ from sqlalchemy import select
 
 from app.selection.schemas import BasicSubmission, CandidateCreate, CandidateMove, CandidateSelection, CategoryQueryInput, CollectionOptions, DirectRunSubmission, GroupCreate, GroupRename, LedgerBinding, RunSubmission, ScheduleUpdate, ScheduledSubmission, SourceDecision, StrategyCreate, StrategyUpdate
 from app.selection.basic import create_basic_request, read_basic_request
-from app.selection.execution import categories_result, create_categories, create_direct_run, create_run, recent_runs, run_read, run_result, selection_shops
+from app.selection.category_catalog import catalog
+from app.selection.execution import (
+    categories_result, create_categories, create_direct_run, create_run, recent_runs,
+    refresh_missing_categories, run_read, run_result, selection_routes, selection_shops,
+)
 from app.selection.center_client import CenterClient, CenterError
 from app.selection.models import SelectionRun, Strategy
 from app.selection.collector import status as collection_status, submit as submit_collection
@@ -336,6 +340,29 @@ async def mapped_selection_shops(request: Request, svc: Service,
         principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
     return await selection_shops(request.app.state.settings,
                                  transport=getattr(request.app.state, 'center_transport', None))
+
+
+@router.get('/selection-categories')
+async def category_catalog(request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.read'))],
+        include_plans: bool = Query(False, alias='includePlans')):
+    if not principal.has('selection.run'):
+        raise DomainError(403, '当前 Token 没有查看选品店铺的权限')
+    if include_plans and not (principal.has('strategy.read') and principal.has('strategy.schedule')):
+        raise DomainError(403, '当前 Token 没有查看选品策略和定时计划的权限')
+    settings = request.app.state.settings
+    if include_plans and not settings.local_schedule_enabled:
+        raise DomainError(503, '运营中心本地定时选品尚未启用')
+    shops = await selection_routes(settings, transport=getattr(request.app.state, 'center_transport', None))
+    return catalog(svc.session, shops, plans_for=principal if include_plans else None)
+
+
+@router.post('/selection-categories/refresh', status_code=202)
+async def refresh_catalog(request: Request, svc: Service,
+        principal: Annotated[Principal, Depends(require_permission('selection.run'))]):
+    settings = request.app.state.settings
+    routes = await selection_routes(settings, transport=getattr(request.app.state, 'center_transport', None))
+    return refresh_missing_categories(svc.session, settings, routes)
 
 
 @router.post('/selection-categories', status_code=202)

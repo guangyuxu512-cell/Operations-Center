@@ -112,7 +112,7 @@ def test_direct_run_uses_existing_rank_flow_without_basic_dispatch(tmp_path):
         run_id = create_direct_run(session, settings, conditions, str(uuid4()), end_date=end_date)['runId']
         session.add(SelectionDispatch(id=str(uuid4()),device_id=shop.device_id,local_shop_id=shop.local_shop_id,
             platform_shop_id=shop.platform_shop_id,operation='categories',request={'operation':'categories'},
-            state='success',result={'data':tree},created_at=now-5,updated_at=now-5))
+            center_task_id=str(uuid4()), state='success',result={'data':tree},created_at=now-120,updated_at=now-120))
         session.commit()
         _advance(session,settings,run_id,[shop])
         attached = session.scalar(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id,
