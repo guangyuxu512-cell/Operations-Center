@@ -64,15 +64,23 @@ def pending(scope, after=None):
     return query.order_by(MarketingRun.created_at, MarketingRun.id).limit(20)
 
 
+def pending_shops(since):
+    # Same partial index as pending(). A run is committed only after marketing.write,
+    # the current device/shop mapping and a final permission check at enqueue.
+    return select(MarketingRun.platform_shop_id).where(
+        text(LEDGER_PENDING), MarketingRun.created_at >= since).distinct()
+
+
 def project(session, scope, run):
     ids = links.products(run)
     if not ids or len(set(ids)) != len(ids):
         raise ValueError('invalid product set')
-    execution = session.scalar(select(RpaTask.id).where(RpaTask.kind == 'marketing',
+    job = session.execute(select(RpaTask.id, RpaTask.request).where(RpaTask.kind == 'marketing',
         RpaTask.dispatch_id == run.id, RpaTask.device_id == run.device_id,
-        RpaTask.platform_shop_id == scope.shopId, RpaTask.local_shop_id == run.local_shop_id))
-    if not execution:
+        RpaTask.platform_shop_id == scope.shopId, RpaTask.local_shop_id == run.local_shop_id)).one_or_none()
+    if not job or job.request.get('correlation_id') != run.id or job.request.get('operation') != run.operation:
         raise ValueError('missing original execution')
+    execution = job.id
     if scope.automatic:
         matches = links.matches(session, scope.shopId, ids, run.request_key, run.id)
     else:
@@ -148,6 +156,12 @@ def reconcile(database, settings, cursors):
         return
     policy = Policy.model_validate_json(settings.ledger_policy_file.read_bytes())
     legacy, dynamic = scopes(policy)
+    since = settings.ledger_shop_since
+    if since and policy.promotionSince:
+        since = max(since, policy.promotionSince)
+        with database.sessions.begin() as session:
+            for shop in session.scalars(pending_shops(since)):
+                dynamic.setdefault(shop, Scope(shop, since, None, automatic=True))
     for shop, scope in (legacy | dynamic).items():
         with database.sessions.begin() as session:
             if database.backend == 'postgresql':
@@ -156,7 +170,11 @@ def reconcile(database, settings, cursors):
                 if not session.scalar(select(text('pg_try_advisory_xact_lock(130039)'))):
                     return
             start = min((s for s in (legacy.get(shop), scope) if s), key=lambda s: s.since)
-            rows = session.scalars(pending(start, cursors.get(shop))).all()
+            query = pending(start, cursors.get(shop))
+            if scope.automatic and shop in legacy:
+                query = query.where(or_(MarketingRun.created_at < policy.promotionSince,
+                                        MarketingRun.created_at >= scope.since))
+            rows = session.scalars(query).all()
             for run in rows:
                 try:
                     with session.begin_nested():
@@ -165,6 +183,7 @@ def reconcile(database, settings, cursors):
                     log.warning('Marketing ledger pending recheck (%s)', type(exc).__name__)
             # A damaged record cannot starve unrelated orders. Only committed checkpoints skip work.
             cursors[shop] = (rows[-1].created_at, rows[-1].id) if len(rows) == 20 else None
-    if dynamic:
+    if dynamic or since and policy.promotionSince:
         with database.sessions.begin() as session:
-            cursors['links'] = links.follow_links(session, cursors.get('links'), list(dynamic), policy.promotionSince)
+            cursors['links'] = links.follow_links(session, cursors.get('links'), list(dynamic),
+                                                  policy.promotionSince, since)
