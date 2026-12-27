@@ -41,7 +41,7 @@ def state(tmp_path):
                              enabled=True, version=1, created_at=now, updated_at=now))
         session.add(SelectionDispatch(id=str(uuid4()), device_id=shop.device_id, local_shop_id=shop.local_shop_id,
             platform_shop_id=shop.platform_shop_id, operation='categories', request={'operation':'categories'},
-            state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
+            center_task_id=str(uuid4()), state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
     with database.sessions() as session:
         run_id = create_run(session, settings, strategy_id, str(uuid4()), 1)['runId']
     yield database, settings, shop, run_id
@@ -84,7 +84,7 @@ def category_tree():
         {'category_id': '101', 'name': '类目', 'children': []}]}]}
 
 
-def test_rank_run_requires_existing_shop_category_tree_without_creating_category_task(state):
+def test_missing_tree_requests_only_categories_before_ranking(state):
     database, _settings, shop, run_id = state
     with database.sessions.begin() as session:
         for row in session.scalars(select(SelectionDispatch).where(SelectionDispatch.operation == 'categories')).all():
@@ -92,8 +92,9 @@ def test_rank_run_requires_existing_shop_category_tree_without_creating_category
     advance(state, [shop])
     with database.sessions() as session:
         run = session.get(SelectionRun, run_id)
-        assert (run.state, run.error_code) == ('failed', 'CATEGORY_CACHE_MISSING')
-        assert not session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id)).all()
+        assert (run.state, run.error_code) == ('running', None)
+        task = session.scalars(select(SelectionDispatch).where(SelectionDispatch.run_id == run_id)).one()
+        assert task.operation == 'categories' and task.state == 'creating'
 
 
 def test_strategy_fetches_rank_only_without_adding_candidates(state):
@@ -255,7 +256,7 @@ def test_new_rank_dispatch_is_submitted_in_the_same_scheduler_tick(state, monkey
 
 def test_same_run_pagination_uses_short_interval_other_tasks_long_interval(state, monkeypatch):
     database, _settings, shop, run_id = state
-    now = 1000
+    now = int(time.time()) + 120
     monkeypatch.setattr('app.selection.execution.time.time', lambda: now)
     with database.sessions.begin() as session:
         session.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, center_task_id=str(uuid4()),
@@ -292,7 +293,7 @@ def test_offline_category_worker_uses_other_shops_cached_tree_without_category_t
         now = int(time.time())
         session.add(SelectionDispatch(id=str(uuid4()), device_id=other.device_id, local_shop_id=other.local_shop_id,
             platform_shop_id=other.platform_shop_id, operation='categories', request={'operation':'categories'},
-            state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
+            center_task_id=str(uuid4()), state='success', result={'data':category_tree()}, created_at=now-5, updated_at=now-5))
     advance(state)
     finish(state, 'categories', category_tree())
     advance(state, [other])

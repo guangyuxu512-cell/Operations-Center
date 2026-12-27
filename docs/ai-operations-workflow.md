@@ -2,6 +2,23 @@
 
 运营中心 API Base：`https://center.mysiyuai.top/operations/api/v1`。认证使用运营中心独立 API Token；凭据由运行环境安全提供，不写进手册、结果或日志。商品库仍使用自己的 Token。
 
+## 罗盘类目与 AI 分配
+
+先按平台店铺编号查类目，再决定用哪家店选品。能看到类目，只代表罗盘返回了这条路径。是否能取到榜单，以当次平台结果为准。以下请求沿用运营中心的鉴权方式。
+
+1. 调用 `POST /api/v1/selection-categories/refresh`，无需请求体，需要 `selection.run`。只对已核验且缺少有效类目的店铺补查。命中缓存或已有查询时复用。忙碌的店返回 `busy`，不打断原任务。已有明确失败的店保留失败原因，不在批量查询中反复试。这个接口只查类目，不跑榜单、不入池。
+2. 用 `GET /api/v1/selection-categories` 看 `shops`。沿用查看选品结果和店铺列表所需的 `selection.read`、`selection.run`。每店返回 `platformShopId`、`shopName`、`state`。成功时按 `queryId` 调用 `GET /api/v1/selection-categories/{queryId}` 取这家店的 `data.nodes`，逐级读取 `category_id`、`name` 和 `children`。行业根节点存在时，根编号作为 `industryId`，其下完整路径作为 `categoryIds`。没有行业根节点时使用 `data.industry_id`。
+3. 对已有计划直接用 `GET /api/v1/selection-categories?includePlans=true`。另需 `strategy.read` 与 `strategy.schedule`。只列有权查看且已启用的本地定时计划。每一行的 `platformShopId` 是原店，`matchingShopIds` 是当前能看到完整路径的店铺编号。用 `shops` 对应店名。AI 自行选择店铺，接口不修改计划、不改派、不创建选品任务。
+4. `matched` 表示原店匹配，`not_visible` 表示原店当前没有这条完整路径。缺少记录 `missing`、不可用 `unavailable`、查询中 `creating/pending/running`、数据异常 `invalid`、查询失败 `failed` 都不能当成无类目。查失败时看 `reason` 与 `platformCode`，不凭错误码猜关权。查询中先按原编号读结果。核实后如需单独重查失败的店，调用 `POST /api/v1/selection-categories`，请求体示例为 `{"platformShopId":"123"}`。
+
+下面是一个原店看不到、另两家店可见的示例。
+
+```json
+{"scheduleId":"…","strategyId":"…","platformShopId":"123","industryId":"7","categoryIds":["101","202"],"state":"not_visible","matchingShopIds":["456","789"]}
+```
+
+正常选品开工时，若接单工作站的本机店铺没有可用记录，自动先查类目。按设备、本机店铺和平台店铺核对同一份真实回执，`fetchedAt` 和 `expiresAt` 为 Unix 秒，有效期 24 小时。历史任务复制的类目不续期。每次查询不重跑计划。已开工的榜单沿用该轮已核验的类目。
+
 ## 长期策略自动入候选池
 
 先调用 `GET /capabilities`，确认 `selectionExecution` 和 `selectionAutoWriteback` 都为 true。`GET /groups` 读取分组，长期策略的 `targetGroupId` 指定目标候选分组；省略时为“待采集”。创建 `POST /strategies` 或带 `expectedVersion` 更新 `PUT /strategies/{strategyId}` 时设置 `autoWriteback: true`。Token 需要相应的 `strategy.read`、`strategy.write`、`group.read` 等权限，只能选择自身范围内的分组。旧策略的自动入池默认关闭，临时选品不自动入池。

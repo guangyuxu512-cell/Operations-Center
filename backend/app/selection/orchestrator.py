@@ -7,10 +7,11 @@ from uuid import uuid4
 
 from sqlalchemy import or_, select
 
+from app.selection.category_catalog import category_tree, latest_response, usable_tree
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
 from app.selection.execution import ACTIVE_DISPATCH_STATES, choose_shop, new_dispatch, submit_creating_dispatches
 from app.selection.models import SelectionBasicItem, SelectionBasicRequest, SelectionDispatch, SelectionItem, SelectionRun
-from app.selection.request_mapping import CategoryNode, SelectionMappingError, ShopCategories, prepare_selection, validate_category_path
+from app.selection.request_mapping import SelectionMappingError, prepare_selection, validate_category_path
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
 
@@ -50,17 +51,6 @@ def _exhausted(failures, shops):
     return bool(eligible) and eligible.issubset(attempted)
 
 
-def _nodes(raw, depth=0):
-    if depth > 8 or not isinstance(raw, list):
-        raise SelectionMappingError('CATEGORY_TREE_INVALID')
-    nodes = []
-    for value in raw:
-        if not isinstance(value, dict) or not isinstance(value.get('category_id'), str) or not isinstance(value.get('name'), str):
-            raise SelectionMappingError('CATEGORY_TREE_INVALID')
-        nodes.append(CategoryNode(value['category_id'], tuple(_nodes(value.get('children'), depth + 1))))
-    return nodes
-
-
 def _category_names(raw, prefix=(), output=None):
     output = {} if output is None else output
     for node in raw:
@@ -88,24 +78,21 @@ def _fail_rank(session, run, code):
         _fail(run, code)
 
 
-def _cached_categories(session, shop):
-    return session.scalar(select(SelectionDispatch).where(
-        SelectionDispatch.device_id == shop.device_id, SelectionDispatch.local_shop_id == shop.local_shop_id,
-        SelectionDispatch.platform_shop_id == shop.platform_shop_id, SelectionDispatch.operation == 'categories',
-        SelectionDispatch.state == 'success')
-        .order_by(SelectionDispatch.updated_at.desc()).limit(1))
-
-
-def _attach_cached_categories(session, run, shop):
-    cached = _cached_categories(session, shop)
-    if not cached or not isinstance(cached.result, dict) or not isinstance(cached.result.get('data'), dict):
-        _fail(run, 'CATEGORY_CACHE_MISSING')
-        session.commit()
-        return
+def _ensure_categories(session, settings, run, shop):
     now = int(time.time())
+    cached = latest_response(session, shop, now)
+    if not usable_tree(cached):
+        # Other plans already waiting when this shop was refused share that
+        # result. A subsequent request or new round can try again.
+        if cached and cached.state == 'failed' and cached.updated_at >= run.created_at:
+            _fail_rank(session, run, cached.error_code or 'CATEGORY_REQUEST_FAILED')
+            session.commit()
+        else:
+            new_dispatch(session, shop, 'categories', {}, run.id, direct=settings.direct_rpa_enabled)
+        return
     session.add(SelectionDispatch(id=str(uuid4()), run_id=run.id, device_id=shop.device_id,
         local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='categories',
-        request={'operation': 'categories'}, state='success', result=cached.result,
+        request={'operation': 'categories', 'sourceQueryId': cached.id}, state='success', result=cached.result,
         created_at=now, updated_at=now))
     run.state, run.error_code, run.updated_at = 'running', None, now
     from app.reporting.events import selection_status
@@ -152,7 +139,7 @@ def _advance(session, settings, run_id, shops):
     if not successful:
         failed = [step for step in categories if step.state == 'failed']
         if failed and (failed[-1].error_code not in _REASSIGNABLE or _exhausted(failed, ranking_shops)):
-            _fail(run, failed[-1].error_code or 'CATEGORY_REQUEST_FAILED')
+            _fail_rank(session, run, failed[-1].error_code or 'CATEGORY_REQUEST_FAILED')
             session.commit()
             return
         excluded = {step.platform_shop_id for step in failed}
@@ -163,12 +150,12 @@ def _advance(session, settings, run_id, shops):
             run.error_code = unavailable_code
             session.commit()
             return
-        _attach_cached_categories(session, run, shop)
+        _ensure_categories(session, settings, run, shop)
         return
     category_step = successful[-1]
     try:
         data = category_step.result['data']
-        tree = ShopCategories(category_step.platform_shop_id, data['industry_id'], tuple(_nodes(data['nodes'])))
+        tree = category_tree(category_step.platform_shop_id, data)
         validate_category_path(conditions, category_step.platform_shop_id, tree)
         category_names = _category_names(data['nodes'])
     except (KeyError, TypeError, ValueError, SelectionMappingError):
@@ -253,13 +240,13 @@ def _advance(session, settings, run_id, shops):
                     run.error_code = unavailable_code
                     session.commit()
                     return
-                _attach_cached_categories(session, run, shop)
+                _ensure_categories(session, settings, run, shop)
                 return
             category_step = other[-1]
             try:
                 other_data = category_step.result['data']
                 validate_category_path(conditions, category_step.platform_shop_id,
-                    ShopCategories(category_step.platform_shop_id, other_data['industry_id'], tuple(_nodes(other_data['nodes']))))
+                    category_tree(category_step.platform_shop_id, other_data))
             except (KeyError, TypeError, ValueError, SelectionMappingError):
                 _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
                 session.commit()
@@ -275,13 +262,13 @@ def _advance(session, settings, run_id, shops):
                     run.error_code = 'WAITING_FOR_WORKER'
                     session.commit()
                     return
-                _attach_cached_categories(session, run, shop)
+                _ensure_categories(session, settings, run, shop)
                 return
             category_step = available[-1]
             try:
                 other_data = category_step.result['data']
                 validate_category_path(conditions, category_step.platform_shop_id,
-                    ShopCategories(category_step.platform_shop_id, other_data['industry_id'], tuple(_nodes(other_data['nodes']))))
+                    category_tree(category_step.platform_shop_id, other_data))
             except (KeyError, TypeError, ValueError, SelectionMappingError):
                 _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
                 session.commit()

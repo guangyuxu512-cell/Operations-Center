@@ -9,15 +9,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
+from app.selection.category_catalog import ACTIVE_DISPATCH_STATES, active_query, catalog, latest_response, usable_tree
 from app.selection.center_client import CenterClient, CenterError, EligibleShop
 from app.selection.models import Group, READY_GROUP_ID, SelectionDispatch, SelectionItem, SelectionRun, Strategy
 from app.selection.request_mapping import SelectionMappingError, prepare_selection
 from app.selection.schemas import StrategyConditions
 from app.selection.service import DomainError
-
-
-ACTIVE_DISPATCH_STATES = ('creating', 'pending', 'running')
-CATEGORY_CACHE_SECONDS = 24 * 60 * 60
 
 
 def run_read(row: SelectionRun) -> dict:
@@ -244,23 +241,24 @@ def new_dispatch(session: Session, shop: EligibleShop, operation: str, values: d
     return row
 
 
-async def selection_shops(settings: Settings, *, transport=None) -> dict:
+async def selection_routes(settings: Settings, *, transport=None):
     if not settings.selection_enabled:
         raise DomainError(503, 'Worker 选品尚未启用')
     try:
         mapped = await CenterClient(settings, transport=transport).mapped_shops()
     except CenterError:
         raise DomainError(503, '中控设备清单暂不可用') from None
-    # One platform store may be mapped on multiple PCs. It is selectable if any
-    # authorised Worker can use it; no device-to-store binding is persisted here.
+    # Same per-shop tie-break as choose_shop, independent of inventory order.
     unique = {}
-    for shop in mapped:
-        current = unique.get(shop.platform_shop_id)
-        if current is None or (shop.available and not current.available):
-            unique[shop.platform_shop_id] = shop
+    for shop in sorted(mapped, key=lambda s: (not s.available, s.device_id, s.local_shop_id)):
+        unique.setdefault(shop.platform_shop_id, shop)
+    return sorted(unique.values(), key=lambda item: (item.shop_name, item.platform_shop_id))
+
+
+async def selection_shops(settings: Settings, *, transport=None) -> dict:
+    shops = await selection_routes(settings, transport=transport)
     return {'shops': [{'platformShopId': shop.platform_shop_id, 'shopName': shop.shop_name,
-                       'available': shop.available, 'reason': shop.reason}
-                      for shop in sorted(unique.values(), key=lambda item: (item.shop_name, item.platform_shop_id))]}
+                       'available': shop.available, 'reason': shop.reason} for shop in shops]}
 
 
 async def create_categories(session: Session, settings: Settings, *, platform_shop_id: str | None = None, transport=None) -> dict:
@@ -276,21 +274,52 @@ async def create_categories(session: Session, settings: Settings, *, platform_sh
             raise DomainError(409, '所选店铺当前没有可用的罗盘会话')
     if not shops:
         raise DomainError(503, '没有可用的 Worker 店铺')
-    now = int(time.time())
-    for shop in shops:
-        cached = session.scalar(select(SelectionDispatch).where(
-            SelectionDispatch.device_id == shop.device_id, SelectionDispatch.local_shop_id == shop.local_shop_id,
-            SelectionDispatch.platform_shop_id == shop.platform_shop_id, SelectionDispatch.operation == 'categories',
-            SelectionDispatch.state == 'success', SelectionDispatch.updated_at >= now - CATEGORY_CACHE_SECONDS)
-            .order_by(SelectionDispatch.updated_at.desc()).limit(1))
-        if cached and isinstance(cached.result, dict) and isinstance(cached.result.get('data'), dict):
-            return {'queryId': cached.id, 'state': cached.state, 'data': cached.result['data']}
     shop = choose_shop(session, shops, interval=settings.shop_interval_seconds,
                        interval_max=settings.shop_interval_max_seconds, device_limit=settings.compass_basic_device_limit)
+    target = shop or min(shops, key=lambda s: (s.device_id, s.local_shop_id))
+    pending = active_query(session, target)
+    if pending:
+        return categories_result(session, pending.id)
+    cached = latest_response(session, target, int(time.time()))
+    if usable_tree(cached):
+        return categories_result(session, cached.id)
     if shop is None:
         raise DomainError(503, '可用店铺正在执行任务，请稍后重试')
-    row = new_dispatch(session, shop, 'categories', {}, direct=settings.direct_rpa_enabled)
-    return {'queryId': row.id, 'state': row.state, 'data': None}
+    return categories_result(session, _dispatch_categories(session, settings, shop).id)
+
+
+def _dispatch_categories(session, settings, shop):
+    try:
+        return new_dispatch(session, shop, 'categories', {}, direct=settings.direct_rpa_enabled)
+    except DomainError as error:
+        # The existing per-shop unique index arbitrates simultaneous refreshes.
+        row = active_query(session, shop) if error.status == 409 else None
+        if not row:
+            raise
+        return row
+
+
+def refresh_missing_categories(session, settings, routes):
+    """One demand refresh for AI. Never probe unverified shops or replay refusals."""
+    summary = catalog(session, routes)
+    for shop, item in zip(routes, summary['shops'], strict=True):
+        if item['state'] not in ('missing', 'invalid'):
+            continue
+        ready = choose_shop(session, [shop], interval=settings.shop_interval_seconds,
+                            interval_max=settings.shop_interval_max_seconds,
+                            device_limit=settings.compass_basic_device_limit)
+        if not ready:
+            item.update(state='busy', reason='WAITING_FOR_WORKER')
+            continue
+        try:
+            row = _dispatch_categories(session, settings, ready)
+        except DomainError as error:
+            if error.status != 409:
+                raise
+            item.update(state='busy', reason='WAITING_FOR_WORKER')
+            continue
+        item.update(queryId=row.id, state=row.state, reason=None)
+    return summary
 
 
 def categories_result(session: Session, query_id: str) -> dict:
@@ -298,7 +327,9 @@ def categories_result(session: Session, query_id: str) -> dict:
     if row is None or row.operation != 'categories':
         raise DomainError(404, '类目任务不存在')
     result = row.result if isinstance(row.result, dict) else {}
-    return {'queryId': row.id, 'state': row.state, 'data': result.get('data'),
+    return {'queryId': row.id, 'platformShopId': row.platform_shop_id, 'state': row.state,
+            'fetchedAt': row.updated_at if row.center_task_id and row.state == 'success' else None,
+            'data': result.get('data'),
             'errorCode': row.error_code, 'platformCode': result.get('platform_code')}
 
 
