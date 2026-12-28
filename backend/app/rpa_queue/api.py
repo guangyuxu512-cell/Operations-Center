@@ -88,6 +88,7 @@ def _workstation(instance, generation):
 class VerifiedShop(Input):
     local: str = Field(pattern=r'^[\w-]{1,160}$')
     platform: jiancent.ID
+    searchable: bool = Field(default=True, strict=True)
 
 
 class VerifiedPool(Input):
@@ -125,8 +126,9 @@ async def report_pool(request: Request, response: Response, session: Annotated[S
         except CenterError:
             raise HTTPException(503, '暂无法核对工作站绑定') from None
         pairs = [pair for pair in pairs if pair in inventory]
+    empty = {s.platform for s in report.shops if not s.searchable}
     accepted = await worker_transaction(session, jiancent_pool.publish, scope, str(binding[0]),
-                                        binding[1], report.sequence, pairs, int(time.time()))
+                                        binding[1], report.sequence, pairs, int(time.time()), empty)
     if not accepted:
         raise HTTPException(409, '工作站快照已过期')
     response.headers['Cache-Control'] = 'no-store'

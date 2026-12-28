@@ -231,3 +231,80 @@ def test_postgres_pool_migration_with_empty_and_live_state(sourcing_database_url
                 module.downgrade()
     finally:
         engine.dispose()
+
+
+def test_catalog_empty_search_only_fresh_inventory_and_rollback(site):
+    c, url, a, w, body, sessions = setup(site)
+    empty = [dict(x, searchable=False) for x in SHOPS]
+    assert report(c, w, 1, [dict(SHOPS[0], searchable='false')]).status_code == 422
+    assert report(c, w, 1, [*empty[:4], SHOPS[4]]).json()['shopCount'] == 5
+    pool = c.get(POOL, headers=a).json()
+    assert (pool['shopCount'], pool['readyCount']) == (5, 1)
+    assert [s['state'] for s in pool['shops']] == ['no_product'] * 4 + ['ready']
+    original = c.post(url, headers=a, json=body).json()
+    image = claim(c, live(w, 1))
+    assert image['local_shops'][0]['platform_shop_id'] == SHOPS[4]['platform']
+    assert report(c, w, 2, empty).status_code == 200
+    assert report(c, w, 1, SHOPS).status_code == 409
+    assert c.get(POOL, headers=a).json()['readyCount'] == 0
+    for _ in range(2):
+        assert send(c, w, image, dict(status='success', result=FOUND)).status_code == 200
+    assert c.post(url, headers=a, json=body).json()['taskId'] == image['task_id']
+    fresh = dict(body, requestId=str(uuid4()))
+    stopped = c.post(url, headers=a, json=fresh)
+    assert stopped.status_code == 409 and 'JC_PRODUCT' in stopped.text
+    quote = dict(operation='preview', requestId=str(uuid4()), searchId=image['task_id'],
+                 offerId=OFFER, skuId=SKU, ledgerTaskId=original['ledgerTaskId'])
+    assert c.post(url, headers=a, json=quote).status_code == 202
+    price = claim(c, live(w, 2))
+    assert price['local_shops'] == image['local_shops']
+    assert send(c, w, price, dict(status='success', result=QUOTE)).status_code == 200
+    assert report(c, w, 3, [SHOPS[0], *empty[1:]]).status_code == 200
+    assert c.post(url, headers=a, json=fresh).status_code == 202
+    assert c.post(DIRECT + '/claim', headers=live(w, 2)).status_code == 204
+    job = claim(c, live(w, 3))
+    assert job['local_shops'][0]['platform_shop_id'] == SHOP
+    assert send(c, w, job, dict(status='success', result=EMPTY)).status_code == 200
+    assert report(c, w, 4, SHOPS).status_code == 200
+    assert c.get(POOL, headers=a).json()['readyCount'] == 5
+    with sessions.begin() as s:
+        assert s.get(JiancentPoolSnapshot, w['X-Device-ID']).shops[0] == ['local', SHOP]
+        assert s.query(Task).filter_by(kind='sourcing').count() == 1
+        assert s.query(RpaTask).count() == 3
+
+
+def test_catalog_empty_before_claim_and_first_sync(site):
+    c, url, a, w, body, sessions = setup(site)
+    report(c, w, 1, SHOPS[:1])
+    first = c.post(url, headers=a, json=body).json()
+    report(c, w, 2, [dict(SHOPS[0], searchable=False)])
+    assert c.post(DIRECT + '/claim', headers=live(w, 2)).status_code == 204
+    read = c.post(url, headers=a, json=body).json()
+    assert read['taskId'] == first['taskId'] and read['receipt']['error'] == 'JC_PRODUCT'
+    report(c, w, 3, [dict(SHOPS[0], searchable=True)])
+    assert c.post(url, headers=a, json=dict(body, requestId=str(uuid4()))).status_code == 202
+    assert claim(c, live(w, 3))['local_shops'][0]['platform_shop_id'] == SHOP
+
+
+def test_catalog_becomes_empty_after_claim_single_handoff_and_same_ledger(site):
+    c, url, a, w, body, sessions = setup(site)
+    report(c, w, 1, [*SHOPS[:2], dict(SHOPS[2], searchable=False)])
+    original = c.post(url, headers=a, json=body).json()
+    image = claim(c, live(w, 1))
+    assert image['local_shops'][0]['platform_shop_id'] == SHOP
+    report(c, w, 2, [dict(SHOPS[0], searchable=False), SHOPS[1], dict(SHOPS[2], searchable=False)])
+    reject = dict(status='failed', error_code='JC_PRODUCT', error_message='暂无可用商品')
+    for _ in range(2):
+        assert send(c, w, image, reject).status_code == 200
+    nxt = c.post(url, headers=a, json=body).json()['receipt']['nextTaskId']
+    moved = claim(c, live(w, 2))
+    assert moved['task_id'] == nxt and moved['input']['img'] == image['input']['img']
+    assert moved['local_shops'][0]['platform_shop_id'] == SHOPS[1]['platform']
+    for _ in range(2):
+        assert send(c, w, moved, reject).status_code == 200
+    assert c.post(DIRECT + '/claim', headers=live(w, 2)).status_code == 204
+    with sessions.begin() as s:
+        assert s.query(Task).filter_by(kind='sourcing').count() == 1
+        ledger = s.get(Task, original['ledgerTaskId'])
+        assert not ledger.detail['openReads'] and ledger.state not in ('completed', 'failed')
+        assert s.query(RpaTask).filter_by(kind='jiancent').count() == 2

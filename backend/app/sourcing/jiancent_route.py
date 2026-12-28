@@ -226,6 +226,8 @@ def start(candidate_id: UUID, body: PictureSearch | QuoteRequest, request: Reque
 
     if not scope.shops:
         raise DomainError(503, '暂无已核验的智能店长店铺，请检查工作站登录')
+    if isinstance(body, PictureSearch) and not scope.can_search():
+        raise DomainError(409, 'JC_PRODUCT：暂无已同步可用于图搜的本店商品，未发起图搜')
     cap = session.get(CapturedProduct, c.id)
     if not cap:
         raise DomainError(409, '候选商品缺少采集资料')
@@ -342,13 +344,17 @@ def received(session, task, terminal, settings):
     elif error:
         # Only a definitive shop-local refusal can move the same image once.
         # Quotes are pinned to their source shop. Ambiguous and device limits stop here.
-        retry = error == 'JC_SHOP_LIMIT' if data.get('dataOnly') else error in SHOP_ERRORS and error != 'JC_IDENTITY'
-        other = any(shop != task.platform_shop_id for _, shop in scope.shops)
+        retry = (error in ('JC_SHOP_LIMIT', 'JC_PRODUCT') if data.get('dataOnly')
+                 else error in SHOP_ERRORS and error != 'JC_IDENTITY')
+        other = scope.can_search(task.platform_shop_id)
         if retry and data['operation'] == 'search' and other and not data.get('skipShop'):
             child = _queue(session, scope, _id(task.id, 'next'),
                            dict(data, skipShop=task.platform_shop_id, replaces=task.id))
             task.shadow_result = {**task.shadow_result, 'nextTaskId': child.id}
             observe(session, child, 'pending')
+        elif error == 'JC_PRODUCT' and data['operation'] == 'search':
+            # Proven pre-search condition, not an unknown submission or an AI decision.
+            observe(session, task, 'judgment')
         else:
             reason = {'JC_AUTH':'expired','JC_SESSION_LOST':'expired','JC_BINDING':'account',
                       'JC_COOLDOWN':'verify','CAPTURE_CHANGED':'changed'}.get(error, 'unconfirmed')

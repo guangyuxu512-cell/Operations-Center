@@ -54,7 +54,7 @@ class JiancentPoolSnapshot(Base):
     instance_id: Mapped[str] = mapped_column(String(36), nullable=False)
     generation: Mapped[int] = mapped_column(BigInteger, nullable=False)
     sequence: Mapped[int] = mapped_column(BigInteger, nullable=False)
-    shops: Mapped[list] = mapped_column(JSON, nullable=False)
+    shops: Mapped[list | dict] = mapped_column(JSON, nullable=False)
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 

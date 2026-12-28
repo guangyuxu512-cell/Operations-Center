@@ -26,6 +26,10 @@ class Pilot:
     full_page: bool = False
     snapshot: tuple[str, int, int] | None = None
     peer_device: str | None = None
+    no_products: frozenset[str] = frozenset()
+
+    def can_search(self, excluding=None):
+        return any(shop != excluding and shop not in self.no_products for _, shop in self.shops)
 
 
 def pilot(settings, *, background=False):
@@ -88,7 +92,7 @@ def _serialize(session, device):
                         {'device': 'jiancent:' + device})
 
 
-def publish(session, scope, instance, generation, sequence, pairs, now):
+def publish(session, scope, instance, generation, sequence, pairs, now, empty=()):
     _serialize(session, scope.device)
     row = session.get(JiancentPoolSnapshot, scope.device)
     if not row:
@@ -99,7 +103,11 @@ def publish(session, scope, instance, generation, sequence, pairs, now):
         # A delayed heartbeat cannot bring an expired or removed store back.
         return False
     row.instance_id, row.generation, row.sequence = instance, generation, sequence
-    row.batch_id, row.shops, row.updated_at = scope.batch, pairs, now
+    # Only inventory-verified shops in this exact heartbeat can report an empty catalog.
+    # The next heartbeat replaces the entire observation, including on client rollback.
+    missing = [shop for _, shop in pairs if shop in empty]
+    row.shops = dict(v=2, pairs=pairs, noProducts=missing) if missing else pairs
+    row.batch_id, row.updated_at = scope.batch, now
     session.flush()
     return True
 
@@ -110,8 +118,15 @@ def live(session, scope, now):
     row = session.get(JiancentPoolSnapshot, scope.device)
     if row is None or row.batch_id != scope.batch:
         return replace(scope, snapshot=None)
-    pairs = tuple(map(tuple, row.shops)) if 0 <= now - row.updated_at < FRESH else ()
-    return replace(scope, shops=pairs, snapshot=(row.instance_id, row.generation, row.sequence))
+    saved = row.shops if 0 <= now - row.updated_at < FRESH else []
+    empty = frozenset()
+    if isinstance(saved, dict):
+        if saved.get('v') != 2:
+            return replace(scope, shops=(), snapshot=None)
+        empty = frozenset(saved['noProducts'])
+        saved = saved['pairs']
+    return replace(scope, shops=tuple(map(tuple, saved)), no_products=empty,
+                   snapshot=(row.instance_id, row.generation, row.sequence))
 
 
 def permitted(scope, data):
@@ -123,7 +138,7 @@ def permitted(scope, data):
     return bool(item and item['version'] == data['captureVersion'] and data['candidateSkuId'] in item['skus'])
 
 
-def availability(session, scope, now, *, direct=False):
+def availability(session, scope, now, *, direct=False, search=True):
     """A read-only snapshot. Only assign() can reserve a shop for a particular request."""
     if not scope.shops:
         return []
@@ -153,6 +168,8 @@ def availability(session, scope, now, *, direct=False):
     for index, (_, shop) in enumerate(scope.shops, 1):
         until = max(device_until, paused.get(shop, 0))
         state = 'cooldown' if until else 'busy' if shop in busy else 'ready'
+        if search and shop in scope.no_products:
+            state = 'no_product'
         slots.append(dict(slot=index, state=state, cooldownUntil=until or None))
     return slots
 
@@ -178,7 +195,7 @@ def assign(session, scope, now, *, direct=False):
         return None
     scope = current
     ready = []
-    slots = availability(session, scope, now, direct=direct)
+    slots = availability(session, scope, now, direct=direct, search=False)
     for (local, shop), slot in zip(scope.shops, slots):
         if slot['state'] != 'ready':
             continue
@@ -206,7 +223,17 @@ def assign(session, scope, now, *, direct=False):
             job.shadow_result = {'error': 'JC_POOL_CHANGED', 'review': 'POOL_CHANGED'}
             observe(session, job, 'review', 'changed')
             continue
+        search = data['operation'] == 'search'
+        if search and scope.no_products and not scope.can_search(data.get('skipShop')):
+            # The last eligible catalog emptied while this read was waiting. No image was sent.
+            from app.sourcing.jiancent_route import observe
+            job.state, job.finished_at, job.updated_at = 'done', now, now
+            job.shadow_result = {'error': 'JC_PRODUCT'}
+            observe(session, job, 'judgment')
+            continue
         for _, _, rotation, local, shop in sorted(ready):
+            if search and shop in scope.no_products:
+                continue
             if not _eligible(data, local, shop):
                 continue
             job.local_shop_id, job.platform_shop_id = local, shop
