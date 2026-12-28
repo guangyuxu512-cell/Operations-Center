@@ -2,7 +2,7 @@
 
 正式 Base：`https://center.mysiyuai.top/operations`。使用运营中心的 AI Token；完整流程需要
 `candidate.write`、`candidate.read`、`candidate.source`、`collection.submit`、`collection.read`
-以及相应分组范围。1688 采集程序使用独立的 `sourcing.worker` Token，账号和 Session 只保存在执行电脑。
+以及相应分组范围。智能店长只在已授权的工作站执行。账号和登录资料只保存在执行电脑。
 
 ## 1. 选品写入找货源组
 
@@ -28,57 +28,13 @@
 历史商家编码原样保留；新采集且没有编码的 SKU 使用 `SY`、末级类目拼音首字母和递增序号，
 例如 `SYCF000001`。没有类目时使用 `SYWFL`；编码一经生成即固定，类目变更不重编。
 
-## 3. 图搜和读取货源详情
+## 3. 用智能店长查询同款、逐规格代发价和运费
 
-`POST /api/v1/candidates/{candidateId}/sourcing/jobs`：
+按[智能店长请求说明](jiancent-shadow.md#工作站请求技能)发起 search 和 preview。旧 1688 详情派单已退役，不要调用旧接口。货源链接仍用供应商商品的标准链接。已保存的旧版详情只用于兼容原来的业务数据。
 
-```json
-{"operation":"search"}
-```
-
-AI 可先用 `GET /api/v1/candidates/{candidateId}/capture` 读取采集资料，再通过 `imageUrl` 指定任意一张已采集的主图、详情图或 SKU 图片：
-
-```json
-{"operation":"search","imageUrl":"<采集资料里的图片地址>"}
-```
-
-也可以使用原商品 `product.skus[].skuId` 指定对应 SKU：
-
-```json
-{"operation":"search","skuId":"<采集商品的SKU ID>"}
-```
-
-指定的 SKU 必须属于当前商品且已采集到图片；一个 SKU 有多张不同图片时，同时传 `skuId` 和所选 `imageUrl`。
-指定的图片必须属于当前商品的采集资料，并且传入 SKU 时必须属于该 SKU；找不到 SKU 返回 404，缺图、图片不匹配或多图未指定时返回 409，不会自动改用其他图片。
-不同图片或不同 SKU 的搜索任务分别排队，完全相同的在途请求复用同一任务；回执会包含指定的 `skuId` 和 `imageUrl`。
-1688 采集程序 0.1.13 起，所有选中的图片均使用全图搜索，不裁剪为自动识别主体。旧调用不传图片时仍使用第一张主图，已有任务不受影响。
-
-使用返回的 `jobId` 轮询 `GET /api/v1/candidates/{candidateId}/sourcing/jobs/{jobId}`。
-当 `state` 为 `queued` 且返回 `waitingReason: "VERIFICATION_REQUIRED"` 或
-`"SESSION_EXPIRED"` 或 `"NO_AVAILABLE_ACCOUNT"` 时，任务正在等待可用账号；继续查询原 `jobId`，不要新建重复任务。
-1688 采集程序 0.1.15 起，会在本机账号重新确认后尝试领取原任务；单任务总执行次数最多 3 次，
-仍未恢复时返回 `failed` 和原错误码。没有可用账号而未执行平台请求，不消耗平台执行次数。
-旧版采集程序不能自动领取此类等待任务；部署前已经失败的任务
-也不会自动重跑。页面超时、网络错误和其他业务错误不视作会话失效。
-一次图搜最多返回 10 条；这个数字不是候选货源总数的限制。成功结果的每个 `offer` 中，
-`monthlyDropshipText` 和 `sevenDayDropshipText` 分别是 1688 显示的月代发和 7 天代发原文，
-例如 `"月代发900+"`、`"7天代发100内"`。它们是平台区间，不能当作精确数量；
-`null` 或字段缺失表示未知，不是零。旧任务结果和旧版采集程序可能没有这两个字段。
-AI 查看原商品和候选图片、标题及代发区间后，可以对多个链接分别读取详情：
-
-```json
-{"operation":"detail","offerId":"123456789"}
-```
-
-也可以使用 `offerUrl` 提供标准 1688 详情链接。详情返回 SKU 标识、规格、图片、
-库存和价格；仅 `priceSource: dropship_selector` 的非空 `unitPrice` 是实际读取的代发规格价。
-新版详情中 `shippingRegionCode` 是采集账号当时页面显示的收货地区代码，每个 SKU 的
-`shipping` 是该地区一件代发的预估运费。价格已含包邮时为 `0`，另付运费时为平台报价；
-运费未知时为 `null`，不要当作包邮。旧任务可能没有这两个字段。一件数量的 AI 匹配若未填写
-运费，会带入该 SKU 已确认的报价；其他数量需要另行确认运费，不能直接套用一件报价。
-历史详情不会自动改写，旧版价格可能是多件价；填写货源价格前须重新创建详情任务，等待新版结果后再匹配。
-AI 需要比较实际图片及规格、颜色和数量，
-不应只比较图片地址或标题。
+1. AI 选择图片和供方，逐个核对候选商品的规格与供方规格。图搜所用的 SKU 只说明图片来源。同件同采集版本的其他规格可以使用该次图搜的其他报价。
+2. 每个选定的供方规格使用对应 preview 的 `taskId` 作为 `quoteId`，不填图搜编号或任务账本编号。核对 `offerId`、`skuId`、`specId`、`unitFen`、`shippingFen`、`totalFen`。报价的 `quantity` 须与请求和实际份数一致，未指定数量的旧请求仅适用 1 份。配送地区 445202。金额从分转为元，运费 0 表示已确认包邮，缺失不能填 0。
+3. 写回时 `skuId` 是原商品规格号，`supplierSkuId` 和 `supplierSpec` 是 AI 选择的供方规格号和规格名。平铺格式将 `quoteId` 放在 `skus[]` 上，多个供方按下例放在各自的 `candidates[]` 中。不要两种格式混写。上货价沿用原判定。
 
 ## 4. 写入多个货源和逐 SKU 对应
 
@@ -102,19 +58,20 @@ AI 需要比较实际图片及规格、颜色和数量，
     "reason":"图片、颜色和数量一致",
     "candidates":[
       {"offerUrl":"https://detail.1688.com/offer/123456789.html","supplierSkuId":"<A 的 SKU ID>",
-       "supplierSpec":"白色两只装","unitPrice":"8.50","shipping":null,"quantity":1,"aiScore":96,"selected":true},
+       "supplierSpec":"白色两只装","quoteId":"<A 的报价 taskId>","unitPrice":"8.50","shipping":"0.00","quantity":1,"aiScore":96,"selected":true},
       {"offerUrl":"https://detail.1688.com/offer/987654321.html","supplierSkuId":"<B 的 SKU ID>",
-       "supplierSpec":"白色两只装","unitPrice":"9.00","shipping":null,"quantity":1,"aiScore":91,"selected":false}
+       "supplierSpec":"白色两只装","quoteId":"<B 的报价 taskId>","unitPrice":"9.00","shipping":"2.00","quantity":1,"aiScore":91,"selected":false}
     ]
   }]
 }
 ```
 
-金额及分数只是示例。1688 的每个候选需要先完成对应详情任务，货源 SKU、规格和已填写的代发价
-必须与详情一致；`aiScore` 为 0–100 的整数，可省略。原商品或货源 SKU 没有图片时仍可写入匹配结果；图片缺失按原样返回，不自动补图。
+写回的 `quantity` 是 AI 判定卖一套需要的供方份数，默认 1。单货源填在规格上，多货源填在对应候选货源上。多件装必须按实际份数重新试算，保留原始单价、份数和整单运费。仅有单件报价时，不能推算整单运费。例如 6 份，每份 2.22 元，平台确认 6 份同一单的运费 4.25 元，货款为 13.32 元，含运成本为 17.57 元。平台未返回运费时不算价。
+
+金额及分数只是示例。省略报价号时，只在本轮已记账的智能店长报价中按供方商品、供方规格号、规格名、份数、代发价及已填的整单运费核对。报价不唯一时提供明确的 `quoteId`。变价需 AI 重新核实并显式引用该报价和实际单价。已失效、被替代或证据不符的报价不写回。`aiScore` 为 0–100 的整数，可省略。原商品或货源 SKU 没有图片时仍可写入匹配结果；图片缺失按原样返回，不自动补图。
 `status` 可为 `matched`、`uncertain` 或 `not_found`；未确认的 SKU 不得选用货源或填写售价。
 其他平台链接也可保存；AI 提供的其他平台价格标记为 `ai_supplied`，不冒充已验证的 1688 代发价。
-手工修改货源规格、单价、数量或运费后，来源标记为 `manual`；如需确认当前代发价，请重新读取详情。
+手工修改货源规格、单价、数量或运费后，来源标记为 `manual`；如需确认当前代发价，请核对智能店长实际报价。
 `salePrice` 仍按旧契约作为转入商品库的上货价，旧版单货源 `offerUrl` 输入继续可用。
 
 ### 商品优惠与 SKU 定价
@@ -186,6 +143,8 @@ Content-Type: application/json
 按编码读取：`GET /api/v1/sourcing/sku/{merchantCode}`，返回选用及备选，
 需要 `candidate.read`、`collection.read` 与候选所在分组权限；`stale: true` 的关系不能当成当前有效匹配。
 
+写后 GET 同一路径，逐个核对选中项的 `quoteId`、供方规格、代发价、运费及上货价。原请求重发不重复记账。若期间已修改定价或匹配，先回读当前草稿，避免覆盖后续操作。
+
 ## 5. 转入商品库
 
 全部 SKU 已匹配并填写售价时，草稿返回 `ready: true`。调用：
@@ -199,7 +158,7 @@ Content-Type: application/json
 
 指定商品库分组时传商品库目标分组 UUID，不能使用运营中心分组 UUID。商品库接收商品资料、每个 SKU 的商家编码和售价；
 货源链接、供应商 SKU、AI 评分和成本留在运营中心。成功后返回 `productId`，
-同一转入重复提交会复用结果；连接中断可安全重试。采集版本变化、SKU 未匹配或价格不全时，
+新写回的智能店长草稿在转入时会回读来源商品、候选编号、采集版本和草稿摘要。重复提交同一草稿及目标组复用原结果。连接中断时按原请求核实，别换组、改价或新建候选。采集版本变化、SKU 未匹配或价格不全时，
 先处理实际错误，不覆盖已有商品。
 
 采集资料带有选品类目 ID 时，转入前从商品库类目树核对该 ID 和完整平台路径；
@@ -210,5 +169,5 @@ Content-Type: application/json
 
 ## 6. 使用边界
 
-找货源、读取详情和转库必须由用户授权的 AI 显式发起，不因查看页面自动执行。
+找货源、查询报价和转库必须由用户授权的 AI 显式发起，不因查看页面自动执行。
 商家编码能否在各店铺上架和订单里原样返回，需要分别验证；本接口不代表拍单对接已经完成。

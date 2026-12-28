@@ -7,6 +7,7 @@ from pydantic import Field, StrictStr, field_validator
 from app.selection.schemas import Input
 from app.selection.native_schemas import image_url as validate_image_url
 
+SupplyQuantity = Annotated[int, Field(strict=True, ge=1, le=100000)]
 Money = Annotated[Decimal, Field(ge=0, le=9999999999, max_digits=12, decimal_places=2)]
 
 
@@ -39,7 +40,7 @@ class MatchInput(Input):
     sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='skuId')]
     source_spec: Annotated[StrictStr, Field(min_length=1, max_length=300, alias='sourceSpec')]
     unit_price: Money | None = Field(default=None, alias='unitPrice')
-    quantity: Annotated[int, Field(strict=True, ge=1, le=100000)] = 1
+    quantity: SupplyQuantity = 1
     shipping: Money | None = None
     supplier_sku_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=200, alias='supplierSkuId')]
     ai_score: Annotated[int | None, Field(default=None, strict=True, ge=0, le=100, alias='aiScore')]
@@ -49,7 +50,7 @@ class MatchInput(Input):
 class MatchEdit(Input):
     source_spec: Annotated[StrictStr, Field(min_length=1, max_length=300, alias='sourceSpec')]
     unit_price: Money | None = Field(default=None, alias='unitPrice')
-    quantity: Annotated[int, Field(strict=True, ge=1, le=100000)] = 1
+    quantity: SupplyQuantity = 1
     shipping: Money | None = None
     supplier_sku_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=200, alias='supplierSkuId')]
     ai_score: Annotated[int | None, Field(default=None, strict=True, ge=0, le=100, alias='aiScore')]

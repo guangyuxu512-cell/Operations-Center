@@ -17,6 +17,7 @@ from app.selection.native_schemas import image_url
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.captured_product import project
+from app.sourcing.schemas import SupplyQuantity
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing/jiancent', tags=['sourcing'])
 # The only verified destination for this comparison. Never silently substitute a different address.
@@ -117,11 +118,22 @@ class Quote(Input):
     skuId: ID
     specId: Spec
     region: StrictStr
-    quantity: Annotated[StrictInt, Field(ge=1, le=1)]
+    quantity: SupplyQuantity
     unitFen: Price
     shippingFen: Annotated[StrictInt, Field(ge=0, le=9999999999)]
     totalFen: Price
     priceChanged: StrictBool
+
+
+def checked_quote(data, result):
+    q = Quote.model_validate(result)
+    quantity = data.get('quantity', 1)  # Legacy requests only supported one unit.
+    if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])
+            or type(quantity) is not int or q.quantity != quantity
+            or q.totalFen != q.unitFen * q.quantity + q.shippingFen
+            or q.priceChanged != (q.unitFen != data['unitFen'])):
+        raise ValueError('报价与原规格不一致')
+    return q
 
 
 def binding(settings):
@@ -268,10 +280,7 @@ def accept(session, task, terminal):
             schema = PageReceipt if data.get('dataOnly') else SearchReceipt
             task.shadow_result = {**schema.model_validate(result).model_dump(), **pool}
         else:
-            q = Quote.model_validate(terminal.result)
-            if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])
-                    or q.totalFen != q.unitFen + q.shippingFen or q.priceChanged != (q.unitFen != data['unitFen'])):
-                raise ValueError('报价与原规格不一致')
+            q = checked_quote(data, terminal.result)
             task.shadow_result = q.model_dump()
     except (ValidationError, ValueError):
         # Receipt acknowledged, quote rejected. A redelivery can't repair an invalid payload.
