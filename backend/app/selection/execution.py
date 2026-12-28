@@ -154,19 +154,29 @@ def run_result(session: Session, run_id: str, offset: int = 0, limit: int | None
         {'productId': item.product_id, 'rank': item.rank, 'categoryPath': item.category_path,
          'rankData': item.rank_data, 'basicData': item.basic_data, 'basicState': item.basic_state}
         for item in items]}
-    # Indexed by run_id. Expose the route, not a copy of the platform response.
-    routes = session.execute(select(SelectionDispatch.request, SelectionDispatch.platform_shop_id,
-        SelectionDispatch.created_at).where(SelectionDispatch.run_id == run_id,
-        SelectionDispatch.operation == 'categories', SelectionDispatch.request['routeReason'].as_string().is_not(None))
-        .order_by(SelectionDispatch.created_at, SelectionDispatch.id))
-    result['shopChanges'] = [{'fromShopId': r['routedFromShopId'], 'toShopId': shop,
-        'reason': r['routeReason'], 'operation': r.get('refusedOperation', 'categories'),
-        'platformCode': r.get('platformCode'), 'sourceQueryId': r.get('refusedQueryId') or r.get('sourceQueryId'),
-        'changedAt': stamp} for r, shop, stamp in routes if r.get('routedFromShopId')]
+    result['shopChanges'] = shop_changes(session, [run_id]).get(run_id, [])
     if limit is not None:
         result.update({'itemsTotal': total, 'itemsOffset': offset, 'itemsLimit': limit,
                        'itemsHasMore': offset + len(items) < total})
     return result
+
+
+def shop_changes(session: Session, run_ids: list[str]) -> dict[str, list[dict]]:
+    """Indexed by run_id. Return only route evidence, without platform payloads."""
+    changes = {}
+    if not run_ids:
+        return changes
+    d = SelectionDispatch
+    routes = session.execute(select(d.run_id, d.request, d.platform_shop_id, d.created_at).where(
+        d.run_id.in_(run_ids), d.operation == 'categories', d.request['routeReason'].as_string().is_not(None))
+        .order_by(d.created_at, d.id))
+    for run_id, r, shop, stamp in routes:
+        if r.get('routedFromShopId'):
+            changes.setdefault(run_id, []).append({'fromShopId': r['routedFromShopId'], 'toShopId': shop,
+                'reason': r['routeReason'], 'operation': r.get('refusedOperation', 'categories'),
+                'platformCode': r.get('platformCode'), 'sourceQueryId': r.get('refusedQueryId') or r.get('sourceQueryId'),
+                'changedAt': stamp})
+    return changes
 
 
 def recent_runs(session: Session, limit: int = 30, allowed_groups=None) -> dict:
