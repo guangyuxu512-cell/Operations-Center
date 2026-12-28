@@ -50,16 +50,15 @@ def bind_quotes(session, cid, version, choices):
             if not choice.quote_id and not (jobs and urlsplit(choice.offer_url).hostname == 'detail.1688.com'):
                 continue
             key = choice.offer_url, choice.supplier_sku_id, choice.supplier_spec
-            # The preview verifies one supplier unit. The AI maps units per sale;
-            # pricing multiplies the unit cost and adds the quoted freight once.
             matches = [(job, q) for job, q, data in quotes[key]
                        if (not choice.quote_id or job == str(choice.quote_id))
                        and (data.get('dataOnly') is True or data['candidateSkuId'] == sku)
                        and (not q.priceChanged or choice.quote_id)
+                       and choice.quantity == q.quantity
                        and choice.unit_price == Decimal(q.unitFen) / 100
                        and choice.shipping in (None, Decimal(q.shippingFen) / 100)]
             if not matches:
-                raise DomainError(409, '未找到与本轮商品、供方规格、代发价和运费一致的智能店长报价，请核对报价回执')
+                raise DomainError(409, '未找到与本轮商品、供方规格、份数、代发价和整单运费一致的智能店长报价，请按实际份数核对试算回执')
             if len({(q.specId, q.shippingFen) for _, q in matches}) > 1:
                 raise DomainError(409, '智能店长有不同报价，请指定对应的 quoteId')
             job, quote = matches[0]

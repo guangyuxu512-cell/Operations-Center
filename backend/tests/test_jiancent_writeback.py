@@ -101,7 +101,7 @@ def test_invalid_evidence_does_not_replace_the_decision(dual):
 
 
 @pytest.mark.parametrize('nested', [True, False])
-def test_pack_keeps_unit_quote_and_charges_shipping_once(dual, nested):
+def test_pack_requires_freight_for_the_requested_quantity(dual, nested):
     c, base, auth, sessions, cid, draft, ids = dual
     path = base + '/ai-draft'
     white = draft['skus'][0]
@@ -122,19 +122,43 @@ def test_pack_keeps_unit_quote_and_charges_shipping_once(dual, nested):
         white['quantity'] = 3
         assert c.put(path, headers=auth, json=draft).status_code == 422
         del white['quantity']
-    # Shipping is read from the same receipt even if the AI omits it.
+    # A single-unit quote cannot cover the pack, even if freight is omitted.
+    assert c.put(path, headers=auth, json=draft).status_code == 409
+    del choice['shipping']
+    rejected = c.put(path, headers=auth, json=draft)
+    assert rejected.status_code == 409 and '份数' in rejected.text
+    pack = dict(QUOTE, quantity=6, shippingFen=425, totalFen=1757)
+    with sessions.begin() as s:
+        request = s.get(RpaTask, ids[0]).request
+    for data, receipt in [
+        (request, pack),
+        (dict(request, quantity=6), QUOTE),
+        (dict(request, quantity=6), dict(pack, totalFen=647)),
+        (dict(request, quantity=6), dict(pack, shippingFen=None)),
+        (dict(request, quantity=6), {k:v for k,v in pack.items() if k != 'shippingFen'}),
+    ]:
+        with sessions.begin() as s:
+            row = s.get(RpaTask, ids[0])
+            row.request, row.shadow_result = data, receipt
+        assert c.put(path, headers=auth, json=draft).status_code == 409
+    with sessions.begin() as s:
+        row = s.get(RpaTask, ids[0])
+        row.request, row.shadow_result = dict(request, quantity=6), pack
+        assert not s.query(SourceMatch).filter_by(candidate_id=cid).count()
+    choice['shipping'] = '2.50'
+    assert c.put(path, headers=auth, json=draft).status_code == 409
     del choice['shipping']
     saved = c.put(path, headers=auth, json=draft)
     assert saved.status_code == 200
     assert saved.json() == c.get(path, headers=auth).json() == c.put(path, headers=auth, json=draft).json()
     result = saved.json()['skus'][0]['candidates'][0]
-    assert (result['quoteId'], result['quantity'], result['unitPrice'], result['shipping']) == (ids[0], 6, '2.22', '2.50')
-    assert (result['goodsCost'], result['totalCost']) == ('13.32', '15.82')
+    assert (result['quoteId'], result['quantity'], result['unitPrice'], result['shipping']) == (ids[0], 6, '2.22', '4.25')
+    assert (result['goodsCost'], result['totalCost']) == ('13.32', '17.57')
     prices = c.get(base + '/pricing-plan', headers=auth).json()['skus']
     item = next(s for s in prices if s['skuId']=='white')
-    assert (item['supplierGoodsCost'], item['shipping'], item['supplierCost']) == ('13.32', '2.50', '15.82')
+    assert (item['supplierGoodsCost'], item['shipping'], item['supplierCost']) == ('13.32', '4.25', '17.57')
     with sessions.begin() as s:
-        assert s.get(RpaTask, ids[0]).shadow_result == QUOTE
+        assert s.get(RpaTask, ids[0]).shadow_result == pack
         assert s.query(SourceMatch).filter_by(candidate_id=cid, sku_id='white', selected=True).count() == 1
         assert s.query(Task).filter_by(object_id=cid, kind='sourcing').count() == 1
 
