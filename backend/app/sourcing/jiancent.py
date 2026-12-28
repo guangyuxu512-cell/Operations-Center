@@ -124,6 +124,14 @@ class Quote(Input):
     priceChanged: StrictBool
 
 
+def checked_quote(data, result):
+    q = Quote.model_validate(result)
+    if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])
+            or q.totalFen != q.unitFen + q.shippingFen or q.priceChanged != (q.unitFen != data['unitFen'])):
+        raise ValueError('报价与原规格不一致')
+    return q
+
+
 def binding(settings):
     parts = settings.jiancent_shadow_target.split('/')
     if settings.native_workstation_operations_enabled and settings.direct_rpa_enabled and len(parts) == 3 and all(parts):
@@ -268,10 +276,7 @@ def accept(session, task, terminal):
             schema = PageReceipt if data.get('dataOnly') else SearchReceipt
             task.shadow_result = {**schema.model_validate(result).model_dump(), **pool}
         else:
-            q = Quote.model_validate(terminal.result)
-            if ((q.offerId, q.skuId, q.specId, q.region) != (data['offerId'], data['skuId'], data['specId'], data['region']['code'])
-                    or q.totalFen != q.unitFen + q.shippingFen or q.priceChanged != (q.unitFen != data['unitFen'])):
-                raise ValueError('报价与原规格不一致')
+            q = checked_quote(data, terminal.result)
             task.shadow_result = q.model_dump()
     except (ValidationError, ValueError):
         # Receipt acknowledged, quote rejected. A redelivery can't repair an invalid payload.

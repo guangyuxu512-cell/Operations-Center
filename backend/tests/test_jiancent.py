@@ -27,14 +27,28 @@ QUOTE = {'operation': 'preview', 'offerId': OFFER, 'skuId': SKU, 'specId': 'abc'
 
 
 @pytest.fixture
-def site(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+def site(tmp_path, request):
+    postgres = getattr(request, 'param', None) == 'postgres'
+    if postgres:
+        from app.config import Settings
+        from app.main import create_app
+        settings = Settings(database_url=request.getfixturevalue('sourcing_database_url'), state_dir=tmp_path,
+            admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
+            product_library_origin='https://pdc.example.test')
+        app = create_app(settings)
+        admin = {'Authorization':'Bearer ' + settings.admin_token}
+    else:
+        app, admin, _ = setup_app(tmp_path)
     device = str(uuid4())
     app.state.center_transport = httpx.MockTransport(lambda _: httpx.Response(200,
         headers={'cache-control': 'no-store'}, json={'device_id': device, 'device_enabled': True}))
     with TestClient(app) as client:
         app.state.settings = replace(app.state.settings, native_workstation_operations_enabled=True,
             direct_rpa_enabled=True, center_origin='https://center.test')
+        if postgres:
+            from app.selection.models import Group
+            with app.state.database.sessions.begin() as s:
+                s.query(Group).one().purpose = 'sourcing'
         cid, group = candidate(client, admin, legacy=False)
         prefix = f'/api/v1/candidates/{cid}/sourcing/jiancent'
         sub = str(uuid4())

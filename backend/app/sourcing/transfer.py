@@ -132,7 +132,7 @@ def make_product(candidate, capture, draft, group_id, draft_hash, session=None, 
         'transferRef':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256, 'draftHash':draft_hash}}
 
 
-async def _find_existing(client, origin, candidate, draft_hash):
+async def _find_existing(client, origin, candidate, draft_hash, version=None):
     response = await client.get(origin + '/api/v1/products', params={'sourceProductId':candidate.product_id,
         'platform':'douyin', 'limit':2, 'includeTotal':'false'})
     if response.status_code != 200:
@@ -160,7 +160,8 @@ async def _find_existing(client, origin, candidate, draft_hash):
     # New products contain only the transfer identity. Legacy imports may
     # still have the old sourcing marker; both permit a safe interrupted retry.
     source = result.get('transferRef') or result.get('sourcing')
-    if not isinstance(source, dict) or source.get('candidateId') != candidate.id or source.get('draftHash') != draft_hash:
+    if (not isinstance(source, dict) or source.get('candidateId') != candidate.id or source.get('draftHash') != draft_hash
+            or (version is not None and source.get('captureVersion') != version)):
         raise DomainError(409, '商品库中已存在其他同源商品，请先核对')
     return product_id
 
@@ -235,12 +236,20 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False, transport=transport,
                 headers={'Authorization':'Bearer '+token, 'User-Agent':'Operations-Center/1.0'}) as client:
-            product_id = await _find_existing(client, origin, candidate, draft_hash)
+            # An earlier create may already have succeeded while its readback failed.
+            # Refresh after acquiring the reservation so a concurrent retry sees that ACK.
+            if draft.payload.get('jiancentWrite'):
+                svc.session.refresh(draft)
+            receipt = draft.payload.get('jiancentWrite')
+            version = capture.payload_sha256 if receipt else None
+            product_id = await _find_existing(client, origin, candidate, draft_hash, version)
             reused = product_id is not None
             if product_id is None:
+                if receipt and receipt.get('accepted'):
+                    raise DomainError(503, '商品库已接收，等待回读确认，未重复提交')
                 response = await client.post(origin + '/api/v1/products', json=product)
                 if response.status_code == 409:
-                    product_id = await _find_existing(client, origin, candidate, draft_hash)
+                    product_id = await _find_existing(client, origin, candidate, draft_hash, version)
                     reused = True
                 elif response.status_code in (401, 403):
                     _reject(svc, candidate, pending, 503, '商品库写入授权不可用')
@@ -255,6 +264,15 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
                     product_id = result.get('productId') if isinstance(result, dict) else None
             if not isinstance(product_id, str) or not product_id.startswith('manual:') or not product_id[7:].isdigit():
                 raise DomainError(503, '商品库返回的商品标识无效')
+            if not reused and version is not None:
+                try:
+                    confirmed = await _find_existing(client, origin, candidate, draft_hash, version)
+                    if confirmed != product_id:
+                        raise DomainError(503, '商品库尚未确认本次写入，请先回读原转入记录')
+                except (DomainError, httpx.HTTPError, OSError, ValueError, TypeError):
+                    draft.payload = {**draft.payload, 'jiancentWrite':{**receipt, 'accepted':product_id}}
+                    svc.commit()
+                    raise
     except (httpx.HTTPError, OSError, ValueError, TypeError):
         raise DomainError(503, '商品库连接中断，可安全重试') from None
     pending = svc.session.scalar(select(SourcingTransfer).where(SourcingTransfer.candidate_id == candidate.id).with_for_update())

@@ -287,25 +287,6 @@ def decide(candidate_id: UUID, task_id: UUID, body: Decision, request: Request, 
     return _view(svc.session, row)
 
 
-def quoted_detail(session, candidate_id, version, offer, candidate_sku, choice):
-    """Only an explicit, verified single-unit preview can feed the existing AI draft."""
-    from decimal import Decimal
-    row = session.get(RpaTask, str(choice.quote_id))
-    data = row.request if row else {}
-    q = (row.shadow_result or {}) if row else {}
-    if (not row or row.kind != 'jiancent' or row.state != 'done' or data.get('protocol') != PROTOCOL or
-            data.get('operation') != 'preview' or data['candidateId'] != candidate_id or
-            data['candidateSkuId'] != candidate_sku or data['captureVersion'] != version or
-            offer.platform != '1688' or offer.url != f"https://detail.1688.com/offer/{data['offerId']}.html" or
-            choice.quantity != 1 or choice.unit_price is None or q.get('operation') != 'preview' or
-            q.get('review') or q.get('priceChanged') is not False or q['skuId'] != choice.supplier_sku_id or
-            q['region'] != REGION['code'] or row.platform_shop_id != data['quotedBy']):
-        raise DomainError(409, '报价与商品、规格或采集版本不符')
-    return {'priceSource':'jiancent_preview', 'shippingRegionCode':q['region'], 'skus':[{
-        'skuId':q['skuId'], 'spec':data['supplierSpec'], 'unitPrice':Decimal(q['unitFen'])/100,
-        'shipping':Decimal(q['shippingFen'])/100}]}
-
-
 def _diagnostic(task, terminal):
     try:
         fields = json.loads(terminal.error_message or '{}')
