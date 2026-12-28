@@ -54,6 +54,19 @@ def call(operation, *args):
         raise HTTPException(409, "该 Token 无法恢复") from None
 
 
+class GrantDeletion(BaseModel):
+    model_config = {"extra": "forbid"}
+    refs: list[str] = Field(min_length=1)
+    checkOnly: bool = Field(strict=True)
+
+
+@router.post("/delete-grants")
+def delete_grants(body: GrantDeletion, request: Request, response: Response,
+                  principal: Annotated[Principal, Depends(require_permission("token.revoke"))]):
+    response.headers["Cache-Control"] = "no-store"
+    return call(store(request).delete_grants, principal, body.refs, body.checkOnly)
+
+
 @router.get("/permissions")
 def permissions(response: Response, principal: Annotated[Principal, Depends(require_api_access)]):
     response.headers["Cache-Control"] = "no-store"
