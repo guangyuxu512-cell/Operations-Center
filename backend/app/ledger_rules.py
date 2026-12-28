@@ -119,6 +119,9 @@ class MarketingScope(Strict):
 
 
 class Policy(Strict):
+    # Dedicated library service principal per source. No candidate, shop or platform grants.
+    productReporters: dict[Annotated[str, Field(pattern=r'^[a-z][a-z0-9_-]{0,47}$')],
+                           Annotated[str, Field(min_length=1, max_length=64)]] = Field(default_factory=dict)
     listingReporter: str | None = Field(default=None, min_length=1, max_length=64)
     listingSince: int | None = Field(default=None, strict=True, gt=0)
     promotionSince: int | None = Field(default=None, strict=True, gt=0)
@@ -128,10 +131,14 @@ class Policy(Strict):
 
     @model_validator(mode='after')
     def validate_templates(self):
+        if ({SOURCE, PROMOTION_SOURCE} & self.productReporters.keys()
+                or len(set(self.productReporters.values())) != len(self.productReporters)):
+            raise ValueError('invalid product reporter binding')
         if bool(self.listingReporter) != bool(self.listingSince):
             raise ValueError('listing receiver requires an explicit start time')
         if (self.templates.keys() & (TEMPLATES.keys() | GROUP_RULES.keys())
-                or any(not re.fullmatch('[a-z][a-z0-9_-]{0,39}', k) for k in self.templates)):
+                or any(re.fullmatch('pl_[0-9a-f]{32}', k) or not re.fullmatch('[a-z][a-z0-9_-]{0,39}', k)
+                       for k in self.templates)):
             raise ValueError('reserved template')
         if len({s.shopId for s in self.marketing}) != len(self.marketing):
             raise ValueError('duplicate marketing scope')

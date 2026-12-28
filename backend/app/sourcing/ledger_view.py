@@ -90,7 +90,8 @@ def _library_tasks(query, library_id):
         query.where(Task.kind == 'transfer', Task.source_scope == SOURCE,
                   Task.object_type == 'candidate', Task.object_id.in_(candidates), Task.shop_id == '',
                   Task.detail['productLibraryId'].as_string() == library_id),
-        query.where(Task.kind == 'listing', Task.object_type == 'product', Task.object_id == library_id),
+        query.where(or_(Task.kind == 'listing', Task.origin == 'product-ai'),
+                    Task.object_type == 'product', Task.object_id == library_id),
         query.where(text(promotions.SCOPE), text(promotions.LIBRARY + ' = :library').bindparams(library=library_id)),
     )
 
@@ -107,7 +108,7 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
           kind: str | None = Query(None, max_length=40), offset: int = Query(0, ge=0),
           limit: int = Query(50, ge=1, le=100)):
     from app.ledger_api import visible
-    status = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
+    status = visible_state(int(time.time()), request.app.state.settings.ledger_batches)
     query = select(Task, Group.name, status).outerjoin(Group, and_(Group.id == Task.group_id, Task.source_scope == SOURCE,
         principal.has('group.read'))).where(Task.object_type != 'batch', visible(request.app.state.settings, principal, task_id=taskId))
     if batchId:
@@ -146,6 +147,8 @@ def tasks(request: Request, svc: Service, principal: Annotated[Principal, Depend
         dict(taskId=t.id, eventId=t.event_id, source=t.source_scope, shopId=t.shop_id or None,
              ruleVersion=t.rule_version, attemptId=t.attempt_id, resultType=t.result_type, closedAt=t.closed_at,
              **({'batchId': t.batch_id, 'leaseUntil': t.lease_until} if t.batch_id else {}),
+             **({'leaseUntil': t.lease_until, 'actorRef': t.detail.get('actorRef'),
+                 'outcomes': t.detail['outcomes']} if t.origin == 'product-ai' else {}),
              **{k: t.detail[k] for k in ('typeName', 'completion', 'windowId', 'partnerId', 'previousTaskId', 'productLibraryId',
                 'linkState', 'platformProductId', 'platformShopId', 'confirmedAt', 'skuLinks', 'receiptId')
                 if k in t.detail},
