@@ -23,6 +23,7 @@ PERMISSIONS = {
     "candidate.move": "调整候选商品分组",
     "candidate.source": "记录货源判断",
     "group.read": "查看分组",
+    "inspection.read": "全局只读巡检（账本、选品、采集、店池和队列）",
     "ai.group_status.write": "上报 AI 分组状态",
     "ledger.read": "查看授权任务账本",
     "ledger.report": "登记及上报授权任务",

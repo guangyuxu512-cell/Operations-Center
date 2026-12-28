@@ -41,6 +41,7 @@ from app.rpa_queue.api import router as direct_worker_router
 from app.rpa_queue.reconcile import run_forever as reconcile_direct_workers
 from app.selection.schedules import run_forever as run_selection_schedules
 from app.reporting.api import router as reporting_router
+from app.reporting.inspection import router as inspection_router
 from app.reporting.dispatcher import run_forever as report_forever
 
 
@@ -174,6 +175,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(warehouse_router)
     app.include_router(direct_worker_router)
     app.include_router(reporting_router)
+    app.include_router(inspection_router)
 
     @app.exception_handler(DomainError)
     async def domain_error(_request: Request, error: DomainError):
