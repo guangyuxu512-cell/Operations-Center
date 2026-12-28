@@ -383,6 +383,44 @@ class TokenStore:
         finally:
             db.close()
 
+    def delete_grants(self, actor: Principal, refs: list[str], check_only: bool):
+        # Deletion is administrative. A delegated revoke permission stays revoke-only.
+        if not actor.master:
+            raise TokenDenied("仅主管理凭据可删除授权")
+        ids = set(refs)
+        if not ids or len(ids) != len(refs) or any(len(key) != 32 for key in ids):
+            raise TokenInputError("授权编号无效")
+        db = self._connect()
+        try:
+            db.execute("BEGIN" if check_only else "BEGIN IMMEDIATE")
+            marks = ",".join("?" for _ in refs)
+            query = f"SELECT id FROM scoped_tokens WHERE id IN ({marks})"
+            current = {row["id"] for row in db.execute(query, refs)}
+            for key in ids - current:
+                if not db.execute(
+                    "SELECT 1 FROM scoped_token_events WHERE token_id=? AND action='delete'", (key,)
+                ).fetchone():
+                    raise TokenNotFound()
+            # Never orphan children or silently disable a different AI.
+            if db.execute(f"SELECT 1 FROM scoped_tokens WHERE parent_id IN ({marks}) "
+                          f"AND id NOT IN ({marks}) LIMIT 1", refs + refs).fetchone():
+                return {"checked": refs, "absent": sorted(ids - current), "conflict": "children"}
+            if check_only:
+                return {"checked": refs, "absent": sorted(ids - current)}
+            db.execute(f"DELETE FROM scoped_tokens WHERE id IN ({marks})", refs)
+            now = int(time.time())
+            db.executemany("INSERT INTO scoped_token_events(actor_id,token_id,action,occurred_at) "
+                           "VALUES (?,?,?,?)", [(actor.token_id, key, "delete", now) for key in current])
+            if db.execute(query, refs).fetchone():
+                raise TokenStoreUnavailable()
+            db.commit()
+            return {"deleted": refs}
+        except sqlite3.Error:
+            db.rollback()
+            raise TokenStoreUnavailable() from None
+        finally:
+            db.close()
+
     def revoke(self, actor: Principal, token_id: str):
         db = self._connect()
         try:
