@@ -16,7 +16,7 @@ from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.models import ProductPricingPlan, SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
-from app.sourcing.schemas import OfferInput
+from app.sourcing.schemas import OfferInput, SupplyQuantity
 from app.sourcing.sku_codes import with_merchant_codes
 from app.sourcing.supplier_images import supplier_sku_images
 
@@ -44,7 +44,7 @@ class SkuOffer(Input):
     supplier_spec: Annotated[StrictStr, Field(min_length=1, max_length=300, alias='supplierSpec')]
     unit_price: OptionalCost | None = Field(default=None, alias='unitPrice')
     shipping: OptionalCost | None = None
-    quantity: Annotated[int, Field(default=1, strict=True, ge=1, le=100000)]
+    quantity: SupplyQuantity = 1
     ai_score: Annotated[int | None, Field(default=None, strict=True, ge=0, le=100, alias='aiScore')]
     reason: Annotated[StrictStr, Field(default='', max_length=500)]
     selected: bool = Field(default=False, strict=True)
@@ -60,6 +60,7 @@ class SkuDecision(Input):
     sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='skuId')]
     status: Literal['matched', 'uncertain', 'not_found']
     # Legacy callers supply the selected source at the top level.
+    quantity: SupplyQuantity = 1
     supplier_sku_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=200, alias='supplierSkuId')]
     supplier_spec: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=300, alias='supplierSpec')]
     unit_price: OptionalCost | None = Field(default=None, alias='unitPrice')
@@ -71,7 +72,8 @@ class SkuDecision(Input):
     @model_validator(mode='after')
     def complete_match(self):
         if self.candidates:
-            if self.quote_id or self.supplier_sku_id or self.supplier_spec or self.unit_price is not None or self.shipping is not None:
+            if ('quantity' in self.model_fields_set or self.quote_id or self.supplier_sku_id or self.supplier_spec
+                    or self.unit_price is not None or self.shipping is not None):
                 raise ValueError('请使用候选货源填写对应关系')
             selected = sum(choice.selected for choice in self.candidates)
             if selected != (1 if self.status == 'matched' else 0):
@@ -81,7 +83,8 @@ class SkuDecision(Input):
                 raise ValueError('同一 SKU 的货源规格重复')
         elif self.status == 'matched' and (not self.supplier_sku_id or not self.supplier_spec):
             raise ValueError('匹配成功需要提供对应的货源规格')
-        if self.status != 'matched' and (self.quote_id or self.supplier_sku_id or self.supplier_spec or self.sale_price is not None):
+        if self.status != 'matched' and (self.quantity != 1 or self.quote_id or self.supplier_sku_id
+                                         or self.supplier_spec or self.sale_price is not None):
             raise ValueError('未确认的规格不能填写匹配或销售价格')
         return self
 
@@ -150,7 +153,7 @@ def _choices(body, item):
         return []
     return [SkuOffer(quoteId=item.quote_id, offerUrl=body.offer_url, supplierSkuId=item.supplier_sku_id,
                      supplierSpec=item.supplier_spec, unitPrice=item.unit_price,
-                     shipping=item.shipping, selected=True)]
+                     shipping=item.shipping, quantity=item.quantity, selected=True)]
 
 
 def _inferred_offer(url):

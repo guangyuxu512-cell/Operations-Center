@@ -100,6 +100,45 @@ def test_invalid_evidence_does_not_replace_the_decision(dual):
     assert c.get(path, headers=auth).json() == ok.json()
 
 
+@pytest.mark.parametrize('nested', [True, False])
+def test_pack_keeps_unit_quote_and_charges_shipping_once(dual, nested):
+    c, base, auth, sessions, cid, draft, ids = dual
+    path = base + '/ai-draft'
+    white = draft['skus'][0]
+    if nested:
+        choice = {k:white.pop(k) for k in ('supplierSkuId', 'supplierSpec', 'unitPrice', 'shipping')}
+        white['candidates'] = [dict(choice, offerUrl=URL, selected=True, quantity=6, quoteId=ids[0])]
+        choice = white['candidates'][0]
+    else:
+        choice = white
+        choice.update(quantity=6)
+    for field, value, code in [('quantity',0,422), ('quantity',True,422),
+                               ('unitPrice','13.32',409), ('shipping','15.00',409)]:
+        bad = deepcopy(draft)
+        target = bad['skus'][0]
+        (target['candidates'][0] if nested else target)[field] = value
+        assert c.put(path, headers=auth, json=bad).status_code == code
+    if nested:
+        white['quantity'] = 3
+        assert c.put(path, headers=auth, json=draft).status_code == 422
+        del white['quantity']
+    # Shipping is read from the same receipt even if the AI omits it.
+    del choice['shipping']
+    saved = c.put(path, headers=auth, json=draft)
+    assert saved.status_code == 200
+    assert saved.json() == c.get(path, headers=auth).json() == c.put(path, headers=auth, json=draft).json()
+    result = saved.json()['skus'][0]['candidates'][0]
+    assert (result['quoteId'], result['quantity'], result['unitPrice'], result['shipping']) == (ids[0], 6, '2.22', '2.50')
+    assert (result['goodsCost'], result['totalCost']) == ('13.32', '15.82')
+    prices = c.get(base + '/pricing-plan', headers=auth).json()['skus']
+    item = next(s for s in prices if s['skuId']=='white')
+    assert (item['supplierGoodsCost'], item['shipping'], item['supplierCost']) == ('13.32', '2.50', '15.82')
+    with sessions.begin() as s:
+        assert s.get(RpaTask, ids[0]).shadow_result == QUOTE
+        assert s.query(SourceMatch).filter_by(candidate_id=cid, sku_id='white', selected=True).count() == 1
+        assert s.query(Task).filter_by(object_id=cid, kind='sourcing').count() == 1
+
+
 def test_ambiguous_data_and_identical_requotes(dual):
     c, base, auth, sessions, cid, draft, ids = dual
     other = str(uuid4())
