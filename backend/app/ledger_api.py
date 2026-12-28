@@ -11,6 +11,7 @@ from sqlalchemy.exc import IntegrityError
 from app import ledger_actions as actions
 from app import ledger_batches as batches
 from app import ledger_types as types
+from app import ledger_products as products
 from app import ledger_listing as listing
 from app.marketing import ledger_links as promotions
 from app.ledger_recovery import registration_pending
@@ -95,6 +96,10 @@ def visible(settings, principal, *, task_id=None):
     dynamic = and_(Task.source_scope == SOURCE, Task.object_type == 'candidate', Task.shop_id == '',
                    or_(Task.kind.in_(list(choices)), Task.kind.in_(select(TaskType.kind)))) if choices else false()
     ranges = [dynamic]
+    for source in policy.productReporters:
+        if products.permitted(policy, principal, source):
+            ranges.append(and_(Task.source_scope == source, Task.origin == 'product-ai',
+                               Task.object_type == 'product', Task.shop_id == ''))
     # The mirror reads back a single committed receipt by ID. No general
     # cross-shop list, manual write or summary capability follows from it.
     since = settings.ledger_shop_since
@@ -168,6 +173,8 @@ def options(request: Request, response: Response, svc: Service, principal: Repor
         add(kind, SOURCE, label, rule, list(groups))
     if choices and request.app.state.settings.ledger_custom_types:
         for row in svc.session.scalars(select(TaskType).order_by(TaskType.name_key)):
+            if not types.custom(row.kind):
+                continue
             rule = types.Definition.model_validate(row.definition)
             add(row.kind, SOURCE, rule.label, rule, list(groups),
                 completion=rule.completion, ruleVersion=rule.version)
@@ -247,18 +254,21 @@ def _save(session, body, task, key, sha, **extra):
     return reply
 
 
-def _define(session, settings, principal, body, kind=None):
+def _define(session, settings, principal, body, kind=None, *, library=None):
     policy, _, choices = _policy(settings, principal)
-    if not settings.ledger_custom_types or not choices or not principal.has('ledger.types'):
+    allowed = products.permitted(policy, principal, library) if library else choices
+    if not settings.ledger_custom_types or not allowed or not principal.has('ledger.types'):
         raise DomainError(403, '未授权维护任务类型')
     batches.begin_write(session, 'type:' + body.eventId)
-    context = ('ledger-type', batches.holder(principal), kind)
+    context = (('product-type:' + library, body.actorRef, kind) if library else
+               ('ledger-type', batches.holder(principal), kind))
     key, sha, prior = _receipt(session, body, context=context)
     if prior:
         return prior
     try:
-        row = types.define(session, principal, policy, body, kind)
-        reply = dict(kind=row.kind, source=SOURCE, **row.definition)
+        row = types.define(session, principal, policy, body, kind, library=library,
+                           actor=body.actorRef if library else None)
+        reply = dict(kind=row.kind, source=library or SOURCE, **row.definition)
         _record(session, key, sha, reply, 'ledger-type:' + row.kind, row.definition['version'])
         session.commit()
         return reply
@@ -275,6 +285,45 @@ def create_type(body: types.Define, request: Request, svc: Service, principal: R
 @router.put('/types/{kind}')
 def edit_type(kind: Code, body: types.Edit, request: Request, svc: Service, principal: Reporter):
     return _define(svc.session, request.app.state.settings, principal, body, kind)
+
+
+@router.get('/products/{source}/types')
+def product_types(source: str, request: Request, response: Response, svc: Service, principal: Reader,
+                  kind: products.Kind | None = None):
+    settings = request.app.state.settings
+    policy = _policy(settings, principal)[0]
+    if not settings.ledger_custom_types or not products.permitted(policy, principal, source):
+        raise DomainError(403, '商品库来源未授权')
+    response.headers['Cache-Control'] = 'no-store'
+    return {'source': source, 'items': products.definitions(svc.session, source, kind)}
+
+
+@router.post('/products/{source}/types')
+def create_product_type(source: str, body: products.Define, request: Request, svc: Service, principal: Reporter):
+    return _define(svc.session, request.app.state.settings, principal, body, library=source)
+
+
+@router.put('/products/{source}/types/{kind}')
+def edit_product_type(source: str, kind: products.Kind, body: products.Edit, request: Request,
+                      svc: Service, principal: Reporter):
+    return _define(svc.session, request.app.state.settings, principal, body, kind, library=source)
+
+
+@router.post('/products/{source}/events')
+def product_event(source: str, body: products.Event, request: Request, svc: Service, principal: Reporter):
+    policy = _policy(request.app.state.settings, principal)[0]
+    if not products.permitted(policy, principal, source):
+        raise DomainError(403, '商品库来源未授权')
+    session = svc.session
+    batches.begin_write(session, 'product:' + str(body.taskId))
+    key, sha, prior = _receipt(session, body, context=('product-event:' + source,))
+    request.state.log_context = dict(ledger_task_id=str(body.taskId), attempt_id=str(body.attemptId),
+                                     group_id=str(body.groupId) if body.groupId else None)
+    if prior:
+        return prior
+    task = products.apply(session, source, body, key)
+    return _save(session, body, task, key, sha, attemptId=task.attempt_id, eventId=body.eventId,
+                 kind=task.kind, source=source, productId=task.object_id)
 
 
 def _batch_access(session, settings, principal, kind, gid, *, issuing=False):
@@ -619,7 +668,7 @@ def change(body: Change, request: Request, svc: Service, principal: Reporter):
 @router.get('/summary')
 def summary(request: Request, svc: Service, principal: Reader, kind: str | None = None,
             groupId: UUID | None = None, shopId: str | None = None, window: int | None = None):
-    state = visible_state(int(time.time())) if request.app.state.settings.ledger_batches else Task.state
+    state = visible_state(int(time.time()), request.app.state.settings.ledger_batches)
     dims = (Task.kind, state, Task.step, Task.result_type, Task.reason)
     # Keep the partial index usable even for PostgreSQL generic plans.
     query = select(*dims, func.count()).where(Task.object_type != literal_column("'batch'"),

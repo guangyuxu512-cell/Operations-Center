@@ -124,9 +124,12 @@ def current(session, kind, object_type, object_id, source=SOURCE, shop=''):
         Task.object_id == object_id, Task.source_scope == source, Task.shop_id == shop, Task.closed_at.is_(None)).with_for_update())
 
 
-def visible_state(now):
+def visible_state(now, batches=True):
     # A pre-submit lease expires without a sweep or a fabricated progress event.
-    return case((and_(Task.state == 'running', Task.lease_until <= now), 'pending'), else_=Task.state)
+    expired = and_(Task.state == 'running', Task.lease_until <= now)
+    if not batches:
+        expired = and_(expired, Task.origin == 'product-ai')
+    return case((expired, 'pending'), else_=Task.state)
 
 
 def registration(*, kind, window, object_type, object_id, group, origin, now, step, event):

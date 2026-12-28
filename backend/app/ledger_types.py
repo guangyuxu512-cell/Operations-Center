@@ -24,6 +24,10 @@ class Definition(Template):
         return dict(super().snapshot(), typeName=self.label, completion=self.completion)
 
 
+class ProductDefinition(Definition):
+    objectType: Literal['product'] = 'product'
+
+
 class Define(Reservation):
     label: str = Field(min_length=1, max_length=64)
     completion: str = Field(min_length=1, max_length=500)
@@ -44,8 +48,9 @@ class Define(Reservation):
             raise ValueError('终局重复')
         return self
 
-    def rule(self, version):
-        return Definition(label=self.label, completion=self.completion, version=version,
+    def rule(self, version, product=False):
+        model = ProductDefinition if product else Definition
+        return model(label=self.label, completion=self.completion, version=version,
                           steps=self.steps, outcomes=self.outcomes)
 
 
@@ -86,33 +91,44 @@ def _key(name):
     return ' '.join(unicodedata.normalize('NFKC', name).casefold().split())
 
 
-def define(session, principal, policy, body, kind=None):
+def define(session, principal, policy, body, kind=None, *, library=None, actor=None):
     key = _key(body.label)
     reserved = {*TEMPLATES, *CANDIDATE_TASKS, *policy.templates, '上架', '优惠',
                 *(name for name, _ in CANDIDATE_TASKS.values()),
                 *(t.label for t in policy.templates.values() if t.label)}
-    if not key or len(key) > 256 or key in {_key(s) for s in reserved} or custom(key):
+    if library:
+        # The same label (e.g. 完善属性) may apply to a different object after transfer.
+        reserved = {*TEMPLATES, *CANDIDATE_TASKS, *policy.templates, '上架', '优惠', '新人礼金',
+                    '单品折扣', '转入商品库', '采集', '找货源', '自动上架', '自动优惠'}
+    if (not key or len(key) > 256 or key in {_key(s) for s in reserved}
+            or key.startswith(('pl_', 'product:')) or custom(key)):
         raise DomainError(409, '请使用与现有业务不同的名称')
-    owner = holder(principal)
+    owner = actor if library else holder(principal)
+    model = ProductDefinition if library else Definition
+    if library:
+        key = f'product:{library}:{key}'
+        if len(key) > 256:
+            raise DomainError(422, '类型名称过长')
     if kind:
         row = session.get(TaskType, kind, with_for_update=True)
-        if not row or not (principal.master or row.owner == owner):
+        if not row or (library and (not row.name_key.startswith(f'product:{library}:') or row.owner != owner)
+                       or not library and (not custom(row.kind) or not (principal.master or row.owner == owner))):
             raise DomainError(403, '仅创建者或管理员可以修改任务类型')
-        old = Definition.model_validate(row.definition)
+        old = model.model_validate(row.definition)
         if old.version != body.expectedVersion:
             raise DomainError(409, '任务标准已变化，请先回读')
-        rule = body.rule(old.version)
+        rule = body.rule(old.version, library)
         if rule != old:
-            rule = body.rule(old.version + 1)
+            rule = body.rule(old.version + 1, library)
     else:
         row = session.scalar(select(TaskType).where(TaskType.name_key == key).with_for_update())
-        rule = body.rule(1)
+        rule = body.rule(1, library)
         if row:
-            existing = Definition.model_validate(row.definition)
-            if existing.model_copy(update={'label': body.label}) != body.rule(existing.version):
+            existing = model.model_validate(row.definition)
+            if existing.model_copy(update={'label': body.label}) != body.rule(existing.version, library):
                 raise DomainError(409, '同名任务已有其他标准，请选用原类型或另取名称')
             return row
-        row = TaskType(kind='ai_' + uuid4().hex, owner=owner)
+        row = TaskType(kind=('pl_' if library else 'ai_') + uuid4().hex, owner=owner)
         session.add(row)
     row.name_key, row.definition = key, rule.model_dump(mode='json')
     row.updated_at = int(time.time())

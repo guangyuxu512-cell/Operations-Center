@@ -91,7 +91,8 @@ def test_dedicated_receipts_only_and_cutover(tmp_path):
         post(c, admin, row, 403)
         post(c, reporter, dict(row, shopId='123'), 409)
         post(c, reporter, refresh(row, source='external'), 403)
-        post(c, reporter, refresh(row, startedAt=int(time.time())-31), 403)
+        # Use the configured cutover, even when the requests above cross a second boundary.
+        post(c, reporter, refresh(row, startedAt=app.state.settings.ledger_shop_since - 1), 403)
         assert c.post(URL+'/register', headers=reporter, json=intent(row)).status_code == 403
         assert c.post('/api/v1/marketing/runs', headers=reporter, json={}).status_code == 403
         with app.state.database.sessions.begin() as db:
