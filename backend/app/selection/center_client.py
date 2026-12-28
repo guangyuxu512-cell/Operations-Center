@@ -1,5 +1,5 @@
 """Use the existing scoped center APIs; never send shop sessions to center."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 import re
 from uuid import UUID
@@ -25,6 +25,7 @@ class EligibleShop:
     local_shop_id: str
     platform_shop_id: str
     shop_name: str
+    compass_current: bool = field(default=False, kw_only=True, compare=False)
 
 
 @dataclass(frozen=True)
@@ -180,7 +181,8 @@ class CenterClient:
                         reason = 'INVENTORY_UNAVAILABLE'
                     elif shop.get('session_status') not in ('valid', 'unknown'):
                         reason = 'SESSION_UNAVAILABLE'
-                    elif require_compass and shop.get('compass_session_verified') is not True:
+                    elif require_compass and (shop.get('compass_session_verified') is not True or
+                                              shop.get('compass_session_status') in ('invalid', 'reauthorization_required')):
                         reason = 'COMPASS_UNVERIFIED'
                     else:
                         reason = None
@@ -190,7 +192,8 @@ class CenterClient:
                         shop.get('shop_name') if isinstance(shop.get('shop_name'), str) else '', reason is None, reason,
                         device.get('display_name') if isinstance(device.get('display_name'), str) else '',
                         version if kind == 'worker' else '', skill_version, kind,
-                        version if kind == 'workstation' else '')
+                        version if kind == 'workstation' else '',
+                        compass_current=shop.get('compass_session_status') == 'valid')
                     key = (device_id, mapped.local_shop_id, mapped.platform_shop_id)
                     previous = shops.get(key)
                     if previous is None or (mapped.available and not previous.available):
@@ -198,7 +201,8 @@ class CenterClient:
         return list(shops.values())
 
     async def available_shops(self) -> list[EligibleShop]:
-        return [EligibleShop(shop.device_id, shop.local_shop_id, shop.platform_shop_id, shop.shop_name)
+        return [EligibleShop(shop.device_id, shop.local_shop_id, shop.platform_shop_id, shop.shop_name,
+                             compass_current=shop.compass_current)
                 for shop in await self.mapped_shops(include_unavailable=False)]
 
     async def submit(self, shop: EligibleShop, params: dict, *, skill_id: str = SKILL_ID) -> dict:

@@ -154,6 +154,15 @@ def run_result(session: Session, run_id: str, offset: int = 0, limit: int | None
         {'productId': item.product_id, 'rank': item.rank, 'categoryPath': item.category_path,
          'rankData': item.rank_data, 'basicData': item.basic_data, 'basicState': item.basic_state}
         for item in items]}
+    # Indexed by run_id. Expose the route, not a copy of the platform response.
+    routes = session.execute(select(SelectionDispatch.request, SelectionDispatch.platform_shop_id,
+        SelectionDispatch.created_at).where(SelectionDispatch.run_id == run_id,
+        SelectionDispatch.operation == 'categories', SelectionDispatch.request['routeReason'].as_string().is_not(None))
+        .order_by(SelectionDispatch.created_at, SelectionDispatch.id))
+    result['shopChanges'] = [{'fromShopId': r['routedFromShopId'], 'toShopId': shop,
+        'reason': r['routeReason'], 'operation': r.get('refusedOperation', 'categories'),
+        'platformCode': r.get('platformCode'), 'sourceQueryId': r.get('refusedQueryId') or r.get('sourceQueryId'),
+        'changedAt': stamp} for r, shop, stamp in routes if r.get('routedFromShopId')]
     if limit is not None:
         result.update({'itemsTotal': total, 'itemsOffset': offset, 'itemsLimit': limit,
                        'itemsHasMore': offset + len(items) < total})
@@ -211,6 +220,8 @@ def choose_shop(session: Session, shops: list[EligibleShop], *, interval: int,
                and shop.platform_shop_id not in excluded_platform_ids
                and now >= ready_at(shop.platform_shop_id)
                and (preferred is None or (shop.device_id, shop.local_shop_id) == preferred)]
+    if loads is not None:
+        choices = [s for s in choices if s.compass_current] or choices
     loads = loads or {}
     return min(choices, key=lambda s: (loads.get(s.platform_shop_id, 0), ready_at(s.platform_shop_id),
                                        s.device_id, s.local_shop_id),
