@@ -96,11 +96,14 @@ def _ensure_categories(session, settings, run, shop):
     _use_categories(session, run, shop, cached, now)
 
 
-def _use_categories(session, run, shop, cached, now, *, routed_from=None):
+def _use_categories(session, run, shop, cached, now, *, routed_from=None, refusal=None):
     request = {'operation': 'categories', 'sourceQueryId': cached.id}
     if routed_from:
         # Persist routing and the verified tree together. Never edit the schedule/strategy.
         request.update(routedFromShopId=routed_from, routeReason='CATEGORY_NOT_VISIBLE')
+        if refusal:
+            request.update(routeReason='SHOP_REQUEST_REJECTED', refusedQueryId=refusal.id,
+                           refusedOperation=refusal.operation, platformCode=str(refusal.result['platform_code']))
         run.conditions = {**run.conditions, 'platformShopId': shop.platform_shop_id}
     session.add(SelectionDispatch(id=str(uuid4()), run_id=run.id, device_id=shop.device_id,
         local_shop_id=shop.local_shop_id, platform_shop_id=shop.platform_shop_id, operation='categories',
@@ -112,8 +115,23 @@ def _use_categories(session, run, shop, cached, now, *, routed_from=None):
     session.commit()
 
 
-def _route_scheduled(session, settings, run, conditions, shops):
-    """Only a confirmed path mismatch before the first rank can change a scheduled run."""
+def _route_refusal(session, settings, run, conditions, shops, steps, refused):
+    # Only completed, read-only business refusals. Network uncertainty, challenges,
+    # throttling, manual queries and later pages never cause a cross-shop retry.
+    result = refused.result or {}
+    if (refused.error_code != 'PLATFORM_BUSINESS_REJECTED' or not isinstance(result, dict)
+            or result.get('http_status') != 200
+            or (refused.operation, str(result.get('platform_code'))) not in {
+                ('categories', '1000011'), ('rank', '100704')}
+            or refused.platform_shop_id != conditions.platform_shop_id
+            or any(s.operation == 'rank' and (s.state != 'failed' or s.request.get('page_no') != 1)
+                   for s in steps)):
+        return False
+    return _route_scheduled(session, settings, run, conditions, shops, steps, refusal=refused)
+
+
+def _route_scheduled(session, settings, run, conditions, shops, steps, *, refusal=None):
+    """Route only this schedule occurrence, preserving every attempt and its shop."""
     original = conditions.platform_shop_id
     if not original or not session.scalar(select(SelectionScheduleRun.id).where(
             SelectionScheduleRun.submission_key == run.submission_key,
@@ -125,8 +143,12 @@ def _route_scheduled(session, settings, run, conditions, shops):
     now = int(time.time())
     matched, missing = {}, []
     refreshing = False
+    visited = {original}
+    for step in steps:
+        visited.add(step.platform_shop_id)
+        visited.add(step.request.get('routedFromShopId'))
     for shop in shops:
-        if shop.platform_shop_id == original:
+        if shop.platform_shop_id in visited:
             continue
         if active_query(session, shop):
             refreshing = True
@@ -152,7 +174,7 @@ def _route_scheduled(session, settings, run, conditions, shops):
                          device_limit=settings.compass_basic_device_limit)
     if chosen is not None:
         if matched:
-            _use_categories(session, run, chosen, matched[chosen], now, routed_from=original)
+            _use_categories(session, run, chosen, matched[chosen], now, routed_from=original, refusal=refusal)
         else:
             dispatch_categories(session, settings, chosen)
     return True
@@ -196,10 +218,18 @@ def _advance(session, settings, run_id, shops):
     successful = [step for step in categories if step.state == 'success']
     if not successful:
         failed = [step for step in categories if step.state == 'failed']
+        if failed and _route_refusal(session, settings, run, conditions, shops, steps, failed[-1]):
+            return
         if failed and (failed[-1].error_code not in _REASSIGNABLE or _exhausted(failed, ranking_shops)):
             _fail_rank(session, run, failed[-1].error_code or 'CATEGORY_REQUEST_FAILED')
             session.commit()
             return
+        if not failed and conditions.platform_shop_id and ranking_shops:
+            # Reuse the refusal even while the original shop is still busy.
+            previous = latest_response(session, ranking_shops[0], int(time.time()))
+            if (previous and previous.state == 'failed' and previous.updated_at >= run.created_at
+                    and _route_refusal(session, settings, run, conditions, shops, steps, previous)):
+                return
         excluded = {step.platform_shop_id for step in failed}
         shop = choose_shop(session, ranking_shops, interval=settings.shop_interval_seconds,
                            interval_max=settings.shop_interval_max_seconds,
@@ -214,7 +244,7 @@ def _advance(session, settings, run_id, shops):
     tree = usable_tree(category_step)
     if tree is None or not matches_category(conditions, tree):
         before_rank = not any(step.operation == 'rank' for step in steps)
-        if tree and before_rank and _route_scheduled(session, settings, run, conditions, shops):
+        if tree and before_rank and _route_scheduled(session, settings, run, conditions, shops, steps):
             return
         _fail(run, 'CATEGORY_PATH_UNCONFIRMED')
         session.commit()
@@ -263,7 +293,8 @@ def _advance(session, settings, run_id, shops):
                 item.category_path = data['cid_info']
             step.state = 'processed'
     session.flush()
-    rank_steps = [step for step in steps if step.operation == 'rank']
+    rank_steps = [step for step in steps if step.operation == 'rank'
+                  and (not conditions.platform_shop_id or step.platform_shop_id == conditions.platform_shop_id)]
     first_primary = next((step for step in rank_steps if step.request.get('page_no') == 1
                           and step.request.get('begin_date') == prepared.primary['begin_date']), None)
     use_backup = bool(prepared.backup and first_primary and (
@@ -283,6 +314,8 @@ def _advance(session, settings, run_id, shops):
             continue
         failures = [step for step in rank_steps if step.request.get('page_no') == page and step.state == 'failed']
         if failures:
+            if _route_refusal(session, settings, run, conditions, shops, steps, failures[-1]):
+                return
             if failures[-1].error_code not in _REASSIGNABLE or _exhausted(failures, ranking_shops):
                 _fail_rank(session, run, failures[-1].error_code or 'RANK_REQUEST_FAILED')
                 session.commit()

@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from app.config import settings_from_environment
 from app.selection.center_client import CenterClient
-from app.selection.execution import create_run, new_dispatch
+from app.selection.execution import create_run, new_dispatch, run_result
 from app.selection.models import SelectionDispatch, SelectionRun, SelectionSchedule, SelectionScheduleRun, Strategy
 from app.selection.schedules import trigger_once
 from test_selection_category_catalog import response
@@ -172,3 +172,107 @@ def test_offline_waits_and_reconnect_pins_the_next_page(state):
     with db.sessions() as session:
         assert sorted((r.request['page_no'], r.platform_shop_id) for r in session.scalars(
             select(SelectionDispatch).filter_by(operation='rank'))) == [(1, '456'), (2, '456')]
+
+
+def refuse(row, code, error='PLATFORM_BUSINESS_REJECTED', status=200):
+    row.state, row.error_code = 'failed', error
+    row.result = dict(platform_code=code, http_status=status)
+    row.center_task_id = str(uuid4())
+    row.updated_at = int(time.time())
+
+
+@pytest.mark.parametrize('mode', ['direct', 'shared', 'rank', 'mismatch_then_rank'])
+def test_refusal_keeps_one_occurrence_and_links_source(state, mode):
+    job = scheduled(state, visible=mode != 'mismatch_then_rank')
+    db, settings, original, run_id = job
+    alt = replace(original, local_shop_id='a', platform_shop_id='456')
+    third = replace(original, local_shop_id='b', platform_shop_id='789')
+    shops = [original, alt]
+    with db.sessions.begin() as s:
+        s.add(response(alt, age=90))
+        if mode in ('direct', 'shared'):
+            row = s.scalar(select(SelectionDispatch))
+            refuse(row, 1000011)
+            if mode == 'direct':
+                row.run_id = run_id
+            source = row.id
+    if mode in ('rank', 'mismatch_then_rank'):
+        for _ in range(3):
+            advance(job, shops)
+        with db.sessions.begin() as s:
+            row = s.execute(select(SelectionDispatch).filter_by(operation='rank')).scalar_one()
+            refuse(row, '100704')
+            source = row.id
+            if mode == 'mismatch_then_rank':
+                s.add(response(third, age=90))
+                shops.append(third)
+    for _ in range(6):
+        advance(job, shops)
+    with db.sessions() as s:
+        run = s.get(SelectionRun, run_id)
+        target = shops[-1].platform_shop_id
+        assert run.conditions['platformShopId'] == target
+        assert s.get(Strategy, run.strategy_id).conditions['platformShopId'] == '123'
+        current = s.execute(select(SelectionDispatch).filter_by(
+            run_id=run_id, operation='categories', platform_shop_id=target)).scalar_one()
+        assert current.request['refusedQueryId'] == source
+        assert current.request['routeReason'] == 'SHOP_REQUEST_REJECTED'
+        assert current.request['platformCode'] in ('1000011', '100704')
+        active = s.execute(select(SelectionDispatch).filter_by(
+            run_id=run_id, operation='rank', platform_shop_id=target)).scalar_one()
+        assert active.request['page_no'] == 1
+        assert s.execute(select(SelectionScheduleRun)).scalar_one().operations_run_id == run_id
+        assert not run.writeback_written
+        history = run_result(s, run_id)['shopChanges']
+        assert len(history) == (2 if mode == 'mismatch_then_rank' else 1)
+        assert [r['sourceQueryId'] for r in history if r['reason'] == 'SHOP_REQUEST_REJECTED'] == [source]
+
+
+@pytest.mark.parametrize('mode', ['manual', 'unknown', 'verify', 'throttle', 'second_page', 'all_rejected'])
+def test_no_replay_or_cycling_on_refusal(state, mode):
+    job = state if mode == 'manual' else scheduled(state, visible=True)
+    db, settings, original, run_id = job
+    alt = replace(original, local_shop_id='a', platform_shop_id='456')
+    shops = [original, alt]
+    with db.sessions.begin() as s:
+        s.add(response(alt))
+    advance(job, shops)
+    advance(job, shops)
+    with db.sessions.begin() as s:
+        row = s.execute(select(SelectionDispatch).filter_by(operation='rank')).scalar_one()
+        refuse(row, 9999 if mode == 'unknown' else 100704,
+               'CHALLENGE_REQUIRED' if mode == 'verify' else 'PLATFORM_BUSINESS_REJECTED',
+               429 if mode == 'throttle' else 200)
+        if mode == 'second_page':
+            row.request = {**row.request, 'page_no': 2}
+            run = s.get(SelectionRun, run_id)
+            run.conditions = {**run.conditions, 'rankTo': 20}
+            s.add(SelectionDispatch(id=str(uuid4()), run_id=run_id, device_id=original.device_id,
+                local_shop_id=original.local_shop_id, platform_shop_id='123', operation='rank',
+                request={**row.request, 'page_no': 1}, state='processed',
+                result={'data': {'page_result': {'total': 20}}}, created_at=row.created_at, updated_at=row.updated_at))
+    if mode == 'all_rejected':
+        advance(job, shops)
+        advance(job, shops)
+        with db.sessions.begin() as s:
+            row = s.execute(select(SelectionDispatch).filter_by(operation='rank', platform_shop_id='456')).scalar_one()
+            refuse(row, 100704)
+    for _ in range(4):
+        advance(job, shops)
+    with db.sessions() as s:
+        assert s.get(SelectionRun, run_id).state == 'failed'
+        rows = s.scalars(select(SelectionDispatch).filter_by(run_id=run_id, operation='rank')).all()
+        assert len(rows) == (2 if mode in ('second_page', 'all_rejected') else 1)
+
+
+def test_newly_authorized_shop_with_current_identity_preferred_over_old_saved_login(state):
+    job = scheduled(state)
+    db, _, original, run_id = job
+    saved = replace(original, platform_shop_id='222', local_shop_id='a')
+    fresh = replace(original, platform_shop_id='999', local_shop_id='z', compass_current=True)
+    with db.sessions.begin() as s:
+        s.add_all([response(saved, age=900), response(fresh, age=300)])
+    for _ in range(4):
+        advance(job, [original, saved, fresh])
+    with db.sessions() as s:
+        assert s.get(SelectionRun, run_id).conditions['platformShopId'] == '999'
