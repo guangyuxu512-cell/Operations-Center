@@ -13,6 +13,11 @@ from app.selection.models import Base
 log = logging.getLogger(__name__)
 DAY = 86400
 
+# The patrol reads unfinished individual work, even when the item moved groups.
+# Keep this predicate literal so prepared statements can use the partial index.
+OPEN_ITEMS = ("object_type <> 'batch' AND closed_at IS NULL "
+              "AND state <> 'completed' AND state <> 'failed'")
+
 
 class TaskType(Base):
     """The live, reusable definition only. Tasks keep their own acceptance snapshot."""
@@ -35,6 +40,9 @@ class Task(Base):
               sqlite_where=text("kind='promotion' AND detail ->> 'promotionRequestKey' IS NOT NULL"),
               postgresql_where=text("kind='promotion' AND detail ->> 'promotionRequestKey' IS NOT NULL")),
         Index('ix_ops_task_created', 'created_at', 'id'),
+        Index('ix_ops_task_open_progress', 'kind', 'step', 'reason', 'state', 'lease_until',
+              postgresql_include=['progress_at', 'created_at', 'id'],
+              postgresql_where=text(OPEN_ITEMS)).ddl_if(dialect='postgresql'),
         Index('ix_ops_task_object_time', 'object_id', 'created_at', 'id'),
         Index('ix_ops_task_listing_product', text("((detail ->> 'platformProductId'))"),
               sqlite_where=text("kind='listing'"), postgresql_where=text("kind='listing'")),

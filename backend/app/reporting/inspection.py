@@ -5,7 +5,7 @@ from typing import Annotated
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from sqlalchemy import func, literal_column, select, true, tuple_
+from sqlalchemy import func, literal_column, select, text, true, tuple_
 from sqlalchemy.orm import aliased
 
 from app.ledger_recovery import RETRY
@@ -19,7 +19,7 @@ from app.selection.models import NativeCollectionJob, SelectionRun, SelectionSch
 from app.selection.schedules import SHANGHAI
 from app.selection.service import DomainError
 from app.sourcing import jiancent_pool
-from app.task_ledger import Task, visible_state
+from app.task_ledger import OPEN_ITEMS, Task, visible_state
 
 router = APIRouter(prefix='/api/v1/reporting', tags=['inspection'])
 
@@ -31,9 +31,8 @@ def _ledger(session, now, batches):
     progress = func.coalesce(Task.progress_at, Task.created_at)
     live = select(Task.kind, state.label('state'), Task.step, Task.reason, Task.id, progress.label('last'),
         func.count().over(partition_by=dims).label('n'),
-        func.row_number().over(partition_by=dims, order_by=(progress, Task.id)).label('rank')).where(
-            Task.object_type != literal_column("'batch'"), Task.closed_at.is_(None),
-            Task.state.in_(('pending', 'running', 'review', 'retry'))).subquery()
+        func.row_number().over(partition_by=dims, order_by=(progress, Task.id)).label('rank')
+        ).where(text(OPEN_ITEMS)).subquery()
     rows = session.execute(select(live).where(live.c.rank == 1).order_by(live.c.last, live.c.id))
     groups = [dict(kind=r.kind, state=r.state, step=r.step, reason=r.reason, count=r.n,
                    oldestTaskId=r.id, oldestProgressAt=r.last) for r in rows]
