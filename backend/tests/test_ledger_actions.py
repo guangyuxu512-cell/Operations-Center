@@ -63,7 +63,7 @@ class Library:
 
 @pytest.fixture
 def setup(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     app.state.log_agent = Recorder()
     mock = Library()
     app.state.product_library_transport = httpx.MockTransport(mock)
@@ -316,7 +316,7 @@ def test_sale_price_patch_draft_and_no_price_do_not_double_count(setup):
 
 
 def test_verified_correction_uses_request_and_never_backfills_transfer(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         _, base, code, correction = transferred(client, admin)
         turn_on(app)
@@ -377,7 +377,7 @@ def test_disabled_and_preexisting_actions_do_not_backfill(setup):
 
 
 def test_concurrent_reporting_and_execution_postgres(tmp_path, sourcing_database_url):
-    settings = Settings(sourcing_database_url, tmp_path, secrets.token_urlsafe(40), secrets.token_urlsafe(40),
+    settings = Settings(sourcing_database_url, tmp_path, secrets.token_urlsafe(40), secrets.token_urlsafe(40), legacy_candidate_pricing=True,
                         product_library_origin='https://pdc.example.test')
     app = create_app(settings)
     admin = {'Authorization':'Bearer '+settings.admin_token}

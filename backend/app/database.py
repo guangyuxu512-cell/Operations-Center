@@ -24,7 +24,8 @@ class Database:
                 cursor.execute("PRAGMA foreign_keys=ON")
                 cursor.close()
         self.sessions = sessionmaker(self.engine, expire_on_commit=False,
-                                     info={'sourcing_ledger_groups': settings.sourcing_ledger_groups,
+                                     info={'legacy_candidate_pricing': settings.legacy_candidate_pricing,
+                                           'sourcing_ledger_groups': settings.sourcing_ledger_groups,
                                            'shared_ledger': settings.shared_ledger,
                                            'ledger_candidate_actions': settings.ledger_candidate_actions,
                                            'ledger_policy_file': settings.ledger_policy_file})

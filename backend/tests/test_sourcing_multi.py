@@ -225,7 +225,7 @@ def test_migration_preserves_existing_links_and_refuses_to_drop_ai_metadata(tmp_
 
 
 def test_multiple_suppliers_and_sku_codes_share_workspace_and_transfer(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path/'write.token'
     token.write_text('synthetic-write-token', encoding='utf-8')
     token.chmod(0o600)
@@ -336,7 +336,7 @@ def test_default_sourcing_group_and_more_than_three_offers(tmp_path):
 
 
 def test_interrupted_transfer_recovers_without_creating_a_duplicate(tmp_path):
-    app, headers, _ = setup_app(tmp_path)
+    app, headers, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path/'write.token'
     token.write_text('synthetic-write-token', encoding='utf-8')
     token.chmod(0o600)

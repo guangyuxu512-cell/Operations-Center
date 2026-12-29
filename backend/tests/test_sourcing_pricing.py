@@ -39,7 +39,7 @@ def prepared(client, admin):
 
 
 def test_pricing_lifecycle_and_product_id_lookup(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path / 'write-token'
     token.write_text('synthetic-token', encoding='utf-8')
     token.chmod(0o600)
@@ -94,7 +94,7 @@ def test_pricing_lifecycle_and_product_id_lookup(tmp_path):
 
 
 def test_price_validation_permissions_and_unknown_shipping(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         _, _, base, _ = prepared(client, admin)
         url = base + '/skus/white/pricing-plan'
@@ -124,7 +124,7 @@ def test_price_validation_permissions_and_unknown_shipping(tmp_path):
 
 
 def test_new_codes_are_short_ordered_and_old_codes_are_unchanged(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app):
         first = SimpleNamespace(platform='douyin', product_id='987654321', category_path=['厨房用品'])
         old_payload = {'skus':[{'skuId':'a','specs':[]}, {'skuId':'b','specs':[]}]}
@@ -148,7 +148,7 @@ def test_new_codes_are_short_ordered_and_old_codes_are_unchanged(tmp_path):
 
 def test_pricing_and_library_lookup_respect_permissions_and_groups(tmp_path):
     from app.sourcing.models import SourcingTransfer
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, group, base, code = prepared(client, admin)
         app.state.product_library_transport = httpx.MockTransport(lambda request: httpx.Response(200,
@@ -179,7 +179,7 @@ def test_pricing_and_library_lookup_respect_permissions_and_groups(tmp_path):
 
 def test_library_code_mismatch_and_connection_failure_never_return_a_plan(tmp_path):
     from app.sourcing.models import SourcingTransfer
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, _, _, code = prepared(client, admin)
         with app.state.database.sessions.begin() as session:
@@ -198,7 +198,7 @@ def test_library_code_mismatch_and_connection_failure_never_return_a_plan(tmp_pa
 
 
 def test_code_allocation_rolls_back_and_keeps_existing_upstream_code(tmp_path):
-    app, _, _ = setup_app(tmp_path)
+    app, _, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app):
         candidate = SimpleNamespace(platform='douyin', product_id='987654321', category_path=['厨房'])
         payload = {'skus':[{'skuId':'first','specs':[]}, {'skuId':'existing','merchantCode':'KEEP-01','specs':[]}]}

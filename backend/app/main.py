@@ -161,6 +161,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.include_router(capture_image_router)
     app.include_router(sourcing_router)
     app.include_router(sourcing_lookup_router)
+    if settings.legacy_candidate_pricing:
+        from app.sourcing.api import legacy_router
+        app.include_router(legacy_router)
     app.include_router(sourcing_jobs_router)
     app.include_router(jiancent_pilot_router)
     app.include_router(jiancent_router)

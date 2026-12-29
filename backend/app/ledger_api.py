@@ -13,7 +13,7 @@ from app import ledger_batches as batches
 from app import ledger_types as types
 from app import ledger_products as products
 from app import ledger_listing as listing
-from app.marketing import ledger_links as promotions
+from app.marketing import ledger_links as promotions, shop_pricing
 from app.ledger_recovery import registration_pending
 from app.ledger_rules import CANDIDATE_TASKS, SOURCE, SOURCING, Strict, bindings, entries, load_policy, promotion_shops
 from app.reporting.events import digest, event_id
@@ -394,6 +394,17 @@ def claim_item(batch_id: UUID, body: batches.Reservation, request: Request, svc:
     request.state.log_context = dict(ledger_task_id=task.id, attempt_id=task.attempt_id, group_id=task.group_id)
     return _save(session, body, task, key, sha, objectId=task.object_id, attemptId=task.attempt_id,
                  ruleVersion=task.rule_version)
+
+
+@router.post('/listing-quote')
+def listing_quote(body: shop_pricing.QuoteInput, request: Request, response: Response, svc: Service, principal: Reader):
+    settings = request.app.state.settings
+    policy, _, _ = _policy(settings, principal)
+    since = settings.ledger_shop_since
+    if not listing.reader(policy, principal, since) or not listing.feed(policy, body.source, since):
+        raise DomainError(403, '仅商品库上架服务可读取逐店报价')
+    response.headers['Cache-Control'] = 'no-store'
+    return shop_pricing.quote(svc.session, body)
 
 
 @router.post('/listing-receipts')

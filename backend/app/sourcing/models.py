@@ -124,6 +124,7 @@ class SourcingTransfer(Base):
     draft_sha256: Mapped[str] = mapped_column(String(64), nullable=False)
     group_id: Mapped[str | None] = mapped_column(String(36))
     product_id: Mapped[str | None] = mapped_column(String(160))
+    cost_snapshot: Mapped[dict | None] = mapped_column(JSON(none_as_null=True))
     updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
 
 

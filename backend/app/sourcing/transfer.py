@@ -1,4 +1,4 @@
-"""Transfer an AI-priced operations capture through ProductDataCenter's API."""
+"""Transfer a matched operations capture through ProductDataCenter's API."""
 import hashlib
 import json
 import os
@@ -46,7 +46,21 @@ def _digest(value):
         separators=(',', ':')).encode('utf-8')).hexdigest()
 
 
-def make_product(candidate, capture, draft, group_id, draft_hash, session=None, category=None):
+def freeze_costs(view):
+    result = {}
+    for item in view['skus']:
+        code = item.get('merchantCode')
+        qty = item.get('quantity')
+        if (not code or code in result or item.get('unitPrice') is None or item.get('shipping') is None
+                or not isinstance(qty, int) or qty < 1):
+            raise DomainError(409, '请核对商家编码、供货价、采购数量及实际运费')
+        cost = Decimal(item['unitPrice']) * qty
+        result[code] = dict(goodsCost=format(cost, '.2f'), quantity=qty,
+                            shipping=format(Decimal(item['shipping']), '.2f'))
+    return result
+
+
+def make_product(candidate, capture, draft, group_id, draft_hash, session=None, category=None, costs=None):
     payload = projected_payload(session, candidate, capture)
     if candidate.platform != 'douyin' or not isinstance(payload, dict) or payload.get('productId') != candidate.product_id:
         raise DomainError(409, '采集商品身份不一致')
@@ -75,7 +89,7 @@ def make_product(candidate, capture, draft, group_id, draft_hash, session=None, 
         sku_id, specs = sku.get('skuId'), sku.get('specs')
         decision = decisions.get(sku_id)
         if (not isinstance(sku_id, str) or not sku_id or sku_id in seen_skus or not decision
-                or decision.get('status') != 'matched' or not decision.get('salePrice')
+                or decision.get('status') != 'matched' or (costs is None and not decision.get('salePrice'))
                 or decision.get('unitPrice') is None or not isinstance(specs, list) or not 1 <= len(specs) <= 3):
             raise DomainError(409, '商品规格尚未全部匹配和填价')
         seen_skus.add(sku_id)
@@ -115,7 +129,7 @@ def make_product(candidate, capture, draft, group_id, draft_hash, session=None, 
         code = merchant_code(candidate, sku)
         if not code:
             raise DomainError(409, '商品 SKU 编码无效')
-        structure.append({'sourceSpecIds':None, 'specIds':ids, 'price':str(decision['salePrice']),
+        structure.append({'sourceSpecIds':None, 'specIds':ids, 'price':'' if costs is not None else str(decision['salePrice']),
                           'stock':str(stock), 'merchantCode':code, 'enabled':True})
     if len({group['name'] for group in groups}) != len(groups):
         raise DomainError(409, '商品规格维度名称重复')
@@ -129,10 +143,12 @@ def make_product(candidate, capture, draft, group_id, draft_hash, session=None, 
         edit['attributes'] = attributes
     return {'title':title, 'draftSeed':candidate.id.replace('-', ''), 'sourcePlatform':'douyin',
         'sourceProductId':candidate.product_id, 'groupId':group_id, 'edit':edit,
-        'transferRef':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256, 'draftHash':draft_hash}}
+        'transferRef':{'candidateId':candidate.id, 'captureVersion':capture.payload_sha256, 'draftHash':draft_hash,
+                       **({'costVersion':1, 'goodsCosts':{code:row['goodsCost'] for code,row in costs.items()}}
+                          if costs is not None else {})}}
 
 
-async def _find_existing(client, origin, candidate, draft_hash):
+async def _find_existing(client, origin, candidate, draft_hash, expected_ref=None):
     response = await client.get(origin + '/api/v1/products', params={'sourceProductId':candidate.product_id,
         'platform':'douyin', 'limit':2, 'includeTotal':'false'})
     if response.status_code != 200:
@@ -162,6 +178,8 @@ async def _find_existing(client, origin, candidate, draft_hash):
     source = result.get('transferRef') or result.get('sourcing')
     if not isinstance(source, dict) or source.get('candidateId') != candidate.id or source.get('draftHash') != draft_hash:
         raise DomainError(409, '商品库中已存在其他同源商品，请先核对')
+    if expected_ref and source != expected_ref:
+        raise DomainError(409, '商品库货款或来源回读不一致')
     return product_id
 
 
@@ -178,13 +196,16 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     candidate = svc.candidate(principal, candidate_id, lock=True)
     capture = svc.session.get(CapturedProduct, candidate.id)
     draft = svc.session.get(SourcingDraft, candidate.id)
-    from app.sourcing.ai_draft import read as read_ai_draft
+    from app.sourcing.ai_draft import read as read_ai_draft, uses_shop_pricing
     view = read_ai_draft(svc, principal, candidate_id) if draft is not None else None
+    by_shop = bool(draft and uses_shop_pricing(svc.session, draft))
+    if by_shop and view and not view.get('ready'):
+        raise DomainError(409, '请先核对全部规格、供货价和对应采购数量的实际运费')
     if not capture or not draft or not view or not view.get('ready') or capture.payload_sha256 != draft.capture_sha256:
         raise DomainError(409, '请先完成当前采集商品的全部规格匹配和填价')
     # Legacy pending transfers retain their original digest. New drafts use
     # the current selected matches, so manual changes cannot silently diverge.
-    digest_input = draft.payload if draft.payload.get('schemaVersion') != 2 else {
+    digest_input = draft.payload if not by_shop and draft.payload.get('schemaVersion') != 2 else {
         key:value for key, value in view.items() if key not in ('updatedAt', 'stale')}
     draft_hash = _digest(digest_input)
     group_id = str(body.group_id) if body.group_id else None
@@ -198,7 +219,8 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     except HTTPException:
         raise DomainError(503, '商品库地址未配置') from None
     token = _token(settings)
-    plans = svc.session.scalars(select(SkuPricingPlan).where(SkuPricingPlan.candidate_id == candidate_id)).all()
+    costs = freeze_costs(view) if by_shop else None
+    plans = [] if by_shop else svc.session.scalars(select(SkuPricingPlan).where(SkuPricingPlan.candidate_id == candidate_id)).all()
     decisions = {item['skuId']: item for item in view.get('skus', [])}
     for plan in plans:
         decision = decisions.get(plan.sku_id)
@@ -215,10 +237,10 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
                 category = await resolve_source_category(client, origin, source_category)
         except (httpx.HTTPError, OSError, ValueError, TypeError):
             raise DomainError(503, '商品库类目树暂时无法读取，请稍后重试') from None
-    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash, svc.session, category)
+    product = make_product(candidate, capture, SimpleNamespace(payload=view), group_id, draft_hash, svc.session, category, costs)
     if pending is None:
         pending = SourcingTransfer(candidate_id=candidate.id, capture_sha256=capture.payload_sha256,
-            draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()))
+            draft_sha256=draft_hash, group_id=group_id, updated_at=int(time.time()), cost_snapshot=costs)
         svc.session.add(pending)
         ledger_actions.transfer(svc.session, candidate, pending, start=True)
         svc.commit()
@@ -235,12 +257,16 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False, trust_env=False, transport=transport,
                 headers={'Authorization':'Bearer '+token, 'User-Agent':'Operations-Center/1.0'}) as client:
-            product_id = await _find_existing(client, origin, candidate, draft_hash)
+            if by_shop:
+                svc.session.refresh(draft)
+            product_id = await _find_existing(client, origin, candidate, draft_hash, product['transferRef'] if by_shop else None)
             reused = product_id is not None
             if product_id is None:
+                if by_shop and draft.payload.get('acceptedProductId'):
+                    raise DomainError(503, '商品库已接收，等待回读确认，未重复提交')
                 response = await client.post(origin + '/api/v1/products', json=product)
                 if response.status_code == 409:
-                    product_id = await _find_existing(client, origin, candidate, draft_hash)
+                    product_id = await _find_existing(client, origin, candidate, draft_hash, product['transferRef'] if by_shop else None)
                     reused = True
                 elif response.status_code in (401, 403):
                     _reject(svc, candidate, pending, 503, '商品库写入授权不可用')
@@ -255,6 +281,14 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
                     product_id = result.get('productId') if isinstance(result, dict) else None
             if not isinstance(product_id, str) or not product_id.startswith('manual:') or not product_id[7:].isdigit():
                 raise DomainError(503, '商品库返回的商品标识无效')
+            if by_shop and not reused:
+                try:
+                    if await _find_existing(client, origin, candidate, draft_hash, product['transferRef']) != product_id:
+                        raise DomainError(503, '商品库尚未确认本次转入，请回读原记录')
+                except (DomainError, httpx.HTTPError, OSError, ValueError, TypeError):
+                    draft.payload = {**draft.payload, 'acceptedProductId': product_id}
+                    svc.commit()
+                    raise
     except (httpx.HTTPError, OSError, ValueError, TypeError):
         raise DomainError(503, '商品库连接中断，可安全重试') from None
     pending = svc.session.scalar(select(SourcingTransfer).where(SourcingTransfer.candidate_id == candidate.id).with_for_update())

@@ -7,10 +7,15 @@ from app.selection.models import CapturedProduct
 from app.sourcing.models import SourceMatch, SourcingDraft, SourcingJob, SourcingTransfer
 
 
-def _ready(draft, selected):
+def _ready(draft, selected, legacy):
     items = draft.get('skus') if draft else None
     if not items:
         return False
+    if draft.get('schemaVersion') == 3 or not legacy:
+        if draft.get('schemaVersion') not in (2, 3):
+            return all(row.get('status') == 'matched' and row.get('unitPrice') is not None and
+                       row.get('shipping') is not None and row.get('quantity') for row in items)
+        return all(selected.get(item.get('skuId')) for item in items)
     if draft.get('schemaVersion') == 2:
         return all(item.get('salePrice') is not None and item.get('skuId') in selected for item in items)
     return bool(draft.get('ready'))
@@ -22,21 +27,21 @@ def candidate_progress(session, candidates, collections):
         .where(CapturedProduct.candidate_id.in_(ids))).all())
     transfers = dict(session.execute(select(SourcingTransfer.candidate_id, SourcingTransfer.product_id)
         .where(SourcingTransfer.candidate_id.in_(ids))).all())
-    drafts, selected, jobs = {}, defaultdict(set), {}
+    drafts, selected, jobs = {}, defaultdict(dict), {}
     if captures:
         drafts = dict(session.execute(select(SourcingDraft.candidate_id, SourcingDraft.payload)
             .join(CapturedProduct, CapturedProduct.candidate_id == SourcingDraft.candidate_id)
             .where(SourcingDraft.candidate_id.in_(captures),
                 SourcingDraft.capture_sha256 == CapturedProduct.payload_sha256)).all())
         if drafts:
-            for candidate_id, sku_id, version, supplier_sku, library_id in session.execute(
+            for candidate_id, sku_id, version, supplier_sku, library_id, has_freight in session.execute(
                     select(SourceMatch.candidate_id, SourceMatch.sku_id,
                         SourceMatch.ai_info['captureVersion'].as_string(), SourceMatch.ai_info['supplierSkuId'].as_string(),
-                        SourceMatch.library_product_id)
+                        SourceMatch.library_product_id, SourceMatch.shipping.is_not(None))
                     .where(SourceMatch.candidate_id.in_(drafts), SourceMatch.selected.is_(True),
                         SourceMatch.unit_price.is_not(None))):
                 if supplier_sku and version == captures[candidate_id] and library_id == 'operations:' + candidate_id:
-                    selected[candidate_id].add(sku_id)
+                    selected[candidate_id][sku_id] = has_freight
         latest = select(SourcingJob.candidate_id, SourcingJob.state, SourcingJob.error_code,
             func.max(case((SourcingJob.state == 'running', 2),
                 (SourcingJob.state.in_(('queued', 'waiting')), 1), else_=0)).over(
@@ -67,7 +72,7 @@ def candidate_progress(session, candidates, collections):
             status, error = 'collection_failed', collection.get('errorCode')
         elif key in captures:
             job = jobs.get(key)
-            if _ready(drafts.get(key), selected[key]):
+            if _ready(drafts.get(key), selected[key], session.info.get('legacy_candidate_pricing')):
                 status = 'ready_to_transfer'
             elif job and job.active:
                 status = 'sourcing' if job.active == 2 else 'sourcing_queued'

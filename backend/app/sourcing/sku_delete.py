@@ -91,7 +91,7 @@ def delete_skus(svc, principal, candidate_id, body: DeleteSkus):
     if draft is not None:
         data = deepcopy(draft.payload)
         data['skus'] = [item for item in data.get('skus', []) if item.get('skuId') not in removed]
-        if data.get('schemaVersion') != 2:
+        if data.get('schemaVersion') not in (2, 3):
             data['ready'] = bool(data['skus']) and all(item.get('status') == 'matched'
                 and item.get('unitPrice') is not None and item.get('salePrice') is not None for item in data['skus'])
         draft.payload = data
@@ -110,8 +110,9 @@ def delete_skus(svc, principal, candidate_id, body: DeleteSkus):
     if draft is not None and draft.capture_sha256 == new_version:
         from app.sourcing.ai_draft import report_ready
         report_ready(svc, principal, candidate_id)
-        from app.ledger_actions import pricing
-        pricing(svc, candidate, draft.updated_at, start=False)
+        if svc.session.info.get('legacy_candidate_pricing') and data.get('schemaVersion') != 3:
+            from app.ledger_actions import pricing
+            pricing(svc, candidate, draft.updated_at, start=False)
     result = {'candidateId':candidate_id, 'captureVersion':new_version,
               'deletedSkuIds':body.sku_ids, 'remainingSkuCount':len(payload['skus'])}
     svc.session.add(SkuDeletionReceipt(candidate_id=candidate_id, request_id=str(body.request_id),

@@ -20,7 +20,7 @@ def test_concurrent_corrections_and_idempotent_replay(tmp_path, sourcing_databas
     token = tmp_path / 'pdc-read.token'
     token.write_text('synthetic-pdc-token', encoding='utf-8')
     token.chmod(0o600)
-    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+    settings = Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path,
         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         product_library_origin='https://pdc.example.test', product_library_token_file=token)
     app = create_app(settings)

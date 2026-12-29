@@ -57,6 +57,8 @@ class Settings:
     ledger_daily: bool = False
     ledger_policy_file: Path | None = None
     ledger_shop_since: int | None = None
+    # Pre-cutover compatibility for staged rollback tests. The normal app uses per-shop pricing.
+    legacy_candidate_pricing: bool = False
 
 
 def settings_from_environment() -> Settings:

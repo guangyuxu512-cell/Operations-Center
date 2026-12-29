@@ -130,7 +130,10 @@ def test_multi_offer_links_use_the_creation_round_not_the_current_group(tmp_path
         assert job('123456701') == first
         assert len(agent.rows) == 3
         assert agent.rows[0][1] == 'ledger.register'
-        assert client.put(path+'/sourcing/ai-draft', json=body(), headers=admin).json()['ready']
+        draft = body()
+        for sku in draft['skus']:
+            sku['candidates'][0]['shipping'] = '0.00'
+        assert client.put(path+'/sourcing/ai-draft', json=draft, headers=admin).json()['ready']
         original, = client.get('/api/v1/task-ledger', headers=admin).json()['items']
         assert original['state'] == 'completed' and agent.rows[-1][1] == 'ledger.observe'
         assert original['sourceJobIds'] == sorted([first, second])

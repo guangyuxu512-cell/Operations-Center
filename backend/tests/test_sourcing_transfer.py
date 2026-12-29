@@ -15,7 +15,7 @@ from test_sourcing import candidate, setup_app
 def test_transfer_uses_verified_selection_category_and_capture_attributes(tmp_path, matching_leaf, supplemented):
     import json
 
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token_file = tmp_path / 'pdc-write.token'
     token_file.write_text('synthetic-write-token', encoding='utf-8')
     token_file.chmod(0o600)
@@ -84,7 +84,7 @@ def test_transfer_uses_verified_selection_category_and_capture_attributes(tmp_pa
     (None, None),
 ])
 def test_sku_without_image_can_be_matched_and_transferred(tmp_path, capture_image, supplier_image):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token_file = tmp_path / 'pdc-write.token'
     token_file.write_text('synthetic-write-token', encoding='utf-8')
     token_file.chmod(0o600)
@@ -135,7 +135,7 @@ def test_sku_without_image_can_be_matched_and_transferred(tmp_path, capture_imag
     (404, {'code': 'PRODUCT_GROUP_NOT_FOUND', 'message': '商品分组不存在'}),
 ])
 def test_priced_capture_moves_once_without_exporting_supplier_data(tmp_path, status, error):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     write_token = tmp_path / 'pdc-write.token'
     write_token.write_text('synthetic-write-token', encoding='utf-8')
     write_token.chmod(0o600)

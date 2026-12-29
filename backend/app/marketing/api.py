@@ -4,7 +4,7 @@ import re
 from typing import Annotated
 from uuid import UUID, uuid4
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, Response
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -13,7 +13,8 @@ from app.ledger_rules import load_policy, promotion_shops
 from app.marketing.models import MarketingRun
 from app.marketing.schemas import ReconcileInput, RunInput
 from app.rpa_queue.service import enqueue
-from app.security.access import require_permission
+from app.security.access import require_api_access, require_permission
+from app.marketing import shop_pricing
 from app.security.scoped_tokens import Principal
 from app.selection.center_client import CenterClient, CenterError, _supported_worker
 from app.selection.service import DomainError
@@ -89,6 +90,35 @@ def _existing(session: Session, body: RunInput):
         if previous != body.model_dump(mode='json', by_alias=True):
             raise DomainError(409, '请求标识已用于其他营销操作')
     return row
+
+
+PricingActor = Annotated[Principal, Depends(require_api_access)]
+
+
+@router.get('/shop-pricing')
+async def shop_terms(request: Request, response: Response, session: Database, principal: PricingActor,
+                     platformShopId: shop_pricing.ShopId | None = None):
+    if not (principal.has('marketing.read') or principal.has('warehouse.read')):
+        raise DomainError(403, '需要店铺营销或仓库上架读取权限')
+    response.headers['Cache-Control'] = 'no-store'
+    scope = await shops(request, principal)
+    return shop_pricing.read(session, scope['shops'], principal, platformShopId)
+
+
+@router.post('/shop-pricing/preview')
+def preview_shop_terms(body: shop_pricing.Preview, principal: PricingActor):
+    if not (principal.has('marketing.read') or principal.has('warehouse.read')):
+        raise DomainError(403, '需要店铺营销或仓库上架读取权限')
+    return shop_pricing.calculator(body.terms)(body.goodsCost, body.shipping)
+
+
+@router.put('/shop-pricing')
+async def save_shop_terms(request: Request, body: shop_pricing.SavePricing, session: Database,
+                          principal: PricingActor):
+    if not principal.master:
+        raise DomainError(403, '仅管理员可以修改店铺定价与优惠')
+    scope = await shops(request, principal)
+    return shop_pricing.save(session, scope['shops'], principal, body)
 
 
 @router.get('/shops')

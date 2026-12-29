@@ -17,6 +17,8 @@ def supplier_sku_images(session, candidate_id, matches, offers):
     for match in matches:
         offer = offers_by_id.get(match.offer_id)
         info = match.ai_info if isinstance(match.ai_info, dict) else {}
+        if info.get('priceSource') == 'jiancent_preview':
+            continue
         version, sku_id = info.get('captureVersion'), info.get('supplierSkuId')
         if not offer or offer.platform != '1688' or not isinstance(version, str) or not isinstance(sku_id, str) or not sku_id:
             continue

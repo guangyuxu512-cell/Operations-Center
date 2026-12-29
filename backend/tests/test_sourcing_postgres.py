@@ -208,7 +208,7 @@ def test_concurrent_transfers_write_one_product(tmp_path, sourcing_database_url)
     token_file = tmp_path / 'product-write.token'
     token_file.write_text('synthetic-test-token', encoding='utf-8')
     token_file.chmod(0o600)
-    settings = Settings(database_url=database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
+    settings = Settings(legacy_candidate_pricing=True, database_url=database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
         recovery_key=secrets.token_urlsafe(40), product_library_origin='https://pdc.example.test',
         product_library_write_token_file=token_file)
     app = create_app(settings)
@@ -257,7 +257,7 @@ def test_transfer_in_progress_blocks_deleting_selected_supplier(tmp_path, sourci
     token_file = tmp_path / 'product-write.token'
     token_file.write_text('synthetic-test-token', encoding='utf-8')
     token_file.chmod(0o600)
-    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
+    settings = Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path, admin_token=secrets.token_urlsafe(40),
         recovery_key=secrets.token_urlsafe(40), product_library_origin='https://pdc.example.test',
         product_library_write_token_file=token_file)
     app = create_app(settings)

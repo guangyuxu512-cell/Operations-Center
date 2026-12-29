@@ -58,7 +58,7 @@ def library(code, *, price='48.28', versions=('c'*64, 'c'*64), duplicate=False, 
 
 
 def test_gift_edit_checks_echoed_price_against_the_verified_correction(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         _, base, code, correction = transferred(client, admin)
         app.state.product_library_transport, calls = library(code)
@@ -83,7 +83,7 @@ def test_gift_edit_checks_echoed_price_against_the_verified_correction(tmp_path)
 
 
 def test_correction_keeps_transfer_receipt_and_checks_real_price(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         app.state.product_library_transport, calls = library(code)
@@ -150,7 +150,7 @@ def test_correction_keeps_transfer_receipt_and_checks_real_price(tmp_path):
     ('extra_match_field',422), ('missing_auth',401),
 ])
 def test_correction_rejects_unverified_or_unrelated_changes(tmp_path, case, status):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         options = {}
@@ -178,7 +178,7 @@ def test_correction_rejects_unverified_or_unrelated_changes(tmp_path, case, stat
 
 
 def test_request_id_cannot_be_reused_for_other_values(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         _candidate, base, code, body = transferred(client, admin)
         app.state.product_library_transport, _calls = library(code)
@@ -190,7 +190,7 @@ def test_request_id_cannot_be_reused_for_other_values(tmp_path):
 
 
 def test_old_version_edit_marks_correction_stale_until_reverified(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         app.state.product_library_transport, _calls = library(code)
@@ -212,7 +212,7 @@ def test_old_version_edit_marks_correction_stale_until_reverified(tmp_path):
 
 @pytest.mark.skipif(not os.environ.get('OPS_OLD_BACKEND_PATH'), reason='需要显式指定隔离的旧版源码')
 def test_actual_old_reader_and_old_edit_keep_receipt_safe(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         app.state.product_library_transport, _calls = library(code)
@@ -254,7 +254,7 @@ print('old_reader_and_transfer_receipt_ok')
 
 
 def test_floor_price_example_keeps_library_price_and_original_receipt(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         with app.state.database.sessions.begin() as session:
@@ -279,7 +279,7 @@ def test_floor_price_example_keeps_library_price_and_original_receipt(tmp_path):
 
 
 def test_audited_multi_pack_cost_uses_existing_quantity_without_rewriting_it(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         with app.state.database.sessions.begin() as session:
@@ -301,7 +301,7 @@ def test_audited_multi_pack_cost_uses_existing_quantity_without_rewriting_it(tmp
 
 def test_multiple_skus_are_atomic_if_one_library_price_is_wrong(tmp_path):
     from test_product_pricing import multiple_skus, plan_body
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, rows = multiple_skus(client, admin)
         assert client.put(base+'/pricing-plan', headers=admin, json=plan_body()).status_code == 200
@@ -331,7 +331,7 @@ def test_multiple_skus_are_atomic_if_one_library_price_is_wrong(tmp_path):
 
 
 def test_correction_requires_source_permission_and_candidate_group(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate, base, code, body = transferred(client, admin)
         app.state.product_library_transport, calls = library(code)
