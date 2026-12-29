@@ -7,6 +7,8 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from app.security.scoped_tokens import MASTER, Principal, TokenInvalid, TokenStore, TokenStoreUnavailable
 
 
+from app.security.unified_access import unified_access
+
 bearer = HTTPBearer(auto_error=False)
 
 
@@ -23,6 +25,10 @@ def require_api_access(
     if compare_digest(credentials.credentials.encode(), expected.encode()):
         request.state.log_actor = "master"
         return MASTER
+    if credentials.credentials.startswith("syai_"):
+        principal = unified_access(credentials.credentials)
+        request.state.log_actor = principal.token_id
+        return principal
     try:
         principal = TokenStore(settings.state_dir / "api-tokens.sqlite3").authenticate(credentials.credentials)
         request.state.log_actor = principal.token_id
