@@ -1,15 +1,14 @@
 """Retry failed projections only. The normal reporting sender only leases 'pending' rows."""
 from sqlalchemy import select
 
-from app.ledger_rules import SOURCING
 from app.reporting.events import event_id
 from app.reporting.models import ReportingOutbox
 from app.selection.collection_ledger import automatic_collection, project
 from app.selection.models import Candidate, NativeCollectionJob
-from app.sourcing.ledger import IDENTITY, apply_result, task_for_new_job
+from app.sourcing.ledger import IDENTITY, apply_result, result_task, task_for_new_job
 from app.sourcing.ledger_logs import bind_job
 from app.sourcing.models import SourcingJob
-from app.task_ledger import Task, current, shadow_write
+from app.task_ledger import Task, shadow_write
 
 RETRY = 'ledger_retry'
 
@@ -76,8 +75,8 @@ def _restore(session, ref):
     if not job or job.candidate_id != candidate.id or job.created_at != ref['at']:
         return
     if not ref['start']:
-        task = current(session, SOURCING, 'candidate', candidate.id)
-        if not task or task.detail.get('sourceJobs', {}).get(job.id) != job.operation:
+        task = result_task(session, job)
+        if not task:
             return
     elif ref.get('ledger'):
         task = session.get(Task, ref['ledger'], with_for_update=True)

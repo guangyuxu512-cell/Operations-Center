@@ -10,6 +10,7 @@ from app.task_ledger import Task
 
 ZONE = ZoneInfo('Asia/Shanghai')
 REASONS = {
+    'platform_rejected':'rejected', 'offer_unavailable':'missing_data',
     'expired':'expired', 'verify':'verify', 'network':'network', 'account':'expired',
     'missing_data':'missing_data', 'rule':'rule', 'rejected':'rejected',
     'unconfirmed':'unconfirmed', 'conflict':'conflict', 'system':'system',
