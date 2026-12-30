@@ -169,8 +169,16 @@ def test_real_multi_offer_draft_is_the_completion_not_a_detail_fetch(tmp_path):
         seed_capture(client, cid)
         assert not summary(client, admin)['completed']
         path = f'/api/v1/candidates/{cid}/sourcing/ai-draft'
-        response = client.put(path, json=body(), headers=admin)
+        payload = body()
+        partial = client.put(path, json=payload, headers=admin)
+        assert partial.status_code == 200 and not partial.json()['ready']
+        assert not summary(client, admin)['completed']
+        for sku in payload['skus']:
+            sku.pop('salePrice')
+            next(row for row in sku['candidates'] if row.get('selected'))['shipping'] = '2.80'
+        response = client.put(path, json=payload, headers=admin)
         assert response.status_code == 200 and response.json()['ready']
+        assert all(sku['shipping'] == '2.80' and 'salePrice' not in sku for sku in response.json()['skus'])
         assert summary(client, admin)['completed'] == 1
         entry = client.get(LIST, headers=admin).json()['items'][0]
         assert entry['step'] == 'ready'
