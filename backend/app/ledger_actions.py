@@ -3,17 +3,14 @@ from uuid import uuid4
 
 from sqlalchemy import select
 
-from app.ledger_rules import CANDIDATE_TASKS, SOURCE, Policy
+from app.ledger_rules import CANDIDATE_TASKS, SOURCE, Policy, category_groups
 from app.reporting.events import digest, event_id
 from app.reporting.models import ReportingOutbox
 from app.sourcing.ledger_logs import link_execution
 from app.task_ledger import Task, advance, current, registration, shadow_write
 
 KINDS = ('attributes', 'pricing', 'transfer')
-
-
-def enabled(session):
-    return session.info.get('shared_ledger') and session.info.get('ledger_candidate_actions')
+enabled = category_groups
 
 
 def latest(session, kind, cid):
