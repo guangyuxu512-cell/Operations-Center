@@ -24,6 +24,7 @@ from app.selection.service import DomainError
 
 router = APIRouter(prefix='/api/v1/candidates/{candidate_id}/sourcing', tags=['sourcing'])
 lookup_router = APIRouter(prefix='/api/v1/sourcing', tags=['sourcing'])
+legacy_router = APIRouter(prefix='/api/v1', tags=['legacy-pricing'])
 Reader = Annotated[Principal, Depends(require_permission('candidate.read'))]
 Writer = Annotated[Principal, Depends(require_permission('candidate.source'))]
 
@@ -48,31 +49,31 @@ def remove_local_skus(candidate_id: UUID, body: DeleteSkus, svc: Service, princi
     return delete_skus(svc, principal, str(candidate_id), body)
 
 
-@lookup_router.get('/products/{product_id}/skus/{merchant_code}/pricing')
+@legacy_router.get('/sourcing/products/{product_id}/skus/{merchant_code}/pricing')
 async def product_sku_pricing(product_id: str, merchant_code: str, request: Request, response: Response, svc: Service, principal: Reader):
     response.headers['Cache-Control'] = 'no-store'
     return await pricing.read_by_product(svc, principal, product_id, merchant_code, request.app.state.settings,
                                          getattr(request.app.state, 'product_library_transport', None))
 
 
-@router.get('/skus/{sku_id}/pricing-plan')
+@legacy_router.get('/candidates/{candidate_id}/sourcing/skus/{sku_id}/pricing-plan')
 def get_pricing_plan(candidate_id: UUID, sku_id: str, response: Response, svc: Service, principal: Reader):
     response.headers['Cache-Control'] = 'no-store'
     return pricing.read(svc, principal, str(candidate_id), sku_id)
 
 
-@router.get('/pricing-plan')
+@legacy_router.get('/candidates/{candidate_id}/sourcing/pricing-plan')
 def get_product_pricing_plan(candidate_id: UUID, response: Response, svc: Service, principal: Reader):
     response.headers['Cache-Control'] = 'no-store'
     return product_pricing.read(svc, principal, str(candidate_id))
 
 
-@router.put('/pricing-plan')
+@legacy_router.put('/candidates/{candidate_id}/sourcing/pricing-plan')
 def put_product_pricing_plan(candidate_id: UUID, body: product_pricing.ProductPricingInput, svc: Service, principal: Writer):
     return product_pricing.save(svc, principal, str(candidate_id), body)
 
 
-@router.post('/pricing-correction')
+@legacy_router.post('/candidates/{candidate_id}/sourcing/pricing-correction')
 async def correct_transferred_pricing(candidate_id: UUID, body: pricing_correction.CorrectionInput,
                                       request: Request, svc: Service, principal: Writer):
     return await run_in_threadpool(lambda: asyncio.run(pricing_correction.correct(
@@ -80,7 +81,7 @@ async def correct_transferred_pricing(candidate_id: UUID, body: pricing_correcti
         getattr(request.app.state, 'product_library_transport', None))))
 
 
-@router.put('/skus/{sku_id}/pricing-plan')
+@legacy_router.put('/candidates/{candidate_id}/sourcing/skus/{sku_id}/pricing-plan')
 def put_pricing_plan(candidate_id: UUID, sku_id: str, body: pricing.PricingInput, svc: Service, principal: Writer):
     return pricing.save(svc, principal, str(candidate_id), sku_id, body)
 
@@ -129,7 +130,7 @@ def put_ai_draft(candidate_id: UUID, body: DraftInput, svc: Service, principal: 
     return save_ai_draft(svc, principal, str(candidate_id), body)
 
 
-@router.patch('/skus/{sku_id}/sale-price')
+@legacy_router.patch('/candidates/{candidate_id}/sourcing/skus/{sku_id}/sale-price')
 def update_sale_price(candidate_id: UUID, sku_id: str, body: SalePriceInput, svc: Service, principal: Writer):
     return set_sale_price(svc, principal, str(candidate_id), sku_id, body)
 

@@ -95,11 +95,13 @@ def test_ai_requests_search_and_preview_without_software_decision(site):
         return c.put(draft,headers=admin,json=dict(captureVersion='a'*64,skus=[
             dict(skuId='white',status='matched',candidates=[dict(choice,**changes)]),
             dict(skuId='blue',status='uncertain')]))
-    for change in [dict(unitPrice='0.01'),dict(shipping='0'),dict(supplierSpec='红色'),dict(quantity=2),
+    for change in [dict(unitPrice='0.01'),dict(shipping='0'),dict(supplierSpec='红色'),
                    dict(quoteId=task['task_id']),dict(supplierSkuId='111111')]:
         assert save(**change).status_code==409
-    accepted=save()
+    accepted=save(quantity=2)
     assert accepted.status_code==200,accepted.text
+    row=accepted.json()['skus'][0]['candidates'][0]
+    assert (row['goodsCost'],row['shipping'],row['totalCost'])==('4.44','2.50','6.94')
     assert 'jiancent_preview' in accepted.text and p['task_id'] in accepted.text
 
 

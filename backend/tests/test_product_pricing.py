@@ -49,7 +49,7 @@ def candidate_phase(client, admin, candidate_id):
 
 
 def test_shared_stages_atomic_prices_and_transfer(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path / 'write-token'
     token.write_text('synthetic-token', encoding='utf-8')
     token.chmod(0o600)
@@ -114,7 +114,7 @@ def test_shared_stages_atomic_prices_and_transfer(tmp_path):
 
 
 def test_gifts_are_whole_yuan_on_both_write_paths(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         _, _, base, _ = prepared(client, admin)
         product, sku = base + '/pricing-plan', base + '/skus/white/pricing-plan'
@@ -134,7 +134,7 @@ def test_gifts_are_whole_yuan_on_both_write_paths(tmp_path):
 
 
 def test_fix_legacy_gifts_after_transfer_with_unchanged_sku_prices(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, base, _ = multiple_skus(client, admin)
         url = base + '/pricing-plan'
@@ -177,7 +177,7 @@ def test_fix_legacy_gifts_after_transfer_with_unchanged_sku_prices(tmp_path):
 
 
 def test_product_pricing_exposes_goods_cost_without_treating_unknown_shipping_as_free(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, base, _ = multiple_skus(client, admin)
         pricing = base + '/pricing-plan'
@@ -221,7 +221,7 @@ def test_product_pricing_exposes_goods_cost_without_treating_unknown_shipping_as
 
 
 def test_legacy_conflict_requires_explicit_product_plan(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, base, skus = multiple_skus(client, admin)
         with app.state.database.sessions.begin() as session:
@@ -244,7 +244,7 @@ def test_legacy_conflict_requires_explicit_product_plan(tmp_path):
 
 
 def test_candidate_collection_stage_and_error(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         candidate_id, _ = candidate(client, admin, legacy=False)
         assert candidate_phase(client, admin, candidate_id)['processingStatus'] == 'waiting_collection'

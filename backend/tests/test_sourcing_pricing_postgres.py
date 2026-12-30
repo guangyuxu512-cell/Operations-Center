@@ -41,7 +41,7 @@ def test_same_sku_concurrent_allocation_is_idempotent(sourcing_database_url):
 
 
 def test_pricing_concurrent_edits_reject_stale_versions(tmp_path, sourcing_database_url):
-    app = create_app(Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+    app = create_app(Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path,
         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         product_library_origin='https://pdc.example.test'))
     with TestClient(app) as client:
@@ -60,7 +60,7 @@ def test_pricing_concurrent_edits_reject_stale_versions(tmp_path, sourcing_datab
 
 
 def test_shared_promotion_concurrent_writes_are_atomic(tmp_path, sourcing_database_url):
-    app = create_app(Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+    app = create_app(Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path,
         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         product_library_origin='https://pdc.example.test'))
     with TestClient(app) as client:
@@ -154,7 +154,7 @@ def test_100000_pricing_records_keep_product_sku_associations(tmp_path, sourcing
     read_token = tmp_path / 'library-read.token'
     read_token.write_text('synthetic-token', encoding='utf-8')
     read_token.chmod(0o600)
-    app = create_app(Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+    app = create_app(Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path,
         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         product_library_origin='https://pdc.example.test', product_library_token_file=read_token))
 

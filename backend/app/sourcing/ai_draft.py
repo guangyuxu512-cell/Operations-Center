@@ -11,11 +11,12 @@ from pydantic import Field, StrictStr, field_validator, model_validator
 from sqlalchemy import select, update
 
 from app import ledger_actions
+from app.reporting.events import digest
 from app.selection.models import Candidate, CapturedProduct
 from app.selection.schemas import Input
 from app.selection.service import DomainError
 from app.sourcing.models import ProductPricingPlan, SourceMatch, SourceOffer, SkuPricingPlan, SourcingDraft, SourcingJob, SourcingTransfer
-from app.sourcing.schemas import OfferInput
+from app.sourcing.schemas import OfferInput, SupplyQuantity
 from app.sourcing.sku_codes import with_merchant_codes
 from app.sourcing.supplier_images import supplier_sku_images
 
@@ -43,7 +44,7 @@ class SkuOffer(Input):
     supplier_spec: Annotated[StrictStr, Field(min_length=1, max_length=300, alias='supplierSpec')]
     unit_price: OptionalCost | None = Field(default=None, alias='unitPrice')
     shipping: OptionalCost | None = None
-    quantity: Annotated[int, Field(default=1, strict=True, ge=1, le=100000)]
+    quantity: SupplyQuantity = 1
     ai_score: Annotated[int | None, Field(default=None, strict=True, ge=0, le=100, alias='aiScore')]
     reason: Annotated[StrictStr, Field(default='', max_length=500)]
     selected: bool = Field(default=False, strict=True)
@@ -55,9 +56,11 @@ class SkuOffer(Input):
 
 
 class SkuDecision(Input):
+    quote_id: UUID | None = Field(default=None, alias='quoteId')
     sku_id: Annotated[StrictStr, Field(min_length=1, max_length=200, alias='skuId')]
     status: Literal['matched', 'uncertain', 'not_found']
     # Legacy callers supply the selected source at the top level.
+    quantity: SupplyQuantity = 1
     supplier_sku_id: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=200, alias='supplierSkuId')]
     supplier_spec: Annotated[StrictStr | None, Field(default=None, min_length=1, max_length=300, alias='supplierSpec')]
     unit_price: OptionalCost | None = Field(default=None, alias='unitPrice')
@@ -69,7 +72,8 @@ class SkuDecision(Input):
     @model_validator(mode='after')
     def complete_match(self):
         if self.candidates:
-            if self.supplier_sku_id or self.supplier_spec or self.unit_price is not None or self.shipping is not None:
+            if ('quantity' in self.model_fields_set or self.quote_id or self.supplier_sku_id or self.supplier_spec
+                    or self.unit_price is not None or self.shipping is not None):
                 raise ValueError('请使用候选货源填写对应关系')
             selected = sum(choice.selected for choice in self.candidates)
             if selected != (1 if self.status == 'matched' else 0):
@@ -79,7 +83,8 @@ class SkuDecision(Input):
                 raise ValueError('同一 SKU 的货源规格重复')
         elif self.status == 'matched' and (not self.supplier_sku_id or not self.supplier_spec):
             raise ValueError('匹配成功需要提供对应的货源规格')
-        if self.status != 'matched' and (self.supplier_sku_id or self.supplier_spec or self.sale_price is not None):
+        if self.status != 'matched' and (self.quantity != 1 or self.quote_id or self.supplier_sku_id
+                                         or self.supplier_spec or self.sale_price is not None):
             raise ValueError('未确认的规格不能填写匹配或销售价格')
         return self
 
@@ -143,12 +148,12 @@ def set_sale_price(svc, principal, candidate_id, sku_id, body: SalePriceInput):
 
 def _choices(body, item):
     if item.candidates:
-        return item.candidates
+        return [choice.model_copy() for choice in item.candidates]
     if item.status != 'matched':
         return []
-    return [SkuOffer(offerUrl=body.offer_url, supplierSkuId=item.supplier_sku_id,
+    return [SkuOffer(quoteId=item.quote_id, offerUrl=body.offer_url, supplierSkuId=item.supplier_sku_id,
                      supplierSpec=item.supplier_spec, unitPrice=item.unit_price,
-                     shipping=item.shipping, selected=True)]
+                     shipping=item.shipping, quantity=item.quantity, selected=True)]
 
 
 def _inferred_offer(url):
@@ -158,10 +163,7 @@ def _inferred_offer(url):
     return OfferInput(platform=platform, url=url)
 
 
-def _detail(svc, candidate_id, version, offer, cache, item, choice):
-    if choice.quote_id:
-        from app.sourcing.jiancent_route import quoted_detail
-        return quoted_detail(svc.session, candidate_id, version, offer, item.sku_id, choice)
+def _detail(svc, candidate_id, version, offer, cache):
     if offer.platform != '1688':
         return None
     try:
@@ -175,7 +177,7 @@ def _detail(svc, candidate_id, version, offer, cache, item, choice):
             SourcingJob.offer_id == offer_id, SourcingJob.state == 'success')
             .order_by(SourcingJob.updated_at.desc(), SourcingJob.id.desc()))
         if job is None:
-            raise DomainError(409, '请先读取该货源的规格详情')
+            raise DomainError(409, '未找到匹配的报价，请提供智能店长报价回执 quoteId')
         detail = job.result or {}
         if detail.get('onePiece') is False or detail.get('douyinWaybill') is False:
             raise DomainError(409, '该货源不满足一件代发或抖音面单条件')
@@ -201,19 +203,22 @@ def _validate_choice(detail, choice):
     if choice.unit_price is not None and (detail.get('priceSource') not in ('dropship_selector','jiancent_preview')
             or source.get('unitPrice') is None or Decimal(str(source['unitPrice'])) != choice.unit_price):
         raise DomainError(409, '货源单价与代发规格结果不一致')
-    _choice_shipping(detail, choice)
+    # Preserve explicitly supplied pack freight on older drafts.
+    if source.get('shipping') is not None and (choice.shipping is None or choice.quantity == 1):
+        quoted = Decimal(str(source['shipping']))
+        if choice.shipping is not None and choice.shipping != quoted:
+            raise DomainError(409, '货源运费与一件代发报价不一致')
+        choice.shipping = quoted
 
 
-def _choice_shipping(detail, choice):
-    # The collected quote is for exactly one item. Other quantities need their own quote.
-    if detail is not None and choice.quantity == 1:
-        sku = next((row for row in detail.get('skus', []) if row.get('skuId') == choice.supplier_sku_id), None)
-        if sku is not None and sku.get('shipping') is not None:
-            actual = Decimal(str(sku['shipping']))
-            if choice.shipping is not None and choice.shipping != actual:
-                raise DomainError(409, '货源运费与一件代发报价不一致')
-            return actual
-    return choice.shipping
+def uses_shop_pricing(session, row):
+    # Preserve the exact contract of an existing transfer, including interrupted writes.
+    if row.payload.get('schemaVersion') == 3:
+        return True
+    transfer = session.get(SourcingTransfer, row.candidate_id)
+    if transfer is not None:
+        return transfer.cost_snapshot is not None
+    return not session.info.get('legacy_candidate_pricing')
 
 
 def read(svc, principal, candidate_id):
@@ -228,10 +233,18 @@ def read(svc, principal, candidate_id):
     stale = capture is None or capture.payload_sha256 != row.capture_sha256
     original = with_merchant_codes(candidate, capture.payload, svc.session) if capture is not None else {}
     codes = {sku.get('skuId'):sku.get('merchantCode') for sku in original.get('skus', []) if isinstance(sku, dict)}
-    if row.payload.get('schemaVersion') != 2:
+    by_shop = uses_shop_pricing(svc.session, row)
+    if row.payload.get('schemaVersion') not in (2, 3):
         # Existing single-source drafts remain readable and transferable.
         payload = dict(row.payload)
+        payload.pop('acceptedProductId', None)
         payload['skus'] = [{**sku, 'merchantCode':codes.get(sku.get('skuId'))} for sku in payload.get('skus', [])]
+        if by_shop:
+            for item in payload['skus']:
+                item.pop('salePrice', None)
+            payload['ready'] = not stale and bool(payload['skus']) and all(
+                sku.get('status') == 'matched' and sku.get('merchantCode') and sku.get('unitPrice') is not None
+                and sku.get('quantity') and sku.get('shipping') is not None for sku in payload['skus'])
         return {'captureVersion':row.capture_sha256, 'stale':stale, 'updatedAt':row.updated_at, **payload}
     from app.sourcing.service import match_read, offer_read
     offers = svc.session.scalars(select(SourceOffer).where(SourceOffer.candidate_id == candidate_id)
@@ -258,9 +271,11 @@ def read(svc, principal, candidate_id):
             'offerUrl':offers_by_id[chosen.offer_id].url if chosen and chosen.offer_id in offers_by_id else None,
             'unitPrice':str(chosen.unit_price) if chosen and chosen.unit_price is not None else None,
             'shipping':str(chosen.shipping) if chosen and chosen.shipping is not None else None,
-            'salePrice':sku.get('salePrice'), 'reason':sku.get('reason', ''), 'candidates':options})
+            **({'quantity':chosen.quantity if chosen else None} if by_shop else {'salePrice':sku.get('salePrice')}),
+            'reason':sku.get('reason', ''), 'candidates':options})
     ready = not stale and bool(results) and all(item['status'] == 'matched' and item['merchantCode']
-            and item['unitPrice'] is not None and item['salePrice'] is not None for item in results)
+            and item['unitPrice'] is not None and item['shipping' if by_shop else 'salePrice'] is not None
+            for item in results)
     selected_urls = {item['offerUrl'] for item in results if item['offerUrl']}
     return {'captureVersion':row.capture_sha256, 'stale':stale, 'updatedAt':row.updated_at,
             'offerUrl':next(iter(selected_urls)) if len(selected_urls) == 1 else None,
@@ -277,18 +292,30 @@ def report_ready(svc, principal, candidate_id):
         from app.reporting.events import item_result
         item_result(svc.session, svc.candidate(principal, candidate_id), 'sourcing.ready', 'sourcing:'+candidate_id)
 
+    return value
+
 
 def save(svc, principal, candidate_id, body: DraftInput):
+    legacy = svc.session.info.get('legacy_candidate_pricing', False)
     if not principal.has('collection.read'):
         raise DomainError(403, '需要采集结果读取权限')
     candidate = svc.candidate(principal, candidate_id, lock=True)
-    if svc.session.get(SourcingTransfer, candidate_id) is not None:
-        raise DomainError(409, '商品正在转入商品库或已转入，不能修改本次匹配结果')
     capture = svc.session.scalar(select(CapturedProduct).where(CapturedProduct.candidate_id == candidate_id).with_for_update())
     if capture is None:
         raise DomainError(409, '请先采集商品到运营中心')
     if capture.payload_sha256 != body.capture_version:
         raise DomainError(409, '采集资料已变化，请重新匹配')
+    row = svc.session.get(SourcingDraft, candidate_id)
+    receipt = (row.payload.get('jiancentWrite') or {}) if row else {}
+    fingerprint = digest(body.model_dump(mode='json', by_alias=True, exclude_unset=True,
+        exclude={} if legacy else {'skus': {'__all__': {'sale_price'}}}))
+    if receipt.get('request') == fingerprint and row.capture_sha256 == body.capture_version:
+        saved = read(svc, principal, candidate_id)
+        if digest(saved) == receipt.get('result'):
+            return saved
+        raise DomainError(409, '原写回已成功，之后匹配或定价已变化，请回读当前结果')
+    if svc.session.get(SourcingTransfer, candidate_id) is not None:
+        raise DomainError(409, '商品正在转入商品库或已转入，不能修改本次匹配结果')
     original = with_merchant_codes(candidate, capture.payload, svc.session).get('skus')
     if not isinstance(original, list):
         raise DomainError(409, '采集规格无效')
@@ -299,7 +326,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
         raise DomainError(409, '结果必须对应采集商品的全部 SKU')
     original_by_id = {item['skuId']:item for item in original}
     prices = {}
-    if svc.session.get(ProductPricingPlan, candidate_id) is not None:
+    if legacy and svc.session.get(ProductPricingPlan, candidate_id) is not None:
         prices = {row.sku_id:row.listing_price for row in svc.session.scalars(select(SkuPricingPlan).where(
             SkuPricingPlan.candidate_id == candidate_id, SkuPricingPlan.capture_sha256 == body.capture_version))
             if row.sku_id in original_by_id and row.merchant_code == original_by_id[row.sku_id].get('merchantCode')}
@@ -309,8 +336,9 @@ def save(svc, principal, candidate_id, body: DraftInput):
     declared = {offer.url:offer for offer in body.offers}
     if body.offer_url and body.offer_url not in declared:
         declared[body.offer_url] = OfferInput(platform='1688', url=body.offer_url)
-    for item in body.skus:
-        for choice in _choices(body, item):
+    choices = {item.sku_id:_choices(body, item) for item in body.skus}
+    for group in choices.values():
+        for choice in group:
             if choice.offer_url not in declared:
                 declared[choice.offer_url] = _inferred_offer(choice.offer_url)
     for offer in declared.values():
@@ -321,11 +349,17 @@ def save(svc, principal, candidate_id, body: DraftInput):
                 canonical_1688(offer.url)
             except ValueError:
                 raise DomainError(422, '1688 货源链接无效') from None
+    from app.sourcing.jiancent_quotes import bind_quotes
+    bind_quotes(svc.session, candidate_id, body.capture_version, choices)
     cache = {}
-    for item in body.skus:
-        for choice in _choices(body, item):
-            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache, item, choice)
-            _validate_choice(detail, choice)
+    for group in choices.values():
+        for choice in group:
+            offer = declared[choice.offer_url]
+            if choice.quote_id:
+                if offer.platform != '1688':
+                    raise DomainError(409, '智能店长报价与货源平台不一致')
+                continue
+            _validate_choice(_detail(svc, candidate_id, body.capture_version, offer, cache), choice)
     now = int(time.time())
     existing_offers = {offer.url:offer for offer in svc.session.scalars(
         select(SourceOffer).where(SourceOffer.candidate_id == candidate_id)).all()}
@@ -355,7 +389,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
         original_sku = original_by_id[item.sku_id]
         sku_name = ' / '.join(str(spec.get('value') or '').strip() for spec in original_sku.get('specs', [])
                               if isinstance(spec, dict) and str(spec.get('value') or '').strip()) or item.sku_id
-        for choice in _choices(body, item):
+        for choice in choices[item.sku_id]:
             offer = existing_offers[choice.offer_url]
             match = svc.session.scalar(select(SourceMatch).where(SourceMatch.offer_id == offer.id,
                 SourceMatch.library_product_id == record_id, SourceMatch.sku_id == item.sku_id,
@@ -367,8 +401,7 @@ def save(svc, principal, candidate_id, body: DraftInput):
                 svc.session.add(match)
             match.sku_name = sku_name[:500]
             match.merchant_code = original_sku.get('merchantCode')
-            detail = _detail(svc, candidate_id, body.capture_version, declared[choice.offer_url], cache, item, choice)
-            match.unit_price, match.shipping, match.quantity = choice.unit_price, _choice_shipping(detail, choice), choice.quantity
+            match.unit_price, match.shipping, match.quantity = choice.unit_price, choice.shipping, choice.quantity
             match.price_recorded_at = now if match.unit_price is not None or match.shipping is not None else None
             match.ai_info = {'supplierSkuId':choice.supplier_sku_id, 'aiScore':choice.ai_score,
                 'reason':choice.reason, 'captureVersion':body.capture_version,
@@ -377,18 +410,27 @@ def save(svc, principal, candidate_id, body: DraftInput):
             match.selected, match.updated_at = choice.selected, now
     skus = []
     for item in body.skus:
-        price = prices.get(item.sku_id, item.sale_price) if item.status == 'matched' else item.sale_price
-        skus.append({'skuId':item.sku_id, 'status':item.status, 'salePrice':str(price) if price is not None else None,
-                     'reason':item.reason})
-    payload = {'schemaVersion':2, 'skus':skus}
-    row = svc.session.get(SourcingDraft, candidate_id)
+        entry = {'skuId':item.sku_id, 'status':item.status, 'reason':item.reason}
+        if legacy:
+            price = prices.get(item.sku_id, item.sale_price) if item.status == 'matched' else item.sale_price
+            entry['salePrice'] = str(price) if price is not None else None
+        skus.append(entry)
+    payload = {'schemaVersion':2 if legacy else 3, 'skus':skus}
     if row is None:
         row = SourcingDraft(candidate_id=candidate_id, capture_sha256=body.capture_version, payload=payload, updated_at=now)
         svc.session.add(row)
     else:
         row.capture_sha256, row.payload, row.updated_at = body.capture_version, payload, now
     svc.session.flush()
-    report_ready(svc, principal, candidate_id)
-    ledger_actions.pricing(svc, candidate, now, start=any(item.sale_price is not None for item in body.skus))
+    saved = report_ready(svc, principal, candidate_id)
+    quoted = any(c.quote_id for group in choices.values() for c in group)
+    if quoted:
+        receipt = {'request':fingerprint, 'result':digest(saved)}
+        row.payload = {**payload, 'jiancentWrite':receipt}
+    if legacy:
+        ledger_actions.pricing(svc, candidate, now, start=any(item.sale_price is not None for item in body.skus))
     svc.commit()
-    return read(svc, principal, candidate_id)
+    confirmed = read(svc, principal, candidate_id)
+    if quoted and digest(confirmed) != receipt['result']:
+        raise DomainError(409, '写后回读的匹配结果已变化，请核对当前结果')
+    return confirmed

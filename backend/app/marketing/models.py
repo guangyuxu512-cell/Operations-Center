@@ -8,6 +8,17 @@ from app.selection.models import Base
 LEDGER_PENDING = "operation <> 'list' AND (ledger_state IS NULL OR ledger_state <> state)"
 
 
+class ShopPricing(Base):
+    """One revision per actual Douyin shop. Device and window are deliberately absent."""
+    __tablename__ = 'ops_shop_pricing'
+    platform_shop_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    version: Mapped[int] = mapped_column(Integer, primary_key=True)
+    shop_name: Mapped[str] = mapped_column(String(200), nullable=False)
+    terms: Mapped[dict | None] = mapped_column(JSON)
+    updated_at: Mapped[int] = mapped_column(Integer, nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(64), nullable=False)
+
+
 class MarketingRun(Base):
     __tablename__ = 'ops_marketing_runs'
     __table_args__ = (

@@ -12,11 +12,11 @@ from app.sourcing.models import SourceMatch, SourcingJob
 from app.selection.models import CapturedProduct, CollectionSubmission, NativeCollectionJob
 
 
-def setup_app(tmp_path):
+def setup_app(tmp_path, *, legacy_pricing=False):
     token_file = tmp_path / 'pdc-read.token'
     token_file.write_text('synthetic-pdc-token', encoding='utf-8')
     token_file.chmod(0o600)
-    settings = Settings(database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
+    settings = Settings(legacy_candidate_pricing=legacy_pricing, database_url=f"sqlite+pysqlite:///{(tmp_path / 'ops.db').as_posix()}",
         state_dir=tmp_path, admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40),
         local_schema=True, product_library_origin='https://pdc.example.test', product_library_token_file=token_file)
     app = create_app(settings)
@@ -184,8 +184,8 @@ def test_native_capture_drives_sourcing_without_reading_product_library(tmp_path
                  'skus':[{'skuId':'sku-white', 'status':'matched', 'supplierSkuId':'sku-1688',
                           'supplierSpec':'白色', 'unitPrice':'8.50', 'shipping':None, 'salePrice':'20.00'}]}
         saved = client.put(prefix+'/ai-draft', headers=headers, json=draft)
-        assert saved.status_code == 200 and saved.json()['ready'] is True
-        assert saved.json()['skus'][0]['salePrice'] == '20.00'
+        assert saved.status_code == 200 and saved.json()['ready'] is False  # 实际运费未知
+        assert 'salePrice' not in saved.json()['skus'][0]
         bad_sku = {**draft, 'skus':[{**draft['skus'][0], 'supplierSkuId':'wrong'}]}
         assert client.put(prefix+'/ai-draft', headers=headers, json=bad_sku).status_code == 409
         bad_price = {**draft, 'skus':[{**draft['skus'][0], 'unitPrice':'8.51'}]}

@@ -91,7 +91,7 @@ def test_100k_skus_parallel_write_crud_and_relationship_integrity(tmp_path, sour
             ) q"""))
             assert counts == (expected_matches, expected_skus, 0) and wrong == 0
     integrity(100000, 200000)
-    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+    settings = Settings(legacy_candidate_pricing=True, database_url=sourcing_database_url, state_dir=tmp_path,
                         admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40))
     app = create_app(settings)
     headers = {'Authorization':'Bearer '+settings.admin_token}

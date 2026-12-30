@@ -11,7 +11,7 @@ from test_sourcing_multi import body, seed_capture
 
 
 def test_delete_skus_preserves_survivors_and_transfers_only_them(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path / 'pdc-write.token'
     token.write_text('synthetic-write-token', encoding='utf-8')
     token.chmod(0o600)
@@ -62,7 +62,7 @@ def test_delete_skus_preserves_survivors_and_transfers_only_them(tmp_path):
 
 
 def test_delete_all_skus_and_active_job_safety(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     with TestClient(app) as client:
         cid, _ = candidate(client, admin, legacy=False)
         seed_capture(client, cid)
@@ -82,7 +82,7 @@ def test_delete_all_skus_and_active_job_safety(tmp_path):
 
 
 def test_nineteen_matched_and_three_deleted_transfer_nineteen(tmp_path):
-    app, admin, _ = setup_app(tmp_path)
+    app, admin, _ = setup_app(tmp_path, legacy_pricing=True)
     token = tmp_path/'pdc-write.token'
     token.write_text('synthetic-write-token',encoding='utf-8')
     token.chmod(0o600)

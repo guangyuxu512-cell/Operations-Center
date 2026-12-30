@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
-import { Library, Store } from '@lucide/vue'
+import { Library, Store, Tags } from '@lucide/vue'
 import {
   darkTheme, dateZhCN, NButton, NCard, NConfigProvider, NDialogProvider,
   NForm, NFormItem, NGlobalStyle, NInput, NMessageProvider, zhCN,
@@ -19,7 +19,9 @@ const overrides = computed(() => createNaiveThemeOverrides(theme.resolvedPreset)
 const navigation = [{ type: 'module' as const, moduleCode: 'selection', moduleName: '选品',
   routePath: '/selection', icon: Library },
   { type: 'module' as const, moduleCode: 'store-products', moduleName: '店铺商品',
-    routePath: '/store-products', icon: Store }]
+    routePath: '/store-products', icon: Store },
+  { type: 'module' as const, moduleCode: 'shop-pricing', moduleName: '定价与优惠',
+    routePath: '/shop-pricing', icon: Tags }]
 
 const authenticated = ref(false)
 const token = ref('')

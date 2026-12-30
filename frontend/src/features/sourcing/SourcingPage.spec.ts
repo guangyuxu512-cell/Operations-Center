@@ -46,34 +46,18 @@ beforeEach(() => {
   calls.addMatch.mockResolvedValue({})
 })
 
-it('在同一弹窗打开整件商品的定价，显示全部 SKU 和原上货价', async () => {
-  const version = 'a'.repeat(64)
-  calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:version,
-    skus:product.skus.map((sku, index) => ({ ...sku, merchantCode:`SYCF00000${index+1}` })) } })
-  calls.aiDraft.mockResolvedValue({ captureVersion:version, stale:false, ready:true, updatedAt:1, offerUrl:null,
-    skus:product.skus.map((sku, index) => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
-      supplierSpec:'白色', unitPrice:'8.50', salePrice:index === 0 ? '20.00' : '25.00', shipping:null, reason:'' })) })
-  calls.pricing.mockResolvedValue({ status:'not_configured', candidateId:'candidate-1',
-    captureVersion:version, version:0, discountZhe:null, stages:[], transferred:false, transferPending:false,
-    skus:product.skus.map((sku, index) => ({ skuId:sku.skuId, name:sku.name, merchantCode:`SYCF00000${index+1}`,
-      priceBasis:'listing', matched:true, normalPrice:null, supplierCost:null, listingPrice:index === 0 ? '20.00' : '25.00' })) })
-  const wrapper = mountPage({ embedded:true, candidateId:'candidate-1' })
+it('旧草稿只显示货源、数量和报价运费，不再显示售价或调用候选定价', async () => {
+  calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:'a'.repeat(64) } })
+  calls.aiDraft.mockResolvedValue({ stale:false, ready:true, updatedAt:1,
+    skus:product.skus.map(sku => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
+      supplierSpec:'白色', unitPrice:'8.50', quantity:6, salePrice:'99.88', shipping:'0.00', reason:'' })) })
+  const wrapper = mountPage()
   await flushPromises()
-  expect(wrapper.findAll('button').filter(button => button.text() === '上货价')).toHaveLength(0)
-  await wrapper.findAll('button').find(button => button.text() === '商品定价')!.trigger('click')
-  await flushPromises()
-  expect(wrapper.get('button[aria-label="查看完整 SKU 编码 SYCF000001"]').text()).toBe('SYCF000001')
-  expect(wrapper.text()).toContain('黑色两只装')
-  expect(wrapper.text()).toContain('SKU 利润')
-  expect(wrapper.text()).toContain('上货价')
-  expect(wrapper.text()).toContain('¥20.00')
-  expect(wrapper.find('.offers-panel').exists()).toBe(false)
-  expect(wrapper.find('.n-split').exists()).toBe(false)
-  expect(calls.pricing).toHaveBeenCalledExactlyOnceWith('candidate-1')
-  expect(wrapper.get('.pricing-plan').text()).toContain('¥25.00')
-  await wrapper.findAll('button').find(button => button.text() === '返回货源匹配')!.trigger('click')
-  await flushPromises()
-  expect(wrapper.find('.offers-panel').exists()).toBe(true)
+  expect(wrapper.text()).toContain('采购数量')
+  expect(wrapper.text()).toContain('报价运费')
+  expect(wrapper.text()).toContain('¥0.00')
+  expect(wrapper.text()).not.toMatch(/99.88|商品定价|上货价/)
+  expect(calls.pricing).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 
@@ -139,8 +123,8 @@ it('在原 SKU 表中显示 AI 草稿的匹配状态和未核实价格', async (
   expect(wrapper.text()).toContain('AI 匹配')
   expect(wrapper.text()).toContain('已匹配')
   expect(wrapper.text()).toContain('白×2')
-  expect(wrapper.text()).toContain('参考 ¥8.50')
-  expect(wrapper.text()).toContain('上货 ¥20.00')
+  expect(wrapper.text()).toContain('¥8.50')
+  expect(wrapper.text()).not.toContain('上货 ¥20.00')
   expect(wrapper.text()).toContain('未找到')
   expect(wrapper.text()).toContain('没有对应规格')
   expect(wrapper.find('a[href="https://detail.1688.com/offer/123456789.html"]').exists()).toBe(true)
@@ -171,7 +155,7 @@ it('显示多个带评分的货源，可针对 SKU 查看和选用备选', async
   expect(wrapper.text()).toContain('SY123')
   expect(wrapper.text()).toContain('AI 98 分')
   expect(wrapper.text()).toContain('AI 94 分')
-  expect(wrapper.text()).toContain('代发 ¥8.50')
+  expect(wrapper.text()).toContain('¥8.50')
   const selectedImage = wrapper.get('img[alt="货源 SKU 图片"]')
   expect(selectedImage.attributes('src')).toBe('https://img.alicdn.com/supplier-a.jpg')
   expect(selectedImage.attributes('referrerpolicy')).toBe('no-referrer')
@@ -268,7 +252,7 @@ it('为具体 SKU 保存货源规格、价格和手填运费', async () => {
     .find(item => item.textContent?.includes(label))!.querySelector<HTMLInputElement>('input')!
   const set = (input: HTMLInputElement, value: string) => { input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })) }
   set(formInput('货源规格'), '白色两只装')
-  set(formInput('货源单价'), '12.50')
+  set(formInput('供货价'), '12.50')
   set(formInput('运费（元）'), '3.50')
   await flushPromises()
   ;[...document.querySelectorAll<HTMLButtonElement>('.n-dialog button')].find(button => button.textContent?.trim() === '保存')!.click()
