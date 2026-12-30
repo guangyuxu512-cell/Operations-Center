@@ -257,7 +257,7 @@ const skuColumns = computed<DataTableColumns<Sku>>(() => [
   } },
   { title: '采购数量', key: 'quantity', width: 86,
     render: row => (selectedMatch(row) ?? aiSkuById.value.get(row.skuId))?.quantity ?? '—' },
-  { title: '实际运费', key: 'shipping', width: 96, render: row => {
+  { title: '报价运费', key: 'shipping', width: 96, render: row => {
     const shipping = (selectedMatch(row) ?? aiSkuById.value.get(row.skuId))?.shipping
     return shipping == null ? '待确认' : '¥' + shipping
   } },
@@ -364,7 +364,7 @@ const matchTableWidth = computed(() => matchColumns.value.reduce((width, column)
       <NFormItem label="匹配备注"><NInput v-model:value="matchForm.reason" maxlength="500" /></NFormItem>
       <NFormItem label="供货价（元／份）"><NInput v-model:value="matchForm.unitPrice" placeholder="未知可留空" /></NFormItem>
       <NFormItem label="所需货源份数"><NInputNumber v-model:value="matchForm.quantity" :min="1" :max="100000" :precision="0" /></NFormItem>
-      <NFormItem label="整单实际运费（元）"><NInput v-model:value="matchForm.shipping" placeholder="未知可留空" /></NFormItem>
+      <NFormItem label="报价运费（元）"><NInput v-model:value="matchForm.shipping" placeholder="未知可留空" /></NFormItem>
       <template #action><NSpace><NButton @click="matchModal = false">取消</NButton><NButton type="primary" :loading="matchSaving" :disabled="!matchForm.sourceSpec.trim() || !matchOfferId" @click="saveMatch">保存</NButton></NSpace></template>
     </NModal>
     <NModal v-model:show="alternativesModal" preset="card" :title="'SKU 备选货源 · ' + (activeSku?.name || '')"

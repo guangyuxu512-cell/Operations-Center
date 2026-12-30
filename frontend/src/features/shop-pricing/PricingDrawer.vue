@@ -55,7 +55,7 @@ async function save(terms: Terms | null) {
           <NCollapseItem title="定价公式" name="formula">
             <NFormItem label="成交价"><NInput v-model:value="form.targetFormula" /></NFormItem>
             <NFormItem label="上架标价"><NInput v-model:value="form.listingFormula" /></NFormItem>
-            <NText depth="3">货款已乘采购数量。实际运费按整单算一次。折扣填 7 代表 0.7，留空按 1 算。</NText>
+            <NText depth="3">货款已乘采购数量。实际运费按报价只加一次。折扣填 7 代表 0.7，留空按 1 算。</NText>
           </NCollapseItem>
         </NCollapse>
       </NForm>

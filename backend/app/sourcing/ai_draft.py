@@ -203,19 +203,12 @@ def _validate_choice(detail, choice):
     if choice.unit_price is not None and (detail.get('priceSource') not in ('dropship_selector','jiancent_preview')
             or source.get('unitPrice') is None or Decimal(str(source['unitPrice'])) != choice.unit_price):
         raise DomainError(409, '货源单价与代发规格结果不一致')
-    choice.shipping = _choice_shipping(detail, choice)
-
-
-def _choice_shipping(detail, choice):
-    # The collected quote is for exactly one item. Other quantities need their own quote.
-    if detail is not None and choice.quantity == 1:
-        sku = next((row for row in detail.get('skus', []) if row.get('skuId') == choice.supplier_sku_id), None)
-        if sku is not None and sku.get('shipping') is not None:
-            actual = Decimal(str(sku['shipping']))
-            if choice.shipping is not None and choice.shipping != actual:
-                raise DomainError(409, '货源运费与一件代发报价不一致')
-            return actual
-    return choice.shipping
+    # Preserve explicitly supplied pack freight on older drafts.
+    if source.get('shipping') is not None and (choice.shipping is None or choice.quantity == 1):
+        quoted = Decimal(str(source['shipping']))
+        if choice.shipping is not None and choice.shipping != quoted:
+            raise DomainError(409, '货源运费与一件代发报价不一致')
+        choice.shipping = quoted
 
 
 def uses_shop_pricing(session, row):

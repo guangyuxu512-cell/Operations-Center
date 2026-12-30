@@ -200,7 +200,7 @@ async def transfer(svc, principal, candidate_id, body, settings, transport=None)
     view = read_ai_draft(svc, principal, candidate_id) if draft is not None else None
     by_shop = bool(draft and uses_shop_pricing(svc.session, draft))
     if by_shop and view and not view.get('ready'):
-        raise DomainError(409, '请先核对全部规格、供货价和对应采购数量的实际运费')
+        raise DomainError(409, '请先核对全部规格、供货价和报价运费')
     if not capture or not draft or not view or not view.get('ready') or capture.payload_sha256 != draft.capture_sha256:
         raise DomainError(409, '请先完成当前采集商品的全部规格匹配和填价')
     # Legacy pending transfers retain their original digest. New drafts use

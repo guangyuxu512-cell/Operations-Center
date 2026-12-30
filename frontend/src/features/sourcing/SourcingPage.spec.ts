@@ -46,7 +46,7 @@ beforeEach(() => {
   calls.addMatch.mockResolvedValue({})
 })
 
-it('旧草稿只显示货源、数量和整单运费，不再显示售价或调用候选定价', async () => {
+it('旧草稿只显示货源、数量和报价运费，不再显示售价或调用候选定价', async () => {
   calls.product.mockResolvedValue({ state:'available', product:{ ...product, captureVersion:'a'.repeat(64) } })
   calls.aiDraft.mockResolvedValue({ stale:false, ready:true, updatedAt:1,
     skus:product.skus.map(sku => ({ skuId:sku.skuId, status:'matched', supplierSkuId:'source',
@@ -54,7 +54,7 @@ it('旧草稿只显示货源、数量和整单运费，不再显示售价或调�
   const wrapper = mountPage()
   await flushPromises()
   expect(wrapper.text()).toContain('采购数量')
-  expect(wrapper.text()).toContain('实际运费')
+  expect(wrapper.text()).toContain('报价运费')
   expect(wrapper.text()).toContain('¥0.00')
   expect(wrapper.text()).not.toMatch(/99.88|商品定价|上货价/)
   expect(calls.pricing).not.toHaveBeenCalled()

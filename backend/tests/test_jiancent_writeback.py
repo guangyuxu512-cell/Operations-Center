@@ -101,7 +101,7 @@ def test_invalid_evidence_does_not_replace_the_decision(dual):
 
 
 @pytest.mark.parametrize('nested', [True, False])
-def test_pack_requires_freight_for_the_requested_quantity(dual, nested):
+def test_purchase_quantity_scales_only_goods_and_preserves_quoted_shipping(dual, nested):
     c, base, auth, sessions, cid, draft, ids = dual
     path = base + '/ai-draft'
     white = draft['skus'][0]
@@ -122,11 +122,26 @@ def test_pack_requires_freight_for_the_requested_quantity(dual, nested):
         white['quantity'] = 3
         assert c.put(path, headers=auth, json=draft).status_code == 422
         del white['quantity']
-    # A single-unit quote cannot cover the pack, even if freight is omitted.
-    assert c.put(path, headers=auth, json=draft).status_code == 409
+    # With or without a repeated shipping field, use the original quote once.
+    saved = c.put(path, headers=auth, json=draft)
+    assert saved.status_code == 200, saved.text
+    result = saved.json()['skus'][0]['candidates'][0]
+    assert (result['quantity'], result['unitPrice'], result['shipping']) == (6, '2.22', '2.50')
+    assert (result['goodsCost'], result['totalCost']) == ('13.32', '15.82')
     del choice['shipping']
-    rejected = c.put(path, headers=auth, json=draft)
-    assert rejected.status_code == 409 and '份数' in rejected.text
+    assert c.put(path, headers=auth, json=draft).json() == saved.json() == c.get(path, headers=auth).json()
+    with sessions.begin() as s:
+        assert s.get(RpaTask, ids[0]).shadow_result == QUOTE
+        assert s.query(RpaTask).count() == 3
+        assert s.query(Task).filter_by(object_id=cid, kind='sourcing').count() == 1
+
+
+def test_original_request_and_receipt_must_still_match(dual):
+    c, base, auth, sessions, cid, draft, ids = dual
+    path = base + '/ai-draft'
+    choice = draft['skus'][0]
+    choice.update(quantity=6, quoteId=ids[0])
+    del choice['shipping']
     pack = dict(QUOTE, quantity=6, shippingFen=425, totalFen=1757)
     with sessions.begin() as s:
         request = s.get(RpaTask, ids[0]).request
@@ -180,6 +195,16 @@ def test_ambiguous_data_and_identical_requotes(dual):
     with sessions.begin() as s:
         s.get(RpaTask, other).shadow_result = QUOTE
     assert c.put(path, headers=auth, json=draft).json()['skus'][0]['shipping'] == '2.50'
+    # If two unambiguous old receipts exist, keep the original exact match
+    # unless the caller selected the other receipt explicitly.
+    with sessions.begin() as s:
+        row = s.get(RpaTask, other)
+        row.request = dict(row.request, quantity=6)
+        row.shadow_result = dict(QUOTE, quantity=6, shippingFen=425, totalFen=1757)
+    draft['skus'][0]['quantity'] = 6
+    assert c.put(path, headers=auth, json=draft).json()['skus'][0]['shipping'] == '4.25'
+    draft['skus'][0]['quoteId'] = ids[0]
+    assert c.put(path, headers=auth, json=draft).json()['skus'][0]['shipping'] == '2.50'
 
 
 def test_confirmed_updated_unit_price_requires_original_quote(dual):
@@ -197,6 +222,8 @@ def test_confirmed_updated_unit_price_requires_original_quote(dual):
     ('ok', 'lost_ack', 'missing', 'wrong_product', 'conflict','stale')] + [('postgres','concurrent')], indirect=['site'])
 def test_replay_after_transfer_reads_one_verified_product(dual, tmp_path, fault):
     c, base, auth, sessions, cid, draft, ids = dual
+    draft['skus'][0]['quantity'] = 6
+    draft['skus'][1]['quantity'] = 2
     token = tmp_path / 'mock-write.token'
     token.write_text('synthetic-only', encoding='utf-8')
     token.chmod(0o600)
@@ -263,4 +290,7 @@ def test_replay_after_transfer_reads_one_verified_product(dual, tmp_path, fault)
         tasks = list(s.scalars(select(Task)))
         assert sorted(t.kind for t in tasks) == ['sourcing','transfer']
         assert all(t.state == 'completed' for t in tasks if t.kind != 'pricing')
-        assert s.get(SourcingTransfer, cid).product_id == pid
+        transfer_row = s.get(SourcingTransfer, cid)
+        assert transfer_row.product_id == pid
+        assert sorted((v['quantity'], v['goodsCost'], v['shipping']) for v in transfer_row.cost_snapshot.values()) == [
+            (2, '4.44', '0.00'), (6, '13.32', '2.50')]

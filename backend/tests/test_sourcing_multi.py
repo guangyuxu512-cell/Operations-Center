@@ -85,7 +85,7 @@ def test_manual_price_change_does_not_claim_to_be_platform_verified(tmp_path):
         assert client.get('/api/v1/sourcing/sku/'+code, headers=admin).json()['selected']['priceSource'] == 'manual'
 
 
-def test_one_piece_freight_flows_into_matching_without_guessing_other_quantities(tmp_path):
+def test_matching_uses_existing_freight_once_for_all_quantities(tmp_path):
     app, admin, _ = setup_app(tmp_path)
     with TestClient(app) as client:
         candidate_id, _ = candidate(client, admin, legacy=False)
@@ -107,7 +107,7 @@ def test_one_piece_freight_flows_into_matching_without_guessing_other_quantities
         assert client.put(prefix+'/ai-draft', headers=admin, json=payload).status_code == 200
         match = next(item for item in client.get(prefix, headers=admin).json()['matches']
                      if item['skuId'] == 'sku-0' and item['selected'])
-        assert match['shipping'] is None and match['totalCost'] is None
+        assert match['shipping'] == '2.80' and match['totalCost'] == '19.80'
 
 
 def test_legacy_detail_price_requires_a_fresh_one_piece_read(tmp_path):
