@@ -26,6 +26,8 @@ async function preview() {
 async function save(terms: Terms | null) {
   if (busy.value || !props.canEdit) return
   busy.value = true
+  revision++
+  error.value = ''
   try {
     const saved = await shopPricing.save(props.shop, terms)
     const shop = saved.shops.find(item => item.platformShopId === props.shop.platformShopId)
@@ -48,14 +50,14 @@ async function save(terms: Terms | null) {
           <NGi><NFormItem label="固定加价（元）"><NInput v-model:value="form.markup" /></NFormItem></NGi>
           <NGi><NFormItem label="预留运费（元）"><NInput v-model:value="form.reserve" /></NFormItem></NGi>
           <NGi><NFormItem label="商品折扣（折）">
-            <NInput :value="form.discountZhe ?? ''" placeholder="不打折" @update:value="value => form.discountZhe = value || null" />
+            <NInput :value="form.discountZhe ?? ''" placeholder="七折填 7，不打折留空" @update:value="value => form.discountZhe = value || null" />
           </NFormItem></NGi>
         </NGrid>
         <NCollapse>
           <NCollapseItem title="定价公式" name="formula">
             <NFormItem label="成交价"><NInput v-model:value="form.targetFormula" /></NFormItem>
             <NFormItem label="上架标价"><NInput v-model:value="form.listingFormula" /></NFormItem>
-            <NText depth="3">货款已乘采购数量。实际运费按报价只加一次。折扣填 7 代表 0.7，留空按 1 算。</NText>
+            <NText depth="3">成交价公式可用货款、固定加价、定价系数、实际运费、预留运费、折扣。上架标价还可用成交价。货款已乘采购数量，实际运费按报价只加一次。</NText>
           </NCollapseItem>
         </NCollapse>
       </NForm>
@@ -81,7 +83,7 @@ async function save(terms: Terms | null) {
       <NGrid :cols="12" :x-gap="12" item-style="align-self: end">
         <NGi :span="5"><NText depth="3">货款（元）</NText><NInput v-model:value="cost" placeholder="货款（元）" /></NGi>
         <NGi :span="5"><NText depth="3">实际运费（元）</NText><NInput v-model:value="shipping" placeholder="实际运费（元）" /></NGi>
-        <NGi :span="2"><NButton :disabled="!cost || !shipping" @click="preview">试算</NButton></NGi>
+        <NGi :span="2"><NButton :disabled="busy || !cost || !shipping" @click="preview">试算</NButton></NGi>
       </NGrid>
       <NDivider v-if="result" />
       <NFlex v-if="result" justify="space-between">

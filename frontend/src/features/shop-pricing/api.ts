@@ -1,4 +1,5 @@
 import { request } from '@/api'
+import { pricingMessage } from './validation'
 
 export type Offer = { type: string; content: string }
 export type Terms = {
@@ -30,9 +31,9 @@ export const shopPricing = {
   preview: (terms: Terms, goodsCost: string, shipping: string) =>
     request<{ targetPrice: string; price: string }>(endpoint + '/preview', {
       method: 'POST', body: JSON.stringify({ terms, goodsCost, shipping }),
-    }),
+    }, pricingMessage),
   save: (shop: Shop, terms: Terms | null) => request<{ shops: Shop[] }>(endpoint, {
     method: 'PUT', body: JSON.stringify({ terms,
       shops: [{ platformShopId: shop.platformShopId, expectedVersion: shop.version }] }),
-  }),
+  }, pricingMessage),
 }
