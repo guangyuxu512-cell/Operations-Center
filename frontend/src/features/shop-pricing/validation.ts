@@ -11,12 +11,13 @@ const messages = new Map([
   ['shops', '店铺信息已变化，请刷新列表后重新选择店铺'],
 ])
 
-function hint(issue: unknown): string {
+function hint(issue: unknown, rows: number[]): string {
   if (!issue || typeof issue !== 'object' || !('loc' in issue) || !Array.isArray(issue.loc)) return ''
   const path = issue.loc.filter(part => part !== 'body' && part !== 'terms')
   if (path[0] === 'offers' && typeof path[1] === 'number') {
     const field = path[2] === 'type' ? '优惠类型（1 至 80 字）' : '优惠内容（1 至 500 字）'
-    return '请填写第 ' + (path[1] + 1) + ' 行' + field + '，不用这行可以删除'
+    const row = rows[path[1]] ?? path[1]
+    return '请填写第 ' + (row + 1) + ' 行' + field + '，不用这行可以删除'
   }
   if (path.length) return messages.get(path[0]) ?? ''
   if ('msg' in issue && typeof issue.msg === 'string') {
@@ -26,6 +27,6 @@ function hint(issue: unknown): string {
   return ''
 }
 
-export function pricingMessage(issues: unknown[]): string {
-  return [...new Set(issues.map(hint).filter(Boolean))].join('。') || '请检查本店定价和优惠的填写格式'
+export function pricingMessage(issues: unknown[], rows: number[]): string {
+  return [...new Set(issues.map(issue => hint(issue, rows)).filter(Boolean))].join('。') || '请检查本店定价和优惠的填写格式'
 }

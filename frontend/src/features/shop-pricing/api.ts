@@ -26,14 +26,24 @@ export const initialTerms = (): Terms => ({
 })
 
 const endpoint = '/api/v1/marketing/shop-pricing'
+
+function submit<T>(path: string, method: 'POST' | 'PUT', terms: Terms | null, fields: object) {
+  // Ignore untouched rows without changing the draft or its visible row numbers.
+  const rows: number[] = []
+  const offers = terms?.offers.filter(({ type, content }, index) => {
+    if (!type.trim() && !content.trim()) return false
+    rows.push(index)
+    return true
+  })
+  const body = JSON.stringify({ ...fields, terms: terms && { ...terms, offers } })
+  return request<T>(path, { method, body }, issues => pricingMessage(issues, rows))
+}
+
 export const shopPricing = {
   list: () => request<{ shops: Shop[]; canEdit: boolean }>(endpoint),
   preview: (terms: Terms, goodsCost: string, shipping: string) =>
-    request<{ targetPrice: string; price: string }>(endpoint + '/preview', {
-      method: 'POST', body: JSON.stringify({ terms, goodsCost, shipping }),
-    }, pricingMessage),
-  save: (shop: Shop, terms: Terms | null) => request<{ shops: Shop[] }>(endpoint, {
-    method: 'PUT', body: JSON.stringify({ terms,
-      shops: [{ platformShopId: shop.platformShopId, expectedVersion: shop.version }] }),
-  }, pricingMessage),
+    submit<{ targetPrice: string; price: string }>(endpoint + '/preview', 'POST', terms, { goodsCost, shipping }),
+  save: (shop: Shop, terms: Terms | null) => submit<{ shops: Shop[] }>(endpoint, 'PUT', terms, {
+    shops: [{ platformShopId: shop.platformShopId, expectedVersion: shop.version }],
+  }),
 }

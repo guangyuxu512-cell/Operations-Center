@@ -11,6 +11,31 @@ function reply(status: number, body: unknown) {
 describe('店铺定价与优惠', () => {
   afterEach(() => vi.unstubAllGlobals())
 
+  it('只设五折时，额外的空优惠行不会影响试算和保存', async () => {
+    const terms = { ...initialTerms(), coefficient: '0.6', markup: '1', reserve: '3', discountZhe: '5' }
+    const draft = { ...terms, offers: [{ type: '', content: '' }, { type: '　 ', content: ' ' }] }
+    const preview = reply(200, { targetPrice: '39.00', price: '78.00' })
+    await shopPricing.preview(draft, '20', '1')
+    expect(JSON.parse(preview.mock.calls[0][1].body)).toEqual({ terms, goodsCost: '20', shipping: '1' })
+    const save = reply(200, { shops: [shop] })
+    await shopPricing.save(shop, draft)
+    expect(JSON.parse(save.mock.calls[0][1].body).terms).toEqual(terms)
+    expect(draft.offers).toHaveLength(2)
+  })
+
+  it.each([
+    [{ type: '新人礼金', content: '' }, 'content', '第 4 行优惠内容'],
+    [{ type: '', content: '5 元' }, 'type', '第 4 行优惠类型'],
+  ] as const)('只跳过空白行，保留半填行并按原位置提示 %s', async (partial, field, expected) => {
+    const filled = { type: '商品优惠券', content: '2 元' }
+    const blank = { type: '', content: '' }
+    const terms = { ...initialTerms(), offers: [blank, filled, blank, partial] }
+    const fetcher = reply(422, { detail: [{ loc: ['body', 'terms', 'offers', 1, field] }] })
+    await expect(shopPricing.save(shop, terms)).rejects.toThrow(expected)
+    expect(JSON.parse(fetcher.mock.calls[0][1].body).terms.offers).toEqual([filled, partial])
+    expect(fetcher).toHaveBeenCalledTimes(1)
+  })
+
   it('保存失败时给出具体行号和所有问题，不显示后台回显的表单', async () => {
     const fetcher = reply(422, { detail: [
       { loc: ['body', 'terms', 'offers', 1, 'content'], input: '只在表单中可见' },
