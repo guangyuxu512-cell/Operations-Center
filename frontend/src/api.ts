@@ -178,7 +178,9 @@ export function setCredential(value: string) {
   credential = value
 }
 
-async function requestResponse(path: string, options: RequestInit = {}): Promise<Response> {
+type ValidationMessage = (issues: unknown[]) => string
+
+async function requestResponse(path: string, options: RequestInit = {}, validationMessage?: ValidationMessage): Promise<Response> {
   if (!path.startsWith('/api/v1/') || path.startsWith('//')) throw new ApiError('请求地址无效')
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
@@ -198,7 +200,12 @@ async function requestResponse(path: string, options: RequestInit = {}): Promise
     let message = '请求失败'
     try {
       const body: unknown = await response.json()
-      if (body && typeof body === 'object' && 'detail' in body && typeof body.detail === 'string') message = body.detail
+      if (body && typeof body === 'object' && 'detail' in body) {
+        if (typeof body.detail === 'string') message = body.detail
+        else if (response.status === 422 && validationMessage && Array.isArray(body.detail)) {
+          message = validationMessage(body.detail)
+        }
+      }
     } catch { /* Keep a generic error for non-JSON responses. */ }
     if (response.status === 401) window.dispatchEvent(new Event('operations:unauthorized'))
     throw new ApiError(message, response.status)
@@ -206,8 +213,8 @@ async function requestResponse(path: string, options: RequestInit = {}): Promise
   return response
 }
 
-export async function request<T>(path: string, options: RequestInit = {}): Promise<T> {
-  const response = await requestResponse(path, options)
+export async function request<T>(path: string, options: RequestInit = {}, validationMessage?: ValidationMessage): Promise<T> {
+  const response = await requestResponse(path, options, validationMessage)
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }
