@@ -260,6 +260,9 @@ def _define(session, settings, principal, body, kind=None, *, library=None):
     if not settings.ledger_custom_types or not allowed or not principal.has('ledger.types'):
         raise DomainError(403, '未授权维护任务类型')
     batches.begin_write(session, 'type:' + body.eventId)
+    # Different AI clients can discover the same missing type simultaneously.
+    # Serialize only that normalized name for the duration of this transaction.
+    batches.begin_write(session, f'type-name:{library or ""}:{types.name_key(body.label)}')
     context = (('product-type:' + library, body.actorRef, kind) if library else
                ('ledger-type', batches.holder(principal), kind))
     key, sha, prior = _receipt(session, body, context=context)
@@ -295,7 +298,8 @@ def product_types(source: str, request: Request, response: Response, svc: Servic
     if not settings.ledger_custom_types or not products.permitted(policy, principal, source):
         raise DomainError(403, '商品库来源未授权')
     response.headers['Cache-Control'] = 'no-store'
-    return {'source': source, 'items': products.definitions(svc.session, source, kind)}
+    return {'source': source, 'items': products.definitions(svc.session, source, kind),
+            'automatic': types.automatic_types()}
 
 
 @router.post('/products/{source}/types')
@@ -315,7 +319,7 @@ def product_event(source: str, body: products.Event, request: Request, svc: Serv
     if not products.permitted(policy, principal, source):
         raise DomainError(403, '商品库来源未授权')
     session = svc.session
-    batches.begin_write(session, 'product:' + str(body.taskId))
+    batches.begin_write(session, f'product:{source}:{body.kind}:{body.productId}')
     key, sha, prior = _receipt(session, body, context=('product-event:' + source,))
     request.state.log_context = dict(ledger_task_id=str(body.taskId), attempt_id=str(body.attemptId),
                                      group_id=str(body.groupId) if body.groupId else None)

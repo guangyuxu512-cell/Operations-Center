@@ -87,20 +87,30 @@ def resolve(session, kind):
     return Definition.model_validate(row.definition)
 
 
-def _key(name):
+def name_key(name):
     return ' '.join(unicodedata.normalize('NFKC', name).casefold().split())
 
 
+# Software owns these events. A catalog entry is descriptive, never an AI claim grant.
+AUTOMATIC_TYPES = {'listing': ('上架', '自动上架', '商品上架', '聚水潭上架'),
+                   'promotion': ('优惠', '自动优惠', '新人礼金', '单品折扣', '商品优惠券', '优惠券', '店铺优惠')}
+
+
+def automatic_types():
+    return [dict(kind=kind, label=labels[0], perShop=TEMPLATES[kind].perShop, mode='automatic')
+            for kind, labels in AUTOMATIC_TYPES.items()]
+
+
 def define(session, principal, policy, body, kind=None, *, library=None, actor=None):
-    key = _key(body.label)
+    key = name_key(body.label)
     reserved = {*TEMPLATES, *CANDIDATE_TASKS, *policy.templates, '上架', '优惠',
                 *(name for name, _ in CANDIDATE_TASKS.values()),
                 *(t.label for t in policy.templates.values() if t.label)}
     if library:
         # The same label (e.g. 完善属性) may apply to a different object after transfer.
-        reserved = {*TEMPLATES, *CANDIDATE_TASKS, *policy.templates, '上架', '优惠', '新人礼金',
-                    '单品折扣', '转入商品库', '采集', '找货源', '自动上架', '自动优惠'}
-    if (not key or len(key) > 256 or key in {_key(s) for s in reserved}
+        reserved = {*TEMPLATES, *CANDIDATE_TASKS, *policy.templates, '转入商品库', '采集', '找货源'}
+    reserved.update(alias for names in AUTOMATIC_TYPES.values() for alias in names)
+    if (not key or len(key) > 256 or key in {name_key(s) for s in reserved}
             or key.startswith(('pl_', 'product:')) or custom(key)):
         raise DomainError(409, '请使用与现有业务不同的名称')
     owner = actor if library else holder(principal)

@@ -1,5 +1,8 @@
 """Product-library workflow observations share the ledger, never a candidate or shop grant."""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import secrets
+from threading import Barrier
 import json
 import time
 from uuid import uuid4
@@ -9,6 +12,7 @@ import pytest
 
 from test_ledger_options import URL, access
 from test_sourcing import setup_app
+from test_sourcing_postgres import sourcing_database_url
 from test_sourcing_ledger_logs import Recorder
 from app.task_ledger import Task
 
@@ -121,3 +125,59 @@ def test_delayed_first_claim_pin_retry_move_readback_and_conflicts(scene):
     send(dict(next_round,sequence=2,eventId=uuid4().hex,state='failed',leaseUntil=None,
               reason='network',evidenceSha256='c'*64))
     send(event(kind,previousTaskId=start['taskId']),409)
+
+
+def test_shared_type_directory_and_review_are_independent_of_category(scene):
+    c, admin = scene
+    automatic = c.get(TYPES, headers=admin).json()['automatic']
+    assert {(t['kind'], t['mode'], t['perShop']) for t in automatic} == {
+        ('listing', 'automatic', True), ('promotion', 'automatic', True)}
+    for label in ('商品上架', '自动上架', '商品优惠券', '单品折扣'):
+        assert c.post(TYPES, headers=admin, json=spec(label=label)).status_code == 409
+    first = c.post(TYPES, headers=admin, json=spec()).json()
+    same = c.post(TYPES, headers=admin, json=spec(actorRef='b'*64)).json()
+    assert same['kind'] == first['kind']
+    other = c.post(TYPES, headers=admin, json=spec(label='核对规格', actorRef='b'*64)).json()
+    start = event(first['kind'])
+    parallel = event(other['kind'], actorRef='b'*64, groupId=start['groupId'])
+    review = dict(start, eventId=uuid4().hex, sequence=2, state='review', leaseUntil=None,
+                  reason='verify', evidenceSha256='c'*64)
+    resumed = dict(start, eventId=uuid4().hex, sequence=3, actorRef='d'*64, groupId=str(uuid4()), attemptId=str(uuid4()))
+    for item in (start, parallel, review, review, resumed):
+        assert c.post(EVENTS, headers=admin, json=item).status_code == 200
+    assert c.post(EVENTS, headers=admin, json=dict(review, eventId=uuid4().hex, sequence=4)).status_code == 409
+    rows = c.get(URL, headers=admin, params={'productLibraryId': PID}).json()['items']
+    assert {(t['kind'], t['sequence'], t['groupId']) for t in rows} == {
+        (first['kind'], 3, resumed['groupId']), (other['kind'], 1, start['groupId'])}
+
+
+def test_postgres_concurrent_definition_and_first_claim(tmp_path, sourcing_database_url):
+    from app.config import Settings
+    from app.main import create_app
+    settings = Settings(database_url=sourcing_database_url, state_dir=tmp_path,
+                        admin_token=secrets.token_urlsafe(40), recovery_key=secrets.token_urlsafe(40))
+    app = create_app(settings)
+    admin = {'Authorization': 'Bearer ' + settings.admin_token}
+    with TestClient(app) as client:
+        policy = tmp_path / 'product.json'
+        policy.write_text(json.dumps({'productReporters': {'pdc': 'master'}}))
+        app.state.settings = replace(settings, shared_ledger=True, ledger_custom_types=True,
+                                     ledger_policy_file=policy)
+        sessions = app.state.database.sessions
+        sessions.configure(info={**sessions.kw['info'], 'shared_ledger': True})
+
+        gate = Barrier(8)
+        def request(path, body):
+            gate.wait(timeout=15)
+            return client.post(path, json=body, headers=admin)
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            actors = [f'{i:064x}' for i in range(8)]
+            definitions = list(pool.map(lambda a: request(TYPES, spec(actorRef=a)), actors))
+            assert all(r.status_code == 200 for r in definitions)
+            kind, = {r.json()['kind'] for r in definitions}
+            attempts = list(pool.map(lambda a: request(EVENTS, event(kind, actorRef=a)), actors))
+        assert sorted(r.status_code for r in attempts) == [200] + [409]*7
+        assert len(client.get(TYPES, headers=admin).json()['items']) == 1
+        rows = client.get(URL, headers=admin, params={'productLibraryId': PID}).json()['items']
+        assert len(rows) == 1 and rows[0]['kind'] == kind

@@ -55,8 +55,8 @@ def capabilities(request: Request, _principal: Annotated[Principal, Depends(requ
 @router.get("/product-groups")
 def groups(svc: Service, principal: Annotated[Principal, Depends(require_permission("group.read"))]):
     result = {"groups": svc.groups(principal)}
-    if svc.session.info.get('shared_ledger') and principal.has("group.create"):
-        from app.ledger_rules import group_rules
+    from app.ledger_rules import category_groups, group_rules
+    if svc.session.info.get('shared_ledger') and not category_groups(svc.session) and principal.has("group.create"):
         result['ledgerRules'] = [dict(value=k, label=v[0]) for k,v in group_rules(svc.session).items()]
     return result
 

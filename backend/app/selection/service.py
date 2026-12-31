@@ -214,10 +214,12 @@ class SelectionService:
         return row
 
     def groups(self, principal: Principal):
+        from app.ledger_rules import category_groups
+        show_rules = self.session.info.get('shared_ledger') and not category_groups(self.session)
         result = []
         for row, count in self.repo.groups(principal.groups):
             item = dict(groupId=row.id, name=row.name, purpose=row.purpose, productCount=count)
-            if self.session.info.get('shared_ledger'):
+            if show_rules:
                 item.update(ledgerRule=row.ledger_rule, ledgerWindow=row.ledger_window)
             result.append(item)
         return result

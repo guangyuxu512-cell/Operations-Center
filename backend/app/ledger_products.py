@@ -36,7 +36,7 @@ class Event(Strict):
     sequence: int = Field(strict=True, ge=1)
     ruleVersion: int = Field(strict=True, ge=1)
     observedAt: int = Field(strict=True, gt=0)
-    state: Literal['running', 'retry', 'completed', 'failed']
+    state: Literal['running', 'retry', 'review', 'completed', 'failed']
     step: str
     leaseUntil: int | None = Field(None, strict=True, gt=0)
     previousTaskId: UUID | None = None
@@ -125,7 +125,7 @@ def apply(session, source, body, key):
         raise DomainError(409, '领取已过期或持有人不符')
     if ((body.state == 'running') != bool(body.leaseUntil) or (body.leaseUntil is not None
             and body.leaseUntil <= body.observedAt)
-            or (body.state in ('failed', 'retry')) != bool(body.reason)
+            or (body.state in ('failed', 'retry', 'review')) != bool(body.reason)
             or (body.state != 'running') != bool(body.evidenceSha256)
             or (body.state == 'completed') != (body.outcome is not None)
             or body.state == 'completed' and (body.step != steps[-1] or body.outcome not in task.detail['outcomes'])):

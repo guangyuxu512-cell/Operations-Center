@@ -38,7 +38,15 @@ class GroupRule:
         return GROUP_RULES[self.key][1]
 
 
+def category_groups(session):
+    # The unified action observer tracks the actual work. Keep the old bindings
+    # intact for old installations and rollback, never infer progress from them.
+    return bool(session.info.get('shared_ledger') and session.info.get('ledger_candidate_actions'))
+
+
 def bindings(session):
+    if category_groups(session):
+        return {}
     legacy = session.info.get('sourcing_ledger_groups', ())
     rules = {gid: GroupRule(SOURCING, LEGACY_WINDOW) for gid in legacy}
     if session.info.get('shared_ledger'):

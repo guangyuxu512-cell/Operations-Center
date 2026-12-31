@@ -8,7 +8,7 @@ from uuid import uuid4
 from sqlalchemy import and_, func, or_, select, text
 from sqlalchemy.orm import aliased
 
-from app.ledger_rules import SOURCE, SOURCING as KIND, bindings
+from app.ledger_rules import SOURCE, SOURCING as KIND, bindings, category_groups
 from app.selection.models import Candidate, CandidateTerminal, CapturedProduct
 from app.sourcing.models import SourcingJob
 from app.sourcing.progress import AGENT_FRESH_SECONDS, GuestSnapshot, guest_snapshot
@@ -131,7 +131,13 @@ def observe(session, candidate, *, previous=None, decision=None, deleted=False):
             else:
                 terminal = session.get(CandidateTerminal, (candidate.platform, candidate.product_id)) if previous else None
                 rejected = terminal and terminal.reason in ('discarded', 'no_source', 'rejected')
-                _transition(task, now, target, discarded=rejected, decision=decision)
+                if category_groups(session):
+                    if decision or rejected:
+                        _transition(task, now, discarded=rejected, decision=decision)
+                        if task.state == 'completed':
+                            task.closed_at = task.finished_at
+                else:
+                    _transition(task, now, target, discarded=rejected, decision=decision)
                 return task.id
         if not enter and not task:
             # A real decision may be the first observable action. Re-saving a
@@ -187,9 +193,11 @@ def reconcile(session, rules, now, baseline):
             task.closed_at = now
         elif at is not None:
             _transition(task, at, discarded=True)
-        else:
+        elif not category_groups(session):
             _transition(task, now, rules.get(gid), changed=changed)
     session.flush()
+    if not groups:
+        return len(exits)
     missing = session.execute(select(Candidate.id, Candidate.group_id, Task.id).outerjoin(Task, member)
         .where(Candidate.group_id.in_(groups), or_(and_(Task.id.is_(None), ~_batched(Candidate.id)),
             and_(Task.origin == 'external', Task.batch_id.is_(None))))

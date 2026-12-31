@@ -506,3 +506,21 @@ def test_legacy_empty_attrs_are_not_filled_and_batch_does_not_finish(setup):
     item, = rows(client, admin)
     assert item['state']=='review' and item['reason']=='missing_data' and item['closedAt'] is None
     assert client.get(BATCHES+'/'+parent, headers=admin).json()['finished']==0
+
+
+def test_legacy_rule_cannot_start_or_close_work_by_moving_in_category_mode(setup):
+    from app.task_ledger import Task
+    from app.sourcing.ledger import reconcile
+    from app.ledger_rules import bindings
+    client, admin, cid, *_ = setup
+    sessions = client.app.state.database.sessions
+    entry = group(client, admin, '厨房', 'sourcing')
+    terminal = group(client, admin, '收纳', 'sourcing.reject')
+    menu = client.get('/api/v1/groups', headers=admin).json()
+    assert not menu.get('ledgerRules') and all('ledgerRule' not in row for row in menu['groups'])
+    for gid in (entry,terminal,entry):
+        move(client, admin, cid, gid)
+        with sessions.begin() as db:
+            assert db.get(Group, entry).ledger_rule == 'sourcing'
+            reconcile(db, bindings(db), int(time.time()), False)
+            assert not db.scalar(select(Task.id).where(Task.object_id==cid))
