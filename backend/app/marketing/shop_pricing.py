@@ -204,6 +204,11 @@ def save(session, rows, principal, body):
     return {'changed': len(changed), 'shops': [view(sid, live.get(sid, {}), after.get(sid)) for sid in targets]}
 
 
+class AddedSku(Input):
+    goodsCost: Decimal = Field(ge=0, max_digits=17, decimal_places=2, allow_inf_nan=False)
+    shipping: Decimal = Field(ge=0, max_digits=17, decimal_places=2, allow_inf_nan=False)
+
+
 class QuoteInput(Input):
     source: StrictStr = Field(min_length=1, max_length=48)
     productId: StrictStr = Field(pattern=r'^manual:[0-9]+$')
@@ -212,6 +217,7 @@ class QuoteInput(Input):
     captureVersion: StrictStr = Field(pattern=r'^[0-9a-f]{64}$')
     platformShopId: ShopId
     jstShopId: ShopId
+    addedSkus: dict[Annotated[StrictStr, Field(min_length=1, max_length=200)], AddedSku] = Field(default_factory=dict)
 
 
 def quote(session, body):
@@ -225,10 +231,16 @@ def quote(session, body):
     if not plan or not plan.terms:
         raise DomainError(409, '该店铺尚未设置定价')
     calculate = calculator(Terms.model_validate(plan.terms))
+    costs = transfer.cost_snapshot.copy()
+    for code, item in body.addedSkus.items():
+        if code in costs:
+            raise DomainError(409, '新增规格的商家编码已在原转入记录中')
+        costs[code] = dict(goodsCost=format(item.goodsCost, 'z.2f'), quantity=1,
+                           shipping=format(item.shipping, 'z.2f'))
     skus = []
-    for code, row in transfer.cost_snapshot.items():
+    for code, row in costs.items():
         if row.get('shipping') is None:
             raise DomainError(409, '该规格的实际运费尚未确认')
         amounts = calculate(Decimal(row['goodsCost']), Decimal(row['shipping']))
         skus.append({'merchantCode': code, **row, **amounts})
-    return {**body.model_dump(), 'version': plan.version, 'terms': plan.terms, 'skus': skus}
+    return {**body.model_dump(exclude={'addedSkus'}), 'version': plan.version, 'terms': plan.terms, 'skus': skus}
