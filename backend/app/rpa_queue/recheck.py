@@ -101,7 +101,13 @@ def _matches(task, run, result):
     expected = dict(task.request)
     expected.pop('operation')
     expected.setdefault('promotion_type', 'full_discount')
-    if run.operation == 'create':
+    if run.operation == 'create' and expected['promotion_type'] == 'product_coupon':
+        # Coupon claim/use windows are explicit and independent of task execution time.
+        if not run.activity_id:
+            return False
+        expected.pop('claimed_at')
+        expected.pop('stopped_at')
+    elif run.operation == 'create':
         begin = data.get('start_time')
         if (type(begin) is not int or not expected.pop('claimed_at') <= begin <= expected.pop('stopped_at')):
             return False

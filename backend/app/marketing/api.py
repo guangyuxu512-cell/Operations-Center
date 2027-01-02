@@ -46,6 +46,13 @@ def _single_available(shop):
     return _gift_available(shop) and _supported_worker(shop.skill_version, (3, 0, 0))
 
 
+def _coupon_available(shop):
+    # The Mac host gained the coupon transport in mac.14. A skill alone cannot add routes.
+    v = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)-mac\.(\d+)', shop.workstation_version or '')
+    return bool(v and tuple(map(int, v.groups())) >= (0, 6, 0, 14)
+                and _supported_worker(shop.skill_version, (3, 3, 0)))
+
+
 def _gift_create_available(shop):
     # Creating a newcomer-gift activity needs skill 3.1.0 on the v3 tier;
     # older gift skills only list and add to existing activities.
@@ -137,6 +144,7 @@ async def shops(request: Request, principal: Reader):
                        'shopName': row.shop_name, 'available': row.available, 'reason': row.reason,
                        'newcomerGiftAvailable': row.available and _gift_available(row),
                        'newcomerGiftCreateAvailable': row.available and _gift_create_available(row),
+                       'productCouponAvailable': row.available and _coupon_available(row),
                        'singleDiscountAvailable': row.available and _single_available(row)}
                       for row in rows if row.executor_kind == 'workstation'
                       and (allowed is None or row.platform_shop_id in allowed)]}
@@ -162,6 +170,8 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
               == (str(body.device_id), body.local_shop_id, body.platform_shop_id)]
     if len(chosen) != 1:
         raise DomainError(409, '所选工作站或店铺当前不可用')
+    if body.promotion_type == 'product_coupon' and not _coupon_available(chosen[0]):
+        raise DomainError(409, '该工作站尚未接入商品券，请核对工作站和营销技能版本')
     if body.promotion_type == 'newcomer_gift' and body.operation == 'create' \
             and not _gift_create_available(chosen[0]):
         raise DomainError(409, '工作站尚未安装新人礼金新建能力')
@@ -172,6 +182,8 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
     now = int(time.time())
     snapshot = body.model_dump(mode='json', by_alias=True)
     gift_create = body.promotion_type == 'newcomer_gift' and body.operation == 'create'
+    if body.coupon is None:
+        snapshot.pop('coupon')
     if body.promotion_type == 'full_discount':
         # Keep old requests readable by the earlier Operations release on rollback.
         snapshot.pop('promotionType')
@@ -190,7 +202,17 @@ async def create_run(body: RunInput, request: Request, session: Database, princi
                        request=snapshot, state='queued',
                        created_at=now, updated_at=now)
     payload = {'correlation_id': run.id, 'operation': body.operation}
-    if body.promotion_type == 'single_discount':
+    if body.promotion_type == 'product_coupon':
+        payload['promotion_type'] = body.promotion_type
+        if body.activity_id:
+            payload['activity_id'] = body.activity_id
+        if body.operation == 'list':
+            payload.update(page=body.page, page_size=body.page_size)
+        else:
+            payload['product_ids'] = body.product_ids
+            if body.coupon:
+                payload['coupon'] = body.coupon.model_dump()
+    elif body.promotion_type == 'single_discount':
         payload['promotion_type'] = 'single_discount'
         if body.operation == 'list':
             if body.activity_id is not None:
