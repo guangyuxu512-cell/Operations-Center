@@ -170,3 +170,15 @@ def test_stale_or_future_workstation_heartbeat_cannot_be_used_for_scheduling(tmp
             'platform_shop_id': '11', 'shop_name': 'A', 'platform': 'douyin', 'session_status': 'unknown'}]})
     shops = asyncio.run(CenterClient(settings, transport=httpx.MockTransport(center)).mapped_shops())
     assert len(shops) == 1 and not shops[0].available and shops[0].reason == 'WORKER_OFFLINE'
+
+
+def test_marketing_does_not_query_retired_workstation_inventory(tmp_path):
+    settings = Settings(database_url='sqlite://', state_dir=tmp_path, admin_token=None, recovery_key=None,
+        center_origin='https://central.test', center_token='synthetic-center-token', direct_rpa_enabled=True,
+        native_workstation_operations_enabled=True)
+    def center(request):
+        assert request.url.path == '/api/v1/devices'
+        return httpx.Response(200, json={'items': [{'device_id': str(uuid4()), 'enabled': False,
+            'workstation_runtime': {'app_version': '0.6.0-dev.130', 'connection_status': 'offline'}}]})
+    client = CenterClient(settings, transport=httpx.MockTransport(center))
+    assert asyncio.run(client.mapped_shops(skill_id='douyin.marketing', require_compass=False)) == []
