@@ -93,7 +93,8 @@ def test_dynamic_store_inventory_permissions_revisions_and_preview(tmp_path, mon
         assert c.post(PRICES+'/preview', headers=admin, json=dict(terms=TERMS,goodsCost='10')).status_code == 422
 
 
-def test_transfer_and_shop_receipts_once(tmp_path, monkeypatch):
+@pytest.mark.parametrize('added', [False, True])
+def test_transfer_and_shop_receipts_once(tmp_path, monkeypatch, added):
     app, admin, _ = setup_app(tmp_path)
     key = tmp_path/'local'
     key.write_text('synthetic', encoding='utf8')
@@ -107,7 +108,10 @@ def test_transfer_and_shop_receipts_once(tmp_path, monkeypatch):
         if request.url.path == '/api/v1/products':
             return httpx.Response(200, json={'items':[dict(product_id=pid, source_platform='douyin',
                         source_product_id='123456789')] if packets else []})
-        return httpx.Response(200, json={'transferRef':packets[0]['transferRef']})
+        ref = packets[0]['transferRef']
+        if added:
+            ref = dict(ref, goodsCosts={**ref['goodsCosts'], 'extra': '4.40'}, addedShipping={'extra': '1.30'})
+        return httpx.Response(200, json={'transferRef':ref})
     app.state.product_library_transport = httpx.MockTransport(library)
     with TestClient(app) as c:
         stores(app, monkeypatch)
@@ -155,6 +159,25 @@ def test_transfer_and_shop_receipts_once(tmp_path, monkeypatch):
             result = next(item for item in q.json()['skus'] if item['quantity']==2)
             assert result['goodsCost']=='17.00' and result['shipping']=='3.00'
             results.append(result['price'])
+            if added:
+                extra = dict(addedSkus={'extra': dict(goodsCost='4.40', shipping='1.30')})
+                response = c.post(path, headers=reporter, json={**payload, **extra})
+                assert response.status_code == 200, response.text
+                priced = response.json()
+                assert 'addedSkus' not in priced
+                assert priced['skus'][:-1] == q.json()['skus']
+                assert priced['skus'][-1] == dict(merchantCode='extra', quantity=1, goodsCost='4.40',
+                    shipping='1.30', targetPrice={'121':'15.24','122':'10.44','123':'9.05'}[shop],
+                    price={'121':'21.77','122':'13.05','123':'9.05'}[shop])
+                assert c.post(path, headers=reporter, json={**payload, **extra}).json() == priced
+                assert c.post(path, headers=reporter, json=payload).json() == q.json()
+                first = next(iter(ref['goodsCosts']))
+                clash = dict(payload, addedSkus={first: dict(goodsCost='0', shipping='0')})
+                assert c.post(path, headers=reporter, json=clash).status_code == 409
+                for invalid in [dict(goodsCost='1'),dict(goodsCost='1',shipping=None),
+                                dict(goodsCost='1',shipping='-1'),dict(goodsCost='0.001',shipping='0')]:
+                    bad = dict(payload, addedSkus={'new':invalid})
+                    assert c.post(path, headers=reporter, json=bad).status_code == 422
         assert results == ['53.23','37.68','26.50']
         with app.state.database.sessions() as db:
             kinds = [row.kind for row in db.scalars(select(Task))]

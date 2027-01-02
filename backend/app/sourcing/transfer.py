@@ -178,8 +178,18 @@ async def _find_existing(client, origin, candidate, draft_hash, expected_ref=Non
     source = result.get('transferRef') or result.get('sourcing')
     if not isinstance(source, dict) or source.get('candidateId') != candidate.id or source.get('draftHash') != draft_hash:
         raise DomainError(409, '商品库中已存在其他同源商品，请先核对')
-    if expected_ref and source != expected_ref:
-        raise DomainError(409, '商品库货款或来源回读不一致')
+    if expected_ref:
+        # A response can be lost before another editor appends a library SKU.
+        # Verify every original code, cost and identity field, excluding only additions.
+        original = dict(source)
+        added = original.pop('addedShipping', {})
+        costs = original.get('goodsCosts')
+        if (not isinstance(added, dict) or not isinstance(costs, dict) or not added.keys() <= costs.keys()
+                or added.keys() & expected_ref['goodsCosts'].keys()):
+            raise DomainError(409, '商品库货款或来源回读不一致')
+        original['goodsCosts'] = {code: cost for code, cost in costs.items() if code not in added}
+        if original != expected_ref:
+            raise DomainError(409, '商品库货款或来源回读不一致')
     return product_id
 
 
