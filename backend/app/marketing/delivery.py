@@ -1,6 +1,6 @@
 """Accept only task-bound, non-sensitive marketing receipts."""
 import time
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -9,6 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.marketing.models import MarketingRun
+from app.marketing.schemas import CouponTerms
 from app.selection.worker_delivery import Terminal
 
 
@@ -55,6 +56,38 @@ class AddData(Receipt):
                 or self.after_count != self.before_count + len(added)):
             raise ValueError('inconsistent marketing receipt')
         return self
+
+
+class CouponSummary(Receipt):
+    activity_id: ProductId
+    name: str
+    kind: Literal['discount', 'threshold', 'instant']
+    activity_status: int
+
+
+class CouponList(ListData):
+    items: list[CouponSummary]
+
+
+class CouponDetail(ListData):
+    activity_id: ProductId
+    coupon: CouponTerms
+    activity_status: int
+    items: list[ProductId]
+
+    @model_validator(mode='after')
+    def coherent_page(self):
+        available = max(0, self.total - (self.page - 1) * self.page_size)
+        if len(self.items) != min(available, self.page_size) or len(set(self.items)) != len(self.items):
+            raise ValueError('inconsistent coupon membership')
+        return self
+
+
+class CouponWrite(AddData):
+    coupon: CouponTerms
+    requested_product_ids: list[ProductId] = Field(min_length=1)
+    added_product_ids: list[ProductId]
+    already_product_ids: list[ProductId]
 
 
 class GiftActivity(Receipt):
@@ -313,8 +346,11 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
         promotion = run.request.get('promotionType', 'full_discount')
         gift = promotion == 'newcomer_gift'
         single = promotion == 'single_discount'
-        detail = (gift or single) and run.operation == 'list' and run.activity_id is not None
-        if single:
+        coupon = promotion == 'product_coupon'
+        detail = (gift or single or coupon) and run.operation == 'list' and run.activity_id is not None
+        if coupon:
+            model = CouponWrite if run.operation != 'list' else CouponDetail if detail else CouponList
+        elif single:
             model = {'list': SingleDetailData if detail else SingleListData, 'add': SingleAddData,
                      'create': SingleCreateData, 'remove': SingleRemoveData}[run.operation]
         elif gift:
@@ -326,7 +362,14 @@ def apply_marketing_result(session: Session, device_id: UUID, context: dict, ter
             parsed = model.model_validate(result['data'])
         except (ValueError, ValidationError, TypeError):
             raise HTTPException(422, '营销结果格式无效') from None
-        if single and run.operation in ('add', 'create'):
+        if coupon and run.operation == 'create':
+            if (parsed.requested_product_ids != run.request['productIds'] or parsed.before_count
+                    or parsed.already_product_ids or parsed.coupon.model_dump() != run.request['coupon']):
+                run.activity_id = parsed.activity_id
+                run.state, run.error_code, run.result = 'unknown', 'MARKETING_RESULT_UNKNOWN', None
+                run.updated_at = int(time.time())
+                return
+        elif single and run.operation in ('add', 'create'):
             wanted = run.request['discountProducts']
             ids = [item['productId'] for item in wanted]
             expected = {(item['productId'], sku['skuId']): sku['activityPriceFen']

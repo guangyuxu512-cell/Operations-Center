@@ -177,15 +177,18 @@ async def claim(request: Request, response: Response, session: Annotated[Session
     gift = executor == 'workstation' and capability == 'douyin.marketing' and capability_version in ('2', '3')
     single = executor == 'workstation' and capability == 'douyin.marketing' and capability_version == '3'
     warehouse = capability == 'douyin.merchant_products' and capability_version == '2'
+    coupon = single and request.headers.get('X-Operations-Product-Coupon') == '1'
     task = await worker_transaction(session, claim_task, str(device_id), digest,
                       allow_marketing=executor == 'workstation' and capability == 'douyin.marketing',
-                      allow_gift=gift, allow_single=single, allow_warehouse=warehouse,
+                      allow_gift=gift, allow_single=single, allow_coupon=coupon, allow_warehouse=warehouse,
                       workstation=executor == 'workstation',
                       jiancent_direct=executor == 'workstation' and request.headers.get('X-Jiancent-Mode') == 'direct-v1',
                       jiancent_shop=jiancent.claim_scope(request.app.state.settings, str(device_id), jiancent_shop,
                                                         request.headers.get('X-Jiancent-Results'), workstation,
                                                         request.headers.get('X-Jiancent-Pool-Sequence')))
     response.headers['Cache-Control'] = 'no-store'
+    if coupon:
+        response.headers['X-Operations-Product-Coupon'] = '1'
     if gift or warehouse:
         response.headers['X-Operations-Capability-Version'] = capability_version
     return task if task else Response(status_code=204, headers=dict(response.headers))

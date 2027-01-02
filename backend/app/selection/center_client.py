@@ -128,6 +128,9 @@ class CenterClient:
                 device_id = str(UUID(device['device_id']))
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
+            # Retired devices have historical inventories but cannot own marketing work.
+            if skill_id == 'douyin.marketing' and device.get('enabled') is False:
+                continue
             if skill_id == SKILL_ID and self.settings.compass_device_id:
                 if device_id != self.settings.compass_device_id or not self.settings.native_workstation_operations_enabled:
                     continue

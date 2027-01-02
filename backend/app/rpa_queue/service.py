@@ -34,7 +34,7 @@ def pending_state(kind: str, request: dict) -> str:
         return 'pending_jc'
     if kind == 'warehouse':
         return 'pending_wh'
-    if kind == 'marketing' and (request.get('promotion_type') == 'single_discount'
+    if kind == 'marketing' and (request.get('promotion_type') in ('single_discount', 'product_coupon')
                                  or (request.get('promotion_type') == 'newcomer_gift'
                                      and request.get('operation') == 'create')):
         return 'pending_v3'
@@ -109,7 +109,7 @@ expire_marketing_leases = expire_write_leases
 
 
 def claim(session: Session, device_id: str, credential_hash: str, *, now: int | None = None,
-          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False,
+          allow_marketing: bool = False, allow_gift: bool = False, allow_single: bool = False, allow_coupon: bool = False,
           allow_warehouse: bool = False, workstation: bool = False,
           jiancent_shop: tuple[str, str] | jiancent_pool.Pilot | None = None,
           jiancent_direct: bool = False) -> dict | None:
@@ -148,6 +148,8 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
                 promotions.append('newcomer_gift')
             if allow_single:
                 promotions.append('single_discount')
+                if allow_coupon and workstation:
+                    promotions.append('product_coupon')
             parts.append(and_(task.kind == 'marketing', promotion.in_(promotions)))
         if allow_warehouse:
             parts.append(task.kind == 'warehouse')
@@ -169,7 +171,9 @@ def claim(session: Session, device_id: str, credential_hash: str, *, now: int | 
         .with_for_update(of=RpaTask, skip_locked=True)).all()
     # Live work has priority. A delayed verification never heads the write queue.
     if workstation:
-        candidates.extend(recheck.due(session, device_id, now, marketing=allow_single, warehouse=allow_warehouse))
+        candidates.extend(task for task in recheck.due(session, device_id, now, marketing=allow_single,
+                                                    warehouse=allow_warehouse)
+                          if allow_coupon or task.request.get('promotion_type') != 'product_coupon')
     # Do not let an earlier comparison block a live job, including work for another capability.
     if workstation and isinstance(jiancent_shop, jiancent_pool.Pilot) and not candidates:
         if jiancent_shop.device == device_id:
